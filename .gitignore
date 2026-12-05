@@ -1,0 +1,21 @@
+# Logs
+logs
+*.log
+npm-debug.log*
+pnpm-debug.log*
+
+# Dependencies
+node_modules
+dist
+dist-ssr
+
+# Rust / Tauri
+src-tauri/target
+src-tauri/gen
+release/
+
+# Editor
+.vscode/*
+!.vscode/extensions.json
+.DS_Store
+Thumbs.db

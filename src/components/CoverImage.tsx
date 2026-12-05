@@ -1,0 +1,47 @@
+import { useEffect, useState } from "react";
+import { Disc3 } from "lucide-react";
+import { getCoverProxyUrl } from "@/services/tauriApi";
+
+interface CoverImageProps {
+  src?: string | null;
+  alt: string;
+  size?: number;
+  className?: string;
+  crossOrigin?: "anonymous" | "use-credentials";
+}
+
+export function CoverImage({
+  src,
+  alt,
+  size = 400,
+  className = "",
+  crossOrigin,
+}: CoverImageProps) {
+  const [failed, setFailed] = useState(false);
+  const proxied = src ? getCoverProxyUrl(src, size) : "";
+
+  useEffect(() => {
+    setFailed(false);
+  }, [proxied]);
+
+  if (!proxied || failed) {
+    return (
+      <div
+        className={`flex items-center justify-center bg-elevated text-ink-muted ${className}`}
+      >
+        <Disc3 className="w-2/5 h-2/5 stroke-[1.4]" />
+      </div>
+    );
+  }
+
+  return (
+    <img
+      src={proxied}
+      alt={alt}
+      loading="lazy"
+      crossOrigin={crossOrigin}
+      onError={() => setFailed(true)}
+      className={`object-cover bg-elevated ${className}`}
+    />
+  );
+}

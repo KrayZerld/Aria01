@@ -1,0 +1,145 @@
+import { useEffect, useState } from "react";
+import { Loader2, Play } from "lucide-react";
+import { CoverImage } from "@/components/CoverImage";
+import { TrackTable } from "@/components/TrackTable";
+import { tauriApi } from "@/services/tauriApi";
+import { useNavStore } from "@/stores/useNavStore";
+import { usePlayerStore } from "@/stores/usePlayerStore";
+import type { ArtistDetail } from "@/types/music";
+import { formatYear } from "@/utils/format";
+
+interface ArtistPageProps {
+  artistId: number;
+}
+
+export function ArtistPage({ artistId }: ArtistPageProps) {
+  const [artist, setArtist] = useState<ArtistDetail | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const navigate = useNavStore((s) => s.navigate);
+  const playTrackFromList = usePlayerStore((s) => s.playTrackFromList);
+
+  useEffect(() => {
+    let active = true;
+    setLoading(true);
+    setError(null);
+    tauriApi
+      .neteaseArtistDetail(artistId)
+      .then((data) => {
+        if (active) setArtist(data);
+      })
+      .catch((err) => {
+        if (active) setError(err instanceof Error ? err.message : String(err));
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [artistId]);
+
+  if (loading) {
+    return (
+      <div className="h-64 flex items-center justify-center text-ink-secondary gap-2 text-[13px]">
+        <Loader2 className="w-4 h-4 animate-spin text-ink-primary" />
+        <span>正在加载歌手信息...</span>
+      </div>
+    );
+  }
+
+  if (error || !artist) {
+    return (
+      <div className="py-20 text-center text-[13px] text-ink-secondary">
+        无法加载歌手信息：{error ?? "未知错误"}
+      </div>
+    );
+  }
+
+  return (
+    <div className="space-y-10">
+      {/* Artist Architectural Header */}
+      <div className="flex flex-col sm:flex-row items-start sm:items-end gap-7 pb-8 border-b border-hairline">
+        <div className="w-[152px] h-[152px] rounded-cover shrink-0 overflow-hidden cover-frame shadow-2xl">
+          <CoverImage
+            src={artist.avatarUrl}
+            alt={artist.name}
+            size={360}
+            className="w-full h-full"
+          />
+        </div>
+        <div className="min-w-0 flex-1 space-y-2.5">
+          <div className="font-mono-num text-[10.5px] tracking-[0.14em] uppercase text-ink-muted">
+            ARTIST ARCHIVE
+          </div>
+          <h1 className="text-[38px] sm:text-[44px] font-semibold tracking-[-0.035em] leading-[1.05] text-ink-primary truncate">
+            {artist.name}
+          </h1>
+          {artist.briefDesc && (
+            <p className="text-[13px] text-ink-secondary line-clamp-2 max-w-[740px] leading-relaxed">
+              {artist.briefDesc}
+            </p>
+          )}
+          <div className="pt-2">
+            <button
+              type="button"
+              onClick={() => {
+                const idx = artist.hotTracks.findIndex((t) => t.playable);
+                if (idx >= 0) void playTrackFromList(artist.hotTracks, idx);
+              }}
+              disabled={artist.hotTracks.length === 0}
+              className="h-9 px-5 rounded-control bg-ink-primary hover:opacity-90 disabled:opacity-35 text-ink-inverse text-[12.5px] font-semibold inline-flex items-center gap-2 transition-opacity"
+            >
+              <Play className="w-3.5 h-3.5 fill-current" />
+              <span>播放热门曲目</span>
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {/* Hot Tracks */}
+      <section className="space-y-3.5">
+        <div className="font-mono-num text-[10.5px] font-medium tracking-[0.14em] uppercase text-ink-muted">
+          TOP TRACKS
+        </div>
+        <TrackTable tracks={artist.hotTracks.slice(0, 20)} />
+      </section>
+
+      {/* Discography Gallery */}
+      {artist.albums.length > 0 && (
+        <section className="space-y-4">
+          <div className="font-mono-num text-[10.5px] font-medium tracking-[0.14em] uppercase text-ink-muted">
+            DISCOGRAPHY ({artist.albums.length})
+          </div>
+          <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-x-5 gap-y-8">
+            {artist.albums.map((alb) => (
+              <button
+                key={alb.id}
+                type="button"
+                onClick={() => navigate({ page: "album", id: alb.id })}
+                className="group text-left space-y-2.5 min-w-0"
+              >
+                <div className="aspect-square w-full rounded-cover overflow-hidden cover-frame">
+                  <CoverImage
+                    src={alb.coverUrl}
+                    alt={alb.name}
+                    size={360}
+                    className="w-full h-full group-hover:scale-[1.04] transition-transform duration-500"
+                  />
+                </div>
+                <div className="min-w-0 space-y-0.5">
+                  <div className="text-[13px] font-medium text-ink-primary truncate group-hover:underline">
+                    {alb.name}
+                  </div>
+                  <div className="font-mono-num text-[11px] text-ink-secondary">
+                    {formatYear(alb.publishTime)} · {alb.size} 首
+                  </div>
+                </div>
+              </button>
+            ))}
+          </div>
+        </section>
+      )}
+    </div>
+  );
+}
