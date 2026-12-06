@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Check, Globe, Mail } from "lucide-react";
 import aboutAvatar from "@/assets/about-avatar.webp";
+import { useToastStore } from "@/stores/useToastStore";
 import pkg from "../../package.json";
 
 const HOMEPAGE_URL = "https://krayzerld.github.io/";
@@ -20,18 +21,31 @@ export function AboutPage() {
     };
   }, []);
 
+  const showToast = useToastStore((s) => s.showToast);
+
   const copyValue = async (field: "homepage" | "email", value: string) => {
+    let copied = false;
     try {
       await navigator.clipboard.writeText(value);
+      copied = true;
     } catch {
-      const textarea = document.createElement("textarea");
-      textarea.value = value;
-      textarea.style.position = "fixed";
-      textarea.style.opacity = "0";
-      document.body.appendChild(textarea);
-      textarea.select();
-      document.execCommand("copy");
-      document.body.removeChild(textarea);
+      try {
+        const textarea = document.createElement("textarea");
+        textarea.value = value;
+        textarea.style.position = "fixed";
+        textarea.style.opacity = "0";
+        document.body.appendChild(textarea);
+        textarea.select();
+        copied = document.execCommand("copy");
+        document.body.removeChild(textarea);
+      } catch {
+        copied = false;
+      }
+    }
+
+    if (!copied) {
+      showToast("复制失败，请手动选中复制");
+      return;
     }
 
     setCopiedField(field);

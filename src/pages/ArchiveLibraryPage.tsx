@@ -1,11 +1,12 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Heart, Loader2, LogIn, Play } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 import { CoverImage } from "@/components/CoverImage";
-import { tauriApi } from "@/services/tauriApi";
+import { getErrorMessage, tauriApi } from "@/services/tauriApi";
 import { useAuthStore } from "@/stores/useAuthStore";
 import { useNavStore } from "@/stores/useNavStore";
 import { usePlayerStore } from "@/stores/usePlayerStore";
+import { useToastStore } from "@/stores/useToastStore";
 import { formatYear } from "@/utils/format";
 
 type LibraryTab = "playlists" | "albums";
@@ -36,9 +37,18 @@ export function ArchiveLibraryPage() {
   );
   const playTrackFromList = usePlayerStore((s) => s.playTrackFromList);
   const navigate = useNavStore((s) => s.navigate);
+  const showToast = useToastStore((s) => s.showToast);
 
   const [tab, setTab] = useState<LibraryTab>("playlists");
   const [playingKey, setPlayingKey] = useState<string | null>(null);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (profile && tab === "albums" && !albumsLoaded && !albumsLoading) {
@@ -84,14 +94,20 @@ export function ArchiveLibraryPage() {
     setPlayingKey(key);
     try {
       const detail = await tauriApi.neteasePlaylistDetail(playlistId);
+      if (!mountedRef.current) return;
       const idx = detail.tracks.findIndex((t) => t.playable);
       if (idx >= 0) {
         await playTrackFromList(detail.tracks, idx);
+      } else {
+        showToast("该歌单暂无可播放曲目");
       }
-    } catch {
-      navigate({ page: "playlist", id: playlistId });
+    } catch (err) {
+      if (!mountedRef.current) return;
+      showToast(`加载歌单失败：${getErrorMessage(err)}`);
     } finally {
-      setPlayingKey(null);
+      if (mountedRef.current) {
+        setPlayingKey(null);
+      }
     }
   };
 
@@ -101,14 +117,20 @@ export function ArchiveLibraryPage() {
     setPlayingKey(key);
     try {
       const detail = await tauriApi.neteaseAlbumDetail(albumId);
+      if (!mountedRef.current) return;
       const idx = detail.tracks.findIndex((t) => t.playable);
       if (idx >= 0) {
         await playTrackFromList(detail.tracks, idx);
+      } else {
+        showToast("该专辑暂无可播放曲目");
       }
-    } catch {
-      navigate({ page: "album", id: albumId });
+    } catch (err) {
+      if (!mountedRef.current) return;
+      showToast(`加载专辑失败：${getErrorMessage(err)}`);
     } finally {
-      setPlayingKey(null);
+      if (mountedRef.current) {
+        setPlayingKey(null);
+      }
     }
   };
 

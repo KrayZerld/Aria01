@@ -56,6 +56,8 @@ export function ArtistPage({ artistId }: ArtistPageProps) {
     );
   }
 
+  const topTracks = artist.hotTracks.slice(0, 20);
+
   return (
     <div className="space-y-10">
       {/* Artist Architectural Header */}
@@ -84,10 +86,10 @@ export function ArtistPage({ artistId }: ArtistPageProps) {
             <button
               type="button"
               onClick={() => {
-                const idx = artist.hotTracks.findIndex((t) => t.playable);
-                if (idx >= 0) void playTrackFromList(artist.hotTracks, idx);
+                const idx = topTracks.findIndex((t) => t.playable);
+                if (idx >= 0) void playTrackFromList(topTracks, idx);
               }}
-              disabled={artist.hotTracks.length === 0}
+              disabled={topTracks.length === 0}
               className="h-9 px-5 rounded-control bg-ink-primary hover:opacity-90 disabled:opacity-35 text-ink-inverse text-[12.5px] font-semibold inline-flex items-center gap-2 transition-opacity"
             >
               <Play className="w-3.5 h-3.5 fill-current" />
@@ -102,7 +104,7 @@ export function ArtistPage({ artistId }: ArtistPageProps) {
         <div className="font-mono-num text-[10.5px] font-medium tracking-[0.14em] uppercase text-ink-muted">
           TOP TRACKS
         </div>
-        <TrackTable tracks={artist.hotTracks.slice(0, 20)} />
+        <TrackTable tracks={topTracks} />
       </section>
 
       {/* Discography Gallery */}

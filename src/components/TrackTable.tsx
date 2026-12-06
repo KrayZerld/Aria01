@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { Heart, Pause, Play } from "lucide-react";
+import { Heart, ListStart, Pause, Play, Plus } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 import { CoverImage } from "@/components/CoverImage";
 import { useAuthStore } from "@/stores/useAuthStore";
@@ -34,15 +34,23 @@ export function TrackTable({
   tracks,
   emptyText = "暂无曲目",
 }: TrackTableProps) {
-  const { currentTrackId, isPlaying, playTrackFromList, togglePlay } =
-    usePlayerStore(
-      useShallow((s) => ({
-        currentTrackId: s.currentTrack?.id ?? null,
-        isPlaying: s.isPlaying,
-        playTrackFromList: s.playTrackFromList,
-        togglePlay: s.togglePlay,
-      }))
-    );
+  const {
+    currentTrackId,
+    isPlaying,
+    playTrackFromList,
+    togglePlay,
+    insertNextInQueue,
+    appendToQueue,
+  } = usePlayerStore(
+    useShallow((s) => ({
+      currentTrackId: s.currentTrack?.id ?? null,
+      isPlaying: s.isPlaying,
+      playTrackFromList: s.playTrackFromList,
+      togglePlay: s.togglePlay,
+      insertNextInQueue: s.insertNextInQueue,
+      appendToQueue: s.appendToQueue,
+    }))
+  );
   const { likedIds, toggleLikeTrack } = useAuthStore(
     useShallow((s) => ({
       likedIds: s.likedIds,
@@ -131,7 +139,7 @@ export function TrackTable({
   return (
     <div className="w-full">
       {/* Swiss Grid Sticky Header */}
-      <div className="sticky top-0 z-10 grid grid-cols-[44px_minmax(0,1.5fr)_minmax(0,1fr)_64px_88px] items-center h-9 px-3 bg-canvas/95 backdrop-blur-sm border-b border-hairline text-[11px] font-medium tracking-[0.06em] text-ink-muted select-none">
+      <div className="sticky top-0 z-10 grid grid-cols-[44px_minmax(0,1.5fr)_minmax(0,1fr)_64px_136px] items-center h-9 px-3 bg-canvas/95 backdrop-blur-sm border-b border-hairline text-[11px] font-medium tracking-[0.06em] text-ink-muted select-none">
         <div className="text-center font-mono-num">#</div>
         <div className="pr-4">曲目</div>
         <div className="pr-4">专辑</div>
@@ -162,7 +170,7 @@ export function TrackTable({
             <div
               key={`${track.id}-${idx}`}
               onClick={handleRowClick}
-              className={`group relative grid grid-cols-[44px_minmax(0,1.5fr)_minmax(0,1fr)_64px_88px] items-center h-[56px] px-3 transition-colors ${
+              className={`group relative grid grid-cols-[44px_minmax(0,1.5fr)_minmax(0,1fr)_64px_136px] items-center h-[56px] px-3 transition-colors ${
                 !track.playable
                   ? "opacity-35 cursor-not-allowed"
                   : isCurrent
@@ -292,8 +300,36 @@ export function TrackTable({
                 )}
               </div>
 
-              {/* Signal Heart + Tabular Duration */}
-              <div className="flex items-center justify-end gap-3.5 select-none">
+              {/* Queue Actions + Signal Heart + Tabular Duration */}
+              <div className="flex items-center justify-end gap-2.5 select-none">
+                {track.playable && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        insertNextInQueue(track);
+                      }}
+                      title="下一首播放"
+                      aria-label="下一首播放"
+                      className="text-ink-muted opacity-0 group-hover:opacity-100 hover:text-ink-primary transition-opacity"
+                    >
+                      <ListStart className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        appendToQueue(track);
+                      }}
+                      title="加入播放队列"
+                      aria-label="加入播放队列"
+                      className="text-ink-muted opacity-0 group-hover:opacity-100 hover:text-ink-primary transition-opacity"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                    </button>
+                  </>
+                )}
                 <button
                   type="button"
                   onClick={(e) => {

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { Disc3 } from "lucide-react";
 import { getCoverProxyUrl } from "@/services/tauriApi";
 
@@ -17,12 +17,9 @@ export function CoverImage({
   className = "",
   crossOrigin,
 }: CoverImageProps) {
-  const [failed, setFailed] = useState(false);
+  const [failedSrc, setFailedSrc] = useState<string | null>(null);
   const proxied = src ? getCoverProxyUrl(src, size) : "";
-
-  useEffect(() => {
-    setFailed(false);
-  }, [proxied]);
+  const failed = Boolean(proxied) && failedSrc === proxied;
 
   if (!proxied || failed) {
     return (
@@ -40,7 +37,7 @@ export function CoverImage({
       alt={alt}
       loading="lazy"
       crossOrigin={crossOrigin}
-      onError={() => setFailed(true)}
+      onError={() => setFailedSrc(proxied)}
       className={`object-cover bg-elevated ${className}`}
     />
   );

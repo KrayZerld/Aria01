@@ -14,8 +14,9 @@ import { SearchPage } from "@/pages/SearchPage";
 import { SettingsPage } from "@/pages/SettingsPage";
 import { useAuthStore } from "@/stores/useAuthStore";
 import { useNavStore } from "@/stores/useNavStore";
-import { usePlayerStore } from "@/stores/usePlayerStore";
+import { flushSessionPersist, usePlayerStore } from "@/stores/usePlayerStore";
 import { useSettingsStore } from "@/stores/useSettingsStore";
+import { useToastStore } from "@/stores/useToastStore";
 
 export default function App() {
   const current = useNavStore((s) => s.current);
@@ -25,8 +26,8 @@ export default function App() {
   const bindMediaControlListener = usePlayerStore(
     (s) => s.bindMediaControlListener
   );
-  const toastMessage = usePlayerStore((s) => s.toastMessage);
-  const dismissToast = usePlayerStore((s) => s.dismissToast);
+  const toastMessage = useToastStore((s) => s.toastMessage);
+  const dismissToast = useToastStore((s) => s.dismissToast);
 
   useEffect(() => {
     void (async () => {
@@ -35,14 +36,44 @@ export default function App() {
     })();
   }, [bootstrapAuth, initPlayer, loadSettings]);
 
+  // Flush any pending debounced session snapshot before unload, hide, or window blur
+  useEffect(() => {
+    const onFlush = () => {
+      flushSessionPersist();
+    };
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "hidden") {
+        flushSessionPersist();
+      }
+    };
+    window.addEventListener("beforeunload", onFlush);
+    window.addEventListener("blur", onFlush);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      window.removeEventListener("beforeunload", onFlush);
+      window.removeEventListener("blur", onFlush);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
+  }, []);
+
   // Properly bind & clean up Tauri system media control listener (React StrictMode safe)
   useEffect(() => {
     return bindMediaControlListener();
   }, [bindMediaControlListener]);
 
-  // Essential minimal keyboard shortcuts: Space (Play/Pause), Escape (Close Overlays/Modals)
+  // Curated minimal keyboard shortcuts:
+  // Space (Play/Pause), Escape (Close Overlays), Ctrl/Cmd+K (Focus Search),
+  // Left/Right (±5s Seek), Up/Down (±5% Volume), Ctrl/Cmd+Left/Right (Prev/Next Track)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      const mod = e.ctrlKey || e.metaKey;
+
+      if (mod && !e.altKey && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        window.dispatchEvent(new CustomEvent("aria:focus-search"));
+        return;
+      }
+
       const target = e.target as HTMLElement | null;
       if (
         target &&
@@ -59,7 +90,7 @@ export default function App() {
 
       const auth = useAuthStore.getState();
       const player = usePlayerStore.getState();
-      if (e.code === "Space" && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      if (e.code === "Space" && !mod && !e.altKey) {
         if (auth.loginModalOpen) return;
         e.preventDefault();
         void player.togglePlay();
@@ -71,6 +102,30 @@ export default function App() {
         } else if (player.queueOpen) {
           player.closeQueue();
         }
+      } else if (mod && !e.altKey && e.key === "ArrowLeft") {
+        if (auth.loginModalOpen || !player.currentTrack) return;
+        e.preventDefault();
+        void player.playPrev();
+      } else if (mod && !e.altKey && e.key === "ArrowRight") {
+        if (auth.loginModalOpen || !player.currentTrack) return;
+        e.preventDefault();
+        void player.playNext(false);
+      } else if (!mod && !e.altKey && !e.shiftKey && e.key === "ArrowLeft") {
+        if (auth.loginModalOpen || !player.currentTrack) return;
+        e.preventDefault();
+        player.seek(Math.max(0, player.currentTimeSec - 5));
+      } else if (!mod && !e.altKey && !e.shiftKey && e.key === "ArrowRight") {
+        if (auth.loginModalOpen || !player.currentTrack || player.durationSec <= 0) return;
+        e.preventDefault();
+        player.seek(Math.min(player.durationSec, player.currentTimeSec + 5));
+      } else if (!mod && !e.altKey && !e.shiftKey && e.key === "ArrowUp") {
+        if (auth.loginModalOpen) return;
+        e.preventDefault();
+        player.setVolume(Math.min(1, Math.round((player.volume + 0.05) * 100) / 100));
+      } else if (!mod && !e.altKey && !e.shiftKey && e.key === "ArrowDown") {
+        if (auth.loginModalOpen) return;
+        e.preventDefault();
+        player.setVolume(Math.max(0, Math.round((player.volume - 0.05) * 100) / 100));
       }
     };
 

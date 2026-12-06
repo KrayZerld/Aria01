@@ -82,7 +82,7 @@ export function DailyIssuePage() {
             登录以查看「每日推荐」
           </h2>
           <p className="text-[13px] text-ink-secondary leading-relaxed">
-            扫码或导入 Cookie 即可同步你的个性化推荐、红心曲库与歌单。未登录状态下，也可点击顶部搜索图标（或按 /）直接搜歌试听。
+            登录网易云音乐即可同步你的个性化推荐、红心曲库与歌单。未登录状态下，也可点击顶部搜索图标（或按 Ctrl+K）直接搜歌试听。
           </p>
           <div className="pt-2 flex items-center gap-3">
             <button
@@ -155,7 +155,7 @@ export function DailyIssuePage() {
             每日推荐
           </h1>
           <p className="text-[13.5px] text-ink-secondary max-w-[440px] leading-relaxed">
-            根据你的收听品味每日 06:00 更新，点击右侧封面可直接开始播放。
+            根据你的收听品味每日 06:00 更新
           </p>
           <div className="pt-2 flex items-center gap-3">
             <button

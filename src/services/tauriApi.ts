@@ -12,13 +12,12 @@ import type {
   PlaybackSnapshot,
   PlaylistDetail,
   PlaylistSummary,
-  QrCheckResult,
-  QrLoginKey,
   QualityLevel,
   ResolvedAudio,
   SearchResult,
   Track,
   UserProfile,
+  WebLoginCheckResult,
 } from "@/types/music";
 
 export class TauriCommandError extends Error {
@@ -96,16 +95,22 @@ export function getCoverProxyUrl(rawUrl: string, size?: number): string {
   return `${getAriaOrigin()}/cover?url=${encodeURIComponent(target)}`;
 }
 
-export function getAudioProxyUrl(trackId: number, qualityKey: string): string {
-  return `${getAriaOrigin()}/audio/${trackId}/${encodeURIComponent(qualityKey)}`;
+export function getAudioProxyUrl(
+  trackId: number,
+  qualityKey: string,
+  cacheBust?: number
+): string {
+  const base = `${getAriaOrigin()}/audio/${trackId}/${encodeURIComponent(qualityKey)}`;
+  return cacheBust !== undefined ? `${base}?r=${cacheBust}` : base;
 }
 
 export const tauriApi = {
   // Auth
   authGetAccount: () => invokeTyped<UserProfile | null>("auth_get_account"),
-  authQrCreate: () => invokeTyped<QrLoginKey>("auth_qr_create"),
-  authQrCheck: (unikey: string) =>
-    invokeTyped<QrCheckResult>("auth_qr_check", { unikey }),
+  authWebLoginOpen: () => invokeTyped<void>("auth_web_login_open"),
+  authWebLoginCheck: () =>
+    invokeTyped<WebLoginCheckResult>("auth_web_login_check"),
+  authWebLoginClose: () => invokeTyped<void>("auth_web_login_close"),
   authImportCookie: (cookie: string) =>
     invokeTyped<AuthImportResult>("auth_import_cookie", { cookie }),
   authLogout: () => invokeTyped<void>("auth_logout"),
@@ -119,8 +124,20 @@ export const tauriApi = {
     invokeTyped<PlaylistDetail>("netease_playlist_detail", { id }),
   neteaseLikedIds: (uid: number) =>
     invokeTyped<number[]>("netease_liked_ids", { uid }),
-  neteaseLikeTrack: (trackId: number, like: boolean) =>
-    invokeTyped<void>("netease_like_track", { trackId, like }),
+  neteaseLikeTrack: (
+    trackId: number,
+    like: boolean,
+    likedPlaylistId?: number | null
+  ) =>
+    invokeTyped<void>("netease_like_track", {
+      trackId,
+      like,
+      likedPlaylistId: likedPlaylistId ?? undefined,
+    }),
+  neteaseFmTrash: (trackId: number) =>
+    invokeTyped<void>("netease_fm_trash", { trackId }),
+  neteaseScrobble: (trackId: number, sourceId: number, playedSecs: number) =>
+    invokeTyped<void>("netease_scrobble", { trackId, sourceId, playedSecs }),
   neteaseSubscribePlaylist: (playlistId: number, subscribe: boolean) =>
     invokeTyped<void>("netease_subscribe_playlist", { playlistId, subscribe }),
   neteaseUserAlbums: () => invokeTyped<AlbumSummary[]>("netease_user_albums"),

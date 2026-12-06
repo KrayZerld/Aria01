@@ -1,15 +1,25 @@
 import { create } from "zustand";
+import { audioEngine } from "@/services/audioEngine";
 import { getErrorMessage, tauriApi } from "@/services/tauriApi";
-import { usePlayerStore } from "@/stores/usePlayerStore";
-import type { AppSettings, CacheStats } from "@/types/music";
+import { useToastStore } from "@/stores/useToastStore";
+import type { AppSettings, CacheStats, EqPreset } from "@/types/music";
 
 const defaultSettings: AppSettings = {
   preferredQuality: "lossless",
   skipTrialTracks: false,
   followSystemProxy: false,
+  minimizeToTray: true,
+  eqPreset: "flat",
   audioCacheLimitMb: 1024,
   coverCacheLimitMb: 200,
 };
+
+function normalizeEqPreset(val: string | undefined): EqPreset {
+  if (val === "vocal" || val === "bass" || val === "lateNight") {
+    return val;
+  }
+  return "flat";
+}
 
 interface SettingsState {
   settings: AppSettings;
@@ -22,8 +32,10 @@ interface SettingsState {
 }
 
 const notify = (msg: string) => {
-  usePlayerStore.getState().showToast(msg);
+  useToastStore.getState().showToast(msg);
 };
+
+let settingsSaveSeq = 0;
 
 export const useSettingsStore = create<SettingsState>((set, get) => ({
   settings: defaultSettings,
@@ -31,8 +43,16 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
   loading: false,
 
   loadSettings: async () => {
+    const seqAtStart = settingsSaveSeq;
     try {
-      const settings = await tauriApi.settingsGet();
+      const raw = await tauriApi.settingsGet();
+      if (settingsSaveSeq !== seqAtStart) return;
+      const settings: AppSettings = {
+        ...defaultSettings,
+        ...raw,
+        eqPreset: normalizeEqPreset(raw.eqPreset),
+      };
+      audioEngine.setEqPreset(settings.eqPreset);
       set({ settings });
     } catch (err) {
       console.warn("Failed loading persisted settings:", err);
@@ -40,13 +60,28 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
   },
 
   updateSettings: async (patch) => {
-    const merged: AppSettings = { ...get().settings, ...patch };
+    const mySeq = ++settingsSaveSeq;
+    const merged: AppSettings = {
+      ...get().settings,
+      ...patch,
+      eqPreset: normalizeEqPreset(patch.eqPreset ?? get().settings.eqPreset),
+    };
+    audioEngine.setEqPreset(merged.eqPreset);
     set({ settings: merged });
     try {
-      const saved = await tauriApi.settingsSave(merged);
+      const rawSaved = await tauriApi.settingsSave(merged);
+      // Drop stale out-of-order responses so rapid consecutive edits are never overwritten
+      if (settingsSaveSeq !== mySeq) return;
+      const saved: AppSettings = {
+        ...defaultSettings,
+        ...rawSaved,
+        eqPreset: normalizeEqPreset(rawSaved.eqPreset),
+      };
+      audioEngine.setEqPreset(saved.eqPreset);
       set({ settings: saved });
       await get().refreshCacheStats();
     } catch (err) {
+      if (settingsSaveSeq !== mySeq) return;
       notify(`保存设置失败：${getErrorMessage(err)}`);
       // Reload authoritative settings on failure
       await get().loadSettings();

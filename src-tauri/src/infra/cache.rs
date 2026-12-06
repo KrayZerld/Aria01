@@ -2,20 +2,205 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use tokio::sync::Notify;
 use tracing::warn;
 
 use crate::netease::models::ResolvedTrackSource;
 
+pub const IN_FLIGHT_DOWNLOADING: u8 = 0;
+pub const IN_FLIGHT_COMPLETED: u8 = 1;
+pub const IN_FLIGHT_FAILED: u8 = 2;
+pub const IN_FLIGHT_COMMITTING: u8 = 3;
+
+/// Shared single-writer / multi-reader progress tracker for progressive audio caching.
+pub struct InFlightAudio {
+    pub temp_path: PathBuf,
+    content_type: Mutex<String>,
+    total_size: AtomicU64,
+    downloaded_bytes: AtomicU64,
+    status: AtomicU8,
+    cancelled: AtomicBool,
+    active_readers: AtomicUsize,
+    notify: Notify,
+}
+
+pub struct InFlightReaderGuard {
+    inner: Arc<InFlightAudio>,
+}
+
+impl Drop for InFlightReaderGuard {
+    fn drop(&mut self) {
+        self.inner.active_readers.fetch_sub(1, Ordering::AcqRel);
+        self.inner.notify.notify_waiters();
+    }
+}
+
+impl InFlightAudio {
+    pub fn new(temp_path: PathBuf, default_content_type: String) -> Self {
+        Self {
+            temp_path,
+            content_type: Mutex::new(default_content_type),
+            total_size: AtomicU64::new(0),
+            downloaded_bytes: AtomicU64::new(0),
+            status: AtomicU8::new(IN_FLIGHT_DOWNLOADING),
+            cancelled: AtomicBool::new(false),
+            active_readers: AtomicUsize::new(0),
+            notify: Notify::new(),
+        }
+    }
+
+    pub fn set_header(&self, total_size: u64, content_type: String) {
+        if let Ok(mut ct) = self.content_type.lock() {
+            *ct = content_type;
+        }
+        self.total_size.store(total_size, Ordering::Release);
+        self.notify.notify_waiters();
+    }
+
+    pub fn advance(&self, downloaded: u64) {
+        self.downloaded_bytes.store(downloaded, Ordering::Release);
+        self.notify.notify_waiters();
+    }
+
+    /// Transitions DOWNLOADING -> COMMITTING atomically so no new readers open `temp_path` during rename.
+    pub fn begin_commit(&self) -> bool {
+        let transitioned = self
+            .status
+            .compare_exchange(
+                IN_FLIGHT_DOWNLOADING,
+                IN_FLIGHT_COMMITTING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok();
+        if transitioned {
+            self.notify.notify_waiters();
+        }
+        transitioned
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        self.notify.notify_waiters();
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    pub fn mark_completed(&self) {
+        self.status.store(IN_FLIGHT_COMPLETED, Ordering::Release);
+        self.notify.notify_waiters();
+    }
+
+    pub fn mark_failed(&self) {
+        self.status.store(IN_FLIGHT_FAILED, Ordering::Release);
+        self.notify.notify_waiters();
+    }
+
+    pub fn total_size(&self) -> u64 {
+        self.total_size.load(Ordering::Acquire)
+    }
+
+    pub fn downloaded_bytes(&self) -> u64 {
+        self.downloaded_bytes.load(Ordering::Acquire)
+    }
+
+    pub fn status(&self) -> u8 {
+        self.status.load(Ordering::Acquire)
+    }
+
+    pub fn content_type(&self) -> String {
+        self.content_type
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| "audio/mpeg".to_string())
+    }
+
+    pub fn acquire_reader(self: &Arc<Self>) -> InFlightReaderGuard {
+        self.active_readers.fetch_add(1, Ordering::AcqRel);
+        InFlightReaderGuard {
+            inner: Arc::clone(self),
+        }
+    }
+
+    pub fn active_readers(&self) -> usize {
+        self.active_readers.load(Ordering::Acquire)
+    }
+
+    /// Wait until either the predicate returns true or the deadline expires (race-free Notify loop).
+    pub async fn wait_until<F>(&self, timeout: Duration, mut pred: F) -> bool
+    where
+        F: FnMut(&Self) -> bool,
+    {
+        if pred(self) {
+            return true;
+        }
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let notified = self.notify.notified();
+            if pred(self) {
+                return true;
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return pred(self);
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            if tokio::time::timeout(remaining, notified).await.is_err() {
+                return pred(self);
+            }
+        }
+    }
+}
+
 const MAX_REGISTERED_STREAMS: usize = 128;
 const STREAM_TTL: Duration = Duration::from_secs(15 * 60);
 
+pub const MIN_AUDIO_CACHE_MB: u64 = 64;
+pub const MAX_AUDIO_CACHE_MB: u64 = 16_384;
+pub const MIN_COVER_CACHE_MB: u64 = 32;
+pub const MAX_COVER_CACHE_MB: u64 = 2_048;
+
+pub fn clamp_audio_limit_mb(limit_mb: u64) -> u64 {
+    limit_mb.clamp(MIN_AUDIO_CACHE_MB, MAX_AUDIO_CACHE_MB)
+}
+
+pub fn clamp_cover_limit_mb(limit_mb: u64) -> u64 {
+    limit_mb.clamp(MIN_COVER_CACHE_MB, MAX_COVER_CACHE_MB)
+}
+
 static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+pub struct InFlightCoverGuard {
+    key: String,
+    notify: Arc<Notify>,
+    map: Arc<Mutex<HashMap<String, Arc<Notify>>>>,
+}
+
+impl Drop for InFlightCoverGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.map.lock() {
+            if let Some(cur) = map.get(&self.key) {
+                if Arc::ptr_eq(cur, &self.notify) {
+                    map.remove(&self.key);
+                }
+            }
+        }
+        self.notify.notify_waiters();
+    }
+}
+
+pub enum CoverFetchSlot {
+    Owner(InFlightCoverGuard),
+    Follower(Arc<Notify>),
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -56,15 +241,49 @@ impl NamespaceCache {
     fn open(dir: PathBuf, max_bytes: u64) -> Self {
         let _ = fs::create_dir_all(&dir);
         let index_path = dir.join("index.json");
-        let mut entries: HashMap<String, CacheEntryMeta> = fs::read_to_string(&index_path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
+        let mut entries: HashMap<String, CacheEntryMeta> = match fs::read_to_string(&index_path) {
+            Ok(raw) => match serde_json::from_str(&raw) {
+                Ok(parsed) => parsed,
+                Err(err) => {
+                    warn!("Cache index {:?} is corrupted ({err}); backing up and resetting", index_path);
+                    let corrupt_path = index_path.with_extension("json.corrupt");
+                    let _ = fs::rename(&index_path, &corrupt_path);
+                    HashMap::new()
+                }
+            },
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => HashMap::new(),
+            Err(err) => {
+                warn!("Failed reading cache index {:?}: {err}", index_path);
+                HashMap::new()
+            }
+        };
 
         // Prune index entries whose files no longer exist on disk
         let before_len = entries.len();
         entries.retain(|_, meta| dir.join(&meta.filename).exists());
         let pruned = entries.len() != before_len;
+
+        // Sweep stale temp files (*.part / *.tmp) and orphaned *.bin files not referenced by index.json
+        let known_files: HashSet<String> = entries.values().map(|m| m.filename.clone()).collect();
+        if let Ok(read_dir) = fs::read_dir(&dir) {
+            for entry in read_dir.flatten() {
+                let path = entry.path();
+                if !path.is_file() {
+                    continue;
+                }
+                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if name == "index.json" || name == "index.json.corrupt" {
+                    continue;
+                }
+                let is_stale_tmp = name.ends_with(".part") || name.ends_with(".tmp");
+                let is_orphan_bin = name.ends_with(".bin") && !known_files.contains(name);
+                if is_stale_tmp || is_orphan_bin {
+                    let _ = fs::remove_file(&path);
+                }
+            }
+        }
 
         // Monotonic logical clock avoids wall-clock granularity & clock-jump issues
         let max_seq = entries
@@ -94,24 +313,54 @@ impl NamespaceCache {
         self.dirty = true;
     }
 
-    /// Hot-path lookup: updates logical LRU counter in memory only (no synchronous disk flush).
+    /// Hot-path in-memory lookup (avoids blocking disk stat on Tokio async workers).
+    /// Stale entries are lazily pruned via `remove_entry` if async file open hits NotFound.
     fn get_path(&mut self, key: &str) -> Option<(PathBuf, String)> {
         let (filename, ct) = {
             let meta = self.entries.get(key)?;
             (meta.filename.clone(), meta.content_type.clone())
         };
         let full_path = self.dir.join(&filename);
-        if !full_path.exists() {
-            self.entries.remove(key);
-            self.dirty = true;
-            return None;
-        }
         let seq = self.next_seq();
         if let Some(meta) = self.entries.get_mut(key) {
             meta.last_accessed_ms = seq;
         }
         self.dirty = true;
         Some((full_path, ct))
+    }
+
+    fn get_path_by_base_url(&mut self, raw_url: &str) -> Option<(PathBuf, String)> {
+        if let Some(hit) = self.get_path(raw_url) {
+            return Some(hit);
+        }
+        let normalized = if let Some(rest) = raw_url.strip_prefix("http://") {
+            format!("https://{rest}")
+        } else {
+            raw_url.to_string()
+        };
+        if normalized != raw_url {
+            if let Some(hit) = self.get_path(&normalized) {
+                return Some(hit);
+            }
+        }
+        let base = normalized.split('?').next().unwrap_or(&normalized);
+        if base.is_empty() {
+            return None;
+        }
+        let base_with_q = format!("{base}?");
+        let best_key = self
+            .entries
+            .values()
+            .filter(|m| m.key == base || m.key.starts_with(&base_with_q))
+            .max_by_key(|m| (m.size_bytes, m.last_accessed_ms))
+            .map(|m| m.key.clone())?;
+        self.get_path(&best_key)
+    }
+
+    fn remove_entry(&mut self, key: &str) {
+        if self.entries.remove(key).is_some() {
+            self.dirty = true;
+        }
     }
 
     fn put_bytes(&mut self, key: &str, bytes: &[u8], content_type: &str) -> Result<PathBuf, String> {
@@ -122,7 +371,10 @@ impl NamespaceCache {
             .join(format!("{}.{}.{}.part", filename, std::process::id(), seq_id));
         let final_path = self.dir.join(&filename);
 
-        write_atomic(&tmp_path, &final_path, bytes)?;
+        if let Err(err) = write_atomic(&tmp_path, &final_path, bytes) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
 
         let lru_seq = self.next_seq();
         self.entries.insert(
@@ -150,9 +402,7 @@ impl NamespaceCache {
         let final_path = self.dir.join(&filename);
         let size_bytes = fs::metadata(temp_path).map_err(|e| e.to_string())?.len();
 
-        if final_path.exists() {
-            let _ = fs::remove_file(&final_path);
-        }
+        // Atomic replace without pre-deleting final_path (Windows MoveFileExW supports overwrite)
         fs::rename(temp_path, &final_path).map_err(|e| e.to_string())?;
 
         let lru_seq = self.next_seq();
@@ -171,11 +421,44 @@ impl NamespaceCache {
         Ok(final_path)
     }
 
-    fn clear(&mut self) {
-        for meta in self.entries.values() {
-            let _ = fs::remove_file(self.dir.join(&meta.filename));
+    fn clear(&mut self, protected_files: &HashSet<PathBuf>) {
+        let mut kept = HashMap::new();
+        for (key, meta) in self.entries.drain() {
+            let path = self.dir.join(&meta.filename);
+            match fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    warn!("Deferred removing busy cache file {:?}: {err}", path);
+                    kept.insert(key, meta);
+                }
+            }
         }
-        self.entries.clear();
+        self.entries = kept;
+        let kept_files: HashSet<String> = self
+            .entries
+            .values()
+            .map(|m| m.filename.clone())
+            .collect();
+
+        // Also sweep orphaned .bin / stale .part files that may not be tracked in entries
+        if let Ok(read_dir) = fs::read_dir(&self.dir) {
+            for entry in read_dir.flatten() {
+                let path = entry.path();
+                if !path.is_file() || protected_files.contains(&path) {
+                    continue;
+                }
+                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if name == "index.json" || name.ends_with(".tmp") || kept_files.contains(name) {
+                    continue;
+                }
+                if name.ends_with(".bin") || name.ends_with(".part") {
+                    let _ = fs::remove_file(&path);
+                }
+            }
+        }
         self.dirty = true;
     }
 
@@ -184,9 +467,6 @@ impl NamespaceCache {
     }
 
     fn evict_if_needed(&mut self) {
-        if self.max_bytes == 0 {
-            return;
-        }
         let mut total = self.total_bytes();
         if total <= self.max_bytes {
             return;
@@ -210,9 +490,20 @@ impl NamespaceCache {
             if total <= self.max_bytes {
                 break;
             }
-            let _ = fs::remove_file(self.dir.join(filename));
-            self.entries.remove(&key);
-            total = total.saturating_sub(size);
+            let file_path = self.dir.join(&filename);
+            match fs::remove_file(&file_path) {
+                Ok(()) => {
+                    self.entries.remove(&key);
+                    total = total.saturating_sub(size);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    self.entries.remove(&key);
+                    total = total.saturating_sub(size);
+                }
+                Err(err) => {
+                    warn!("Skipped evicting locked cache file {:?}: {err}", file_path);
+                }
+            }
         }
     }
 
@@ -240,17 +531,20 @@ pub struct CacheManager {
     audio: Arc<Mutex<NamespaceCache>>,
     index_io_lock: Arc<Mutex<()>>,
     stream_registry: Arc<Mutex<HashMap<String, RegisteredStream>>>,
-    in_flight_audio: Arc<Mutex<HashSet<String>>>,
+    in_flight_audio: Arc<Mutex<HashMap<String, Arc<InFlightAudio>>>>,
+    in_flight_covers: Arc<Mutex<HashMap<String, Arc<Notify>>>>,
 }
 
 impl CacheManager {
     pub fn new(cache_root: PathBuf, cover_limit_mb: u64, audio_limit_mb: u64) -> Self {
+        let safe_cover_mb = clamp_cover_limit_mb(cover_limit_mb);
+        let safe_audio_mb = clamp_audio_limit_mb(audio_limit_mb);
         let covers_dir = cache_root.join("covers");
         let audio_dir = cache_root.join("audio");
-        let covers = NamespaceCache::open(covers_dir, cover_limit_mb.saturating_mul(1024 * 1024));
+        let covers = NamespaceCache::open(covers_dir, safe_cover_mb.saturating_mul(1024 * 1024));
         let audio = NamespaceCache::open(
             audio_dir.clone(),
-            audio_limit_mb.saturating_mul(1024 * 1024),
+            safe_audio_mb.saturating_mul(1024 * 1024),
         );
 
         Self {
@@ -259,7 +553,8 @@ impl CacheManager {
             audio: Arc::new(Mutex::new(audio)),
             index_io_lock: Arc::new(Mutex::new(())),
             stream_registry: Arc::new(Mutex::new(HashMap::new())),
-            in_flight_audio: Arc::new(Mutex::new(HashSet::new())),
+            in_flight_audio: Arc::new(Mutex::new(HashMap::new())),
+            in_flight_covers: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -311,20 +606,45 @@ impl CacheManager {
         self.covers.lock().ok()?.get_path(url)
     }
 
+    pub fn get_cover_any_size(&self, url: &str) -> Option<(PathBuf, String)> {
+        self.covers.lock().ok()?.get_path_by_base_url(url)
+    }
+
+    pub fn begin_or_wait_cover(&self, url: &str) -> Option<CoverFetchSlot> {
+        let mut map = self.in_flight_covers.lock().ok()?;
+        if let Some(existing) = map.get(url) {
+            return Some(CoverFetchSlot::Follower(Arc::clone(existing)));
+        }
+        let notify = Arc::new(Notify::new());
+        map.insert(url.to_string(), Arc::clone(&notify));
+        Some(CoverFetchSlot::Owner(InFlightCoverGuard {
+            key: url.to_string(),
+            notify,
+            map: Arc::clone(&self.in_flight_covers),
+        }))
+    }
+
+    pub fn remove_cover(&self, url: &str) {
+        if let Ok(mut g) = self.covers.lock() {
+            g.remove_entry(url);
+        }
+    }
+
     pub fn put_cover(&self, url: &str, bytes: &[u8], content_type: &str) -> Result<PathBuf, String> {
-        let res = self
-            .covers
+        self.covers
             .lock()
             .map_err(|_| "cover cache lock poisoned".to_string())?
-            .put_bytes(url, bytes, content_type);
-        if res.is_ok() {
-            self.flush_dirty_indexes();
-        }
-        res
+            .put_bytes(url, bytes, content_type)
     }
 
     pub fn get_audio(&self, key: &str) -> Option<(PathBuf, String)> {
         self.audio.lock().ok()?.get_path(key)
+    }
+
+    pub fn remove_audio(&self, key: &str) {
+        if let Ok(mut g) = self.audio.lock() {
+            g.remove_entry(key);
+        }
     }
 
     pub fn audio_temp_path(&self, key: &str) -> PathBuf {
@@ -339,37 +659,50 @@ impl CacheManager {
         temp_path: &Path,
         content_type: &str,
     ) -> Result<PathBuf, String> {
-        let res = self
-            .audio
+        self.audio
             .lock()
             .map_err(|_| "audio cache lock poisoned".to_string())?
-            .commit_temp_file(key, temp_path, content_type);
-        if res.is_ok() {
-            self.flush_dirty_indexes();
-        }
-        res
+            .commit_temp_file(key, temp_path, content_type)
     }
 
-    pub fn try_begin_audio_download(&self, key: &str) -> bool {
-        if let Ok(mut set) = self.in_flight_audio.lock() {
-            set.insert(key.to_string())
-        } else {
-            false
+    /// Atomically returns an existing progressive download tracker or creates a new one.
+    /// The boolean indicates whether the caller owns spawning the single background writer task.
+    pub fn get_or_begin_audio_download(
+        &self,
+        key: &str,
+        default_content_type: &str,
+    ) -> Option<(Arc<InFlightAudio>, bool)> {
+        let mut map = self.in_flight_audio.lock().ok()?;
+        if let Some(existing) = map.get(key) {
+            return Some((Arc::clone(existing), false));
         }
+        let temp_path = self.audio_temp_path(key);
+        let tracker = Arc::new(InFlightAudio::new(
+            temp_path,
+            default_content_type.to_string(),
+        ));
+        map.insert(key.to_string(), Arc::clone(&tracker));
+        Some((tracker, true))
     }
 
-    pub fn finish_audio_download(&self, key: &str) {
-        if let Ok(mut set) = self.in_flight_audio.lock() {
-            set.remove(key);
+    pub fn finish_audio_download(&self, key: &str, expected: &Arc<InFlightAudio>) {
+        if let Ok(mut map) = self.in_flight_audio.lock() {
+            if let Some(cur) = map.get(key) {
+                if Arc::ptr_eq(cur, expected) {
+                    map.remove(key);
+                }
+            }
         }
     }
 
     pub fn set_limits(&self, cover_limit_mb: u64, audio_limit_mb: u64) {
+        let safe_cover_mb = clamp_cover_limit_mb(cover_limit_mb);
+        let safe_audio_mb = clamp_audio_limit_mb(audio_limit_mb);
         if let Ok(mut g) = self.covers.lock() {
-            g.set_limit_mb(cover_limit_mb);
+            g.set_limit_mb(safe_cover_mb);
         }
         if let Ok(mut g) = self.audio.lock() {
-            g.set_limit_mb(audio_limit_mb);
+            g.set_limit_mb(safe_audio_mb);
         }
         self.flush_dirty_indexes();
     }
@@ -398,26 +731,41 @@ impl CacheManager {
     }
 
     pub fn clear(&self, target: &str) {
+        let empty = HashSet::new();
+        let cancel_in_flight = || -> HashSet<PathBuf> {
+            let mut active_temps = HashSet::new();
+            if let Ok(mut map) = self.in_flight_audio.lock() {
+                // Drain so new playback of the same track starts a fresh download immediately
+                for (_, tracker) in map.drain() {
+                    tracker.cancel();
+                    active_temps.insert(tracker.temp_path.clone());
+                }
+            }
+            active_temps
+        };
+
         match target {
             "covers" => {
                 if let Ok(mut g) = self.covers.lock() {
-                    g.clear();
+                    g.clear(&empty);
                 }
             }
             "audio" => {
+                let protected = cancel_in_flight();
                 if let Ok(mut g) = self.audio.lock() {
-                    g.clear();
+                    g.clear(&protected);
                 }
                 if let Ok(mut reg) = self.stream_registry.lock() {
                     reg.clear();
                 }
             }
             _ => {
+                let protected = cancel_in_flight();
                 if let Ok(mut g) = self.covers.lock() {
-                    g.clear();
+                    g.clear(&empty);
                 }
                 if let Ok(mut g) = self.audio.lock() {
-                    g.clear();
+                    g.clear(&protected);
                 }
                 if let Ok(mut reg) = self.stream_registry.lock() {
                     reg.clear();
@@ -527,6 +875,98 @@ mod tests {
 
         manager.clear("audio");
         assert_eq!(manager.stream_registry.lock().unwrap().len(), 0);
+
+        let _ = fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn open_recovers_corrupt_index_and_sweeps_orphan_and_part_files() {
+        let temp_root = unique_test_dir("sweep");
+        fs::create_dir_all(&temp_root).unwrap();
+        let corrupt_idx = temp_root.join("index.json");
+        let orphan_bin = temp_root.join("deadbeef.bin");
+        let stale_part = temp_root.join("stale.dl.part");
+        fs::write(&corrupt_idx, b"{broken json").unwrap();
+        fs::write(&orphan_bin, b"orphan data").unwrap();
+        fs::write(&stale_part, b"partial").unwrap();
+
+        let cache = NamespaceCache::open(temp_root.clone(), 1024);
+        assert_eq!(cache.entries.len(), 0);
+        assert!(!orphan_bin.exists());
+        assert!(!stale_part.exists());
+        assert!(temp_root.join("index.json.corrupt").exists());
+
+        let _ = fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn in_flight_begin_commit_transitions_once() {
+        let tracker = InFlightAudio::new(PathBuf::from("dummy.part"), "audio/flac".into());
+        assert_eq!(tracker.status(), IN_FLIGHT_DOWNLOADING);
+        assert!(tracker.begin_commit());
+        assert_eq!(tracker.status(), IN_FLIGHT_COMMITTING);
+        assert!(!tracker.begin_commit());
+        tracker.mark_completed();
+        assert_eq!(tracker.status(), IN_FLIGHT_COMPLETED);
+    }
+
+    #[test]
+    fn zero_max_bytes_evicts_instead_of_growing_unbounded() {
+        let temp_root = unique_test_dir("zero_limit");
+        let mut cache = NamespaceCache::open(temp_root.clone(), 0);
+        cache.put_bytes("a", b"12345", "image/jpeg").unwrap();
+        assert_eq!(cache.entries.len(), 0);
+        assert_eq!(cache.total_bytes(), 0);
+        let _ = fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn audio_clear_drains_in_flight_trackers_for_fresh_redownload() {
+        let temp_root = unique_test_dir("drain_inflight");
+        let manager = CacheManager::new(temp_root.clone(), 64, 128);
+        let (first, is_owner_1) = manager
+            .get_or_begin_audio_download("100_lossless_flac", "audio/flac")
+            .unwrap();
+        assert!(is_owner_1);
+
+        manager.clear("audio");
+        assert!(first.is_cancelled());
+
+        let (second, is_owner_2) = manager
+            .get_or_begin_audio_download("100_lossless_flac", "audio/flac")
+            .unwrap();
+        assert!(is_owner_2);
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert!(!second.is_cancelled());
+
+        let _ = fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn get_cover_any_size_matches_param_variants_by_base_url() {
+        let temp_root = unique_test_dir("cover_base");
+        let manager = CacheManager::new(temp_root.clone(), 64, 128);
+
+        manager
+            .put_cover(
+                "https://p1.music.126.net/abc/cover.jpg?param=120y120",
+                b"small",
+                "image/jpeg",
+            )
+            .unwrap();
+        let big_path = manager
+            .put_cover(
+                "https://p1.music.126.net/abc/cover.jpg?param=640y640",
+                b"larger-cover-bytes",
+                "image/jpeg",
+            )
+            .unwrap();
+
+        let (matched_path, ct) = manager
+            .get_cover_any_size("http://p1.music.126.net/abc/cover.jpg")
+            .expect("should match cached sized variant by base URL");
+        assert_eq!(matched_path, big_path);
+        assert_eq!(ct, "image/jpeg");
 
         let _ = fs::remove_dir_all(&temp_root);
     }

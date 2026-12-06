@@ -1,4 +1,4 @@
-import { useRef, useState, type MouseEvent } from "react";
+import { useRef, useState, type PointerEvent } from "react";
 import {
   ChevronDown,
   ChevronUp,
@@ -35,53 +35,115 @@ function ProgressRail() {
 
   const barRef = useRef<HTMLDivElement | null>(null);
   const [hoverPercent, setHoverPercent] = useState<number | null>(null);
+  const [dragPercent, setDragPercent] = useState<number | null>(null);
 
-  const progressPct =
-    durationSec > 0
-      ? Math.max(0, Math.min(100, (currentTimeSec / durationSec) * 100))
-      : 0;
+  const isDragging = dragPercent !== null;
+  const livePercent =
+    dragPercent !== null
+      ? dragPercent
+      : durationSec > 0
+        ? Math.max(0, Math.min(1, currentTimeSec / durationSec))
+        : 0;
+  const progressPct = livePercent * 100;
+  const previewPercent = dragPercent ?? hoverPercent;
 
-  const calcPercent = (e: MouseEvent<HTMLDivElement>): number => {
+  const calcPercentFromClientX = (clientX: number): number => {
     const rect = barRef.current?.getBoundingClientRect();
     if (!rect || rect.width <= 0) return 0;
-    return Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+    return Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
   };
 
-  const handleProgressMove = (e: MouseEvent<HTMLDivElement>) => {
-    if (!hasTrack || durationSec <= 0) return;
-    setHoverPercent(calcPercent(e));
+  const handlePointerDown = (e: PointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0 || !hasTrack || durationSec <= 0) return;
+    e.preventDefault();
+    e.currentTarget.setPointerCapture(e.pointerId);
+    const pct = calcPercentFromClientX(e.clientX);
+    setDragPercent(pct);
+    setHoverPercent(pct);
   };
 
-  const handleProgressClick = (e: MouseEvent<HTMLDivElement>) => {
+  const handlePointerMove = (e: PointerEvent<HTMLDivElement>) => {
     if (!hasTrack || durationSec <= 0) return;
-    seek(calcPercent(e) * durationSec);
+    const pct = calcPercentFromClientX(e.clientX);
+    if (dragPercent !== null) {
+      setDragPercent(pct);
+    }
+    setHoverPercent(pct);
+  };
+
+  const isPointerInsideBar = (clientX: number, clientY: number): boolean => {
+    const rect = barRef.current?.getBoundingClientRect();
+    if (!rect) return false;
+    return (
+      clientX >= rect.left &&
+      clientX <= rect.right &&
+      clientY >= rect.top &&
+      clientY <= rect.bottom
+    );
+  };
+
+  const handlePointerUp = (e: PointerEvent<HTMLDivElement>) => {
+    if (dragPercent === null) return;
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    }
+    const finalPct = calcPercentFromClientX(e.clientX);
+    setDragPercent(null);
+    if (!isPointerInsideBar(e.clientX, e.clientY)) {
+      setHoverPercent(null);
+    }
+    if (hasTrack && durationSec > 0) {
+      seek(finalPct * durationSec);
+    }
+  };
+
+  const handlePointerCancel = (e: PointerEvent<HTMLDivElement>) => {
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    }
+    setDragPercent(null);
+    setHoverPercent(null);
   };
 
   return (
     <div
       ref={barRef}
-      onMouseMove={handleProgressMove}
-      onMouseLeave={() => setHoverPercent(null)}
-      onClick={handleProgressClick}
-      className="group/bar absolute -top-[4px] left-0 right-0 h-[9px] flex items-center cursor-pointer z-20"
+      onPointerDown={handlePointerDown}
+      onPointerMove={handlePointerMove}
+      onPointerUp={handlePointerUp}
+      onPointerCancel={handlePointerCancel}
+      onMouseLeave={() => {
+        if (!isDragging) setHoverPercent(null);
+      }}
+      className="group/bar absolute -top-[4px] left-0 right-0 h-[11px] flex items-center cursor-pointer touch-none z-20"
     >
-      <div className="relative w-full h-[2px] group-hover/bar:h-[4px] bg-white/[0.08] transition-all duration-150">
+      <div
+        className={`relative w-full bg-white/[0.08] transition-all duration-150 ${
+          isDragging ? "h-[4px]" : "h-[2px] group-hover/bar:h-[4px]"
+        }`}
+      >
         <div
           className="h-full bg-ink-primary relative"
           style={{ width: `${progressPct}%` }}
         >
           {hasTrack && (
-            <span className="absolute right-0 top-1/2 -translate-y-1/2 translate-x-1/2 w-[7px] h-[7px] rounded-full bg-signal opacity-90 group-hover/bar:scale-125 transition-transform" />
+            <span
+              className={`absolute right-0 top-1/2 -translate-y-1/2 translate-x-1/2 w-[7px] h-[7px] rounded-full bg-signal transition-transform ${
+                isDragging
+                  ? "opacity-100 scale-125"
+                  : "opacity-90 group-hover/bar:scale-125"
+              }`}
+            />
           )}
         </div>
       </div>
 
-      {hoverPercent !== null && durationSec > 0 && (
+      {previewPercent !== null && durationSec > 0 && (
         <div
           className="absolute -top-7 -translate-x-1/2 px-2 py-0.5 rounded-cover bg-elevated border border-strong font-mono-num text-[10px] text-ink-primary pointer-events-none whitespace-nowrap shadow-lg"
-          style={{ left: `${hoverPercent * 100}%` }}
+          style={{ left: `${previewPercent * 100}%` }}
         >
-          {formatSeconds(hoverPercent * durationSec)} /{" "}
+          {formatSeconds(previewPercent * durationSec)} /{" "}
           {formatSeconds(durationSec)}
         </div>
       )}

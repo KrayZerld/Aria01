@@ -1,9 +1,13 @@
+#[cfg(not(target_os = "macos"))]
+use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use souvlaki::{MediaControlEvent, MediaControls, MediaMetadata, MediaPlayback, MediaPosition, PlatformConfig};
 use tauri::{AppHandle, Emitter, Manager};
+#[cfg(not(target_os = "macos"))]
+use tracing::debug;
 use tracing::{info, warn};
 
 #[cfg(target_os = "windows")]
@@ -33,24 +37,77 @@ pub struct MediaPlaybackInput {
     pub position_ms: u64,
 }
 
+#[derive(Default)]
+enum ControlsState {
+    #[default]
+    Uninitialized,
+    Ready(MediaControls),
+    Failed,
+}
+
+#[cfg(not(target_os = "macos"))]
+enum MediaCommand {
+    Metadata(AppHandle, MediaMetadataInput),
+    Playback(AppHandle, MediaPlaybackInput),
+}
+
 #[derive(Clone, Default)]
 pub struct MediaControlsManager {
-    inner: Arc<Mutex<Option<MediaControls>>>,
+    inner: Arc<Mutex<ControlsState>>,
+    #[cfg(not(target_os = "macos"))]
+    worker_tx: Arc<Mutex<Option<SyncSender<MediaCommand>>>>,
 }
 
 impl MediaControlsManager {
     pub fn new() -> Self {
         Self {
-            inner: Arc::new(Mutex::new(None)),
+            inner: Arc::new(Mutex::new(ControlsState::Uninitialized)),
+            #[cfg(not(target_os = "macos"))]
+            worker_tx: Arc::new(Mutex::new(None)),
         }
     }
 
-    fn ensure_initialized(&self, app: &AppHandle) {
-        let mut guard = match self.inner.lock() {
-            Ok(g) => g,
-            Err(_) => return,
+    #[cfg(not(target_os = "macos"))]
+    fn send_to_worker(&self, cmd: MediaCommand) {
+        let sender = {
+            let Ok(mut slot) = self.worker_tx.lock() else {
+                return;
+            };
+            if let Some(ref tx) = *slot {
+                tx.clone()
+            } else {
+                let (tx, rx) = mpsc::sync_channel::<MediaCommand>(64);
+                let mgr = self.clone();
+                if let Err(err) = std::thread::Builder::new()
+                    .name("aria-smtc".into())
+                    .spawn(move || {
+                        while let Ok(item) = rx.recv() {
+                            match item {
+                                MediaCommand::Metadata(app, input) => {
+                                    mgr.apply_metadata_sync(&app, input);
+                                }
+                                MediaCommand::Playback(app, input) => {
+                                    mgr.apply_playback_sync(&app, input);
+                                }
+                            }
+                        }
+                    })
+                {
+                    warn!("Failed to spawn system media controls worker thread: {err}");
+                    return;
+                }
+                *slot = Some(tx.clone());
+                tx
+            }
         };
-        if guard.is_some() {
+
+        if let Err(TrySendError::Full(_)) = sender.try_send(cmd) {
+            debug!("Dropping stale system media control update because worker queue is full");
+        }
+    }
+
+    fn ensure_initialized_locked(state: &mut ControlsState, app: &AppHandle) {
+        if !matches!(state, ControlsState::Uninitialized) {
             return;
         }
 
@@ -114,21 +171,23 @@ impl MediaControlsManager {
                     }
                 }) {
                     warn!("Failed to attach souvlaki media control listener: {err:?}");
+                    *state = ControlsState::Failed;
                 } else {
                     info!("Initialized souvlaki system media controls");
-                    *guard = Some(controls);
+                    *state = ControlsState::Ready(controls);
                 }
             }
             Err(err) => {
-                warn!("System media controls unavailable: {err:?}");
+                warn!("System media controls unavailable (disabling further retries): {err:?}");
+                *state = ControlsState::Failed;
             }
         }
     }
 
-    pub fn update_metadata(&self, app: &AppHandle, input: MediaMetadataInput) {
-        self.ensure_initialized(app);
+    fn apply_metadata_sync(&self, app: &AppHandle, input: MediaMetadataInput) {
         if let Ok(mut guard) = self.inner.lock() {
-            if let Some(controls) = guard.as_mut() {
+            Self::ensure_initialized_locked(&mut guard, app);
+            if let ControlsState::Ready(controls) = &mut *guard {
                 let meta = MediaMetadata {
                     title: Some(input.title.as_str()),
                     artist: Some(input.artist.as_str()),
@@ -141,10 +200,10 @@ impl MediaControlsManager {
         }
     }
 
-    pub fn update_playback(&self, app: &AppHandle, input: MediaPlaybackInput) {
-        self.ensure_initialized(app);
+    fn apply_playback_sync(&self, app: &AppHandle, input: MediaPlaybackInput) {
         if let Ok(mut guard) = self.inner.lock() {
-            if let Some(controls) = guard.as_mut() {
+            Self::ensure_initialized_locked(&mut guard, app);
+            if let ControlsState::Ready(controls) = &mut *guard {
                 let progress = Some(MediaPosition(Duration::from_millis(input.position_ms)));
                 let playback = if input.playing {
                     MediaPlayback::Playing { progress }
@@ -153,6 +212,38 @@ impl MediaControlsManager {
                 };
                 let _ = controls.set_playback(playback);
             }
+        }
+    }
+
+    pub fn update_metadata(&self, app: &AppHandle, input: MediaMetadataInput) {
+        #[cfg(target_os = "macos")]
+        {
+            let mgr = self.clone();
+            let app_handle = app.clone();
+            let app_for_closure = app_handle.clone();
+            let _ = app_handle.run_on_main_thread(move || {
+                mgr.apply_metadata_sync(&app_for_closure, input);
+            });
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            self.send_to_worker(MediaCommand::Metadata(app.clone(), input));
+        }
+    }
+
+    pub fn update_playback(&self, app: &AppHandle, input: MediaPlaybackInput) {
+        #[cfg(target_os = "macos")]
+        {
+            let mgr = self.clone();
+            let app_handle = app.clone();
+            let app_for_closure = app_handle.clone();
+            let _ = app_handle.run_on_main_thread(move || {
+                mgr.apply_playback_sync(&app_for_closure, input);
+            });
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            self.send_to_worker(MediaCommand::Playback(app.clone(), input));
         }
     }
 }

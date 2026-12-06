@@ -1,11 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import QRCode from "qrcode";
-import { KeyRound, Loader2, QrCode, RefreshCw, X } from "lucide-react";
+import { ExternalLink, Globe, KeyRound, Loader2, X } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 import { getErrorMessage, tauriApi } from "@/services/tauriApi";
 import { useAuthStore } from "@/stores/useAuthStore";
-
-const MAX_QR_POLL_ERRORS = 5;
 
 export function LoginModal() {
   const { loginModalOpen, closeLoginModal, setAuthenticated } = useAuthStore(
@@ -15,12 +12,14 @@ export function LoginModal() {
       setAuthenticated: s.setAuthenticated,
     }))
   );
-  const [tab, setTab] = useState<"qr" | "cookie">("qr");
+  const [tab, setTab] = useState<"web" | "cookie">("web");
 
-  const [qrDataUrl, setQrDataUrl] = useState<string>("");
-  const [qrStatus, setQrStatus] = useState<string>("正在生成二维码...");
-  const [qrExpired, setQrExpired] = useState(false);
-  const [qrLoading, setQrLoading] = useState(false);
+  const [webOpening, setWebOpening] = useState(false);
+  const [webPolling, setWebPolling] = useState(false);
+  const [webStatus, setWebStatus] = useState<string>(
+    "在独立官方页面中完成扫码、短信或密码登录，成功后将自动同步会话"
+  );
+  const [webError, setWebError] = useState<string | null>(null);
   const pollTimerRef = useRef<number | null>(null);
   const flowIdRef = useRef<number>(0);
 
@@ -28,123 +27,93 @@ export function LoginModal() {
   const [cookieError, setCookieError] = useState<string | null>(null);
   const [cookieSubmitting, setCookieSubmitting] = useState(false);
 
-  const stopPolling = useCallback(() => {
+  const stopPolling = useCallback((closeWindow = false) => {
     flowIdRef.current += 1;
     if (pollTimerRef.current !== null) {
       window.clearTimeout(pollTimerRef.current);
       pollTimerRef.current = null;
     }
+    setWebPolling(false);
+    if (closeWindow) {
+      void tauriApi.authWebLoginClose().catch(() => {});
+    }
   }, []);
 
-  const initQrFlow = useCallback(async () => {
-    stopPolling();
+  const handleOpenWebLogin = useCallback(async () => {
+    stopPolling(false);
     const myFlowId = flowIdRef.current;
-    let consecutiveErrors = 0;
 
-    setQrLoading(true);
-    setQrExpired(false);
-    setQrStatus("正在生成二维码...");
+    setWebOpening(true);
+    setWebError(null);
+    setWebStatus("正在打开网易云音乐官方登录窗口...");
 
-    const scheduleNextPoll = (key: string) => {
+    const scheduleCheck = () => {
       if (flowIdRef.current !== myFlowId) return;
       pollTimerRef.current = window.setTimeout(async () => {
         if (flowIdRef.current !== myFlowId) return;
         try {
-          const res = await tauriApi.authQrCheck(key);
+          const res = await tauriApi.authWebLoginCheck();
           if (flowIdRef.current !== myFlowId) return;
-          consecutiveErrors = 0;
 
-          if (res.code === 800) {
-            setQrExpired(true);
-            setQrStatus("二维码已过期，点击刷新");
-            return;
-          }
-          if (res.code === 801) {
-            setQrStatus("请使用网易云音乐 App 扫码登录");
-            scheduleNextPoll(key);
-            return;
-          }
-          if (res.code === 802) {
-            setQrStatus("已扫码，请在手机端确认授权");
-            scheduleNextPoll(key);
-            return;
-          }
-          if (res.code === 803) {
-            setQrStatus("授权成功，正在同步账号与曲库...");
-            let profile = res.profile;
-            if (!profile) {
-              profile = await tauriApi.authGetAccount().catch(() => null);
-            }
-            if (!profile) {
-              await new Promise((r) => window.setTimeout(r, 400));
-              profile = await tauriApi.authGetAccount().catch(() => null);
-            }
-            if (flowIdRef.current !== myFlowId) return;
-
-            if (profile) {
-              await setAuthenticated(profile, res.persistWarning);
-            } else {
-              setQrExpired(true);
-              setQrStatus(
-                "授权完成但未获取到账号信息，请刷新重试或改用 Cookie 导入"
-              );
-            }
+          if (res.status === "authenticated" && res.result) {
+            setWebPolling(false);
+            setWebStatus("登录成功，正在同步账号与曲库...");
+            await setAuthenticated(res.result.profile, res.result.persistWarning);
             return;
           }
 
-          setQrStatus(
-            `登录状态异常 (code=${res.code})${res.message ? `：${res.message}` : ""}`
-          );
-          scheduleNextPoll(key);
+          if (res.status === "closed") {
+            setWebPolling(false);
+            setWebStatus("官方登录窗口已关闭，如需登录请重新打开");
+            return;
+          }
+
+          scheduleCheck();
         } catch (err) {
           if (flowIdRef.current !== myFlowId) return;
-          consecutiveErrors += 1;
-          const msg = getErrorMessage(err);
-          if (consecutiveErrors >= MAX_QR_POLL_ERRORS) {
-            setQrExpired(true);
-            setQrStatus(`轮询连续失败：${msg}，请点击刷新重试`);
-            return;
-          }
-          setQrStatus(`轮询状态失败（重试 ${consecutiveErrors}/${MAX_QR_POLL_ERRORS}）：${msg}`);
-          scheduleNextPoll(key);
+          setWebPolling(false);
+          setWebError(`读取登录状态失败：${getErrorMessage(err)}`);
         }
-      }, 2000);
+      }, 1200);
     };
 
     try {
-      const { unikey, qrUrl } = await tauriApi.authQrCreate();
+      await tauriApi.authWebLoginOpen();
       if (flowIdRef.current !== myFlowId) return;
-      const dataUrl = await QRCode.toDataURL(qrUrl, {
-        width: 200,
-        margin: 2,
-        color: {
-          dark: "#09090b",
-          light: "#f5f5f7",
-        },
-      });
-      if (flowIdRef.current !== myFlowId) return;
-      setQrDataUrl(dataUrl);
-      setQrStatus("请使用网易云音乐 App 扫码登录");
-      setQrLoading(false);
-      scheduleNextPoll(unikey);
+      setWebOpening(false);
+      setWebPolling(true);
+      setWebStatus(
+        "请在弹出的官方页面点击右上角「登录」，登录完成后将自动捕获凭证并关闭窗口"
+      );
+      scheduleCheck();
     } catch (err) {
       if (flowIdRef.current !== myFlowId) return;
-      setQrLoading(false);
-      setQrExpired(true);
-      setQrStatus(`获取二维码失败：${getErrorMessage(err)}`);
+      setWebOpening(false);
+      setWebPolling(false);
+      setWebError(`无法打开官方登录窗口：${getErrorMessage(err)}`);
     }
   }, [setAuthenticated, stopPolling]);
 
   useEffect(() => {
-    if (loginModalOpen && tab === "qr") {
-      void initQrFlow();
-    } else {
-      stopPolling();
+    if (!loginModalOpen) {
+      stopPolling(true);
+      setWebError(null);
+      setCookieError(null);
+      setWebStatus(
+        "在独立官方页面中完成扫码、短信或密码登录，成功后将自动同步会话"
+      );
     }
-    return () => stopPolling();
-  }, [loginModalOpen, tab, initQrFlow, stopPolling]);
+    return () => {
+      stopPolling(false);
+    };
+  }, [loginModalOpen, stopPolling]);
 
   if (!loginModalOpen) return null;
+
+  const handleClose = () => {
+    stopPolling(true);
+    closeLoginModal();
+  };
 
   const handleImportCookie = async () => {
     setCookieError(null);
@@ -163,7 +132,7 @@ export function LoginModal() {
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75">
-      <div className="w-[392px] rounded-cover bg-surface border border-strong shadow-2xl overflow-hidden">
+      <div className="w-[412px] rounded-cover bg-surface border border-strong shadow-2xl overflow-hidden">
         {/* Header */}
         <div className="px-5 py-4 flex items-center justify-between border-b border-hairline select-none">
           <div>
@@ -176,7 +145,7 @@ export function LoginModal() {
           </div>
           <button
             type="button"
-            onClick={closeLoginModal}
+            onClick={handleClose}
             aria-label="关闭登录弹窗"
             className="w-7 h-7 flex items-center justify-center rounded-control text-ink-secondary hover:text-ink-primary hover:bg-white/[0.05] transition-colors"
           >
@@ -188,19 +157,22 @@ export function LoginModal() {
         <div className="px-5 pt-4 flex gap-2 select-none">
           <button
             type="button"
-            onClick={() => setTab("qr")}
+            onClick={() => setTab("web")}
             className={`flex-1 h-8 rounded-control text-[12px] font-medium flex items-center justify-center gap-1.5 border transition-colors ${
-              tab === "qr"
+              tab === "web"
                 ? "bg-elevated border-strong text-ink-primary"
                 : "border-hairline text-ink-secondary hover:text-ink-primary"
             }`}
           >
-            <QrCode className="w-3.5 h-3.5" />
-            <span>扫码登录</span>
+            <Globe className="w-3.5 h-3.5" />
+            <span>官方网页登录</span>
           </button>
           <button
             type="button"
-            onClick={() => setTab("cookie")}
+            onClick={() => {
+              stopPolling(true);
+              setTab("cookie");
+            }}
             className={`flex-1 h-8 rounded-control text-[12px] font-medium flex items-center justify-center gap-1.5 border transition-colors ${
               tab === "cookie"
                 ? "bg-elevated border-strong text-ink-primary"
@@ -214,37 +186,53 @@ export function LoginModal() {
 
         {/* Body */}
         <div className="p-5">
-          {tab === "qr" ? (
-            <div className="flex flex-col items-center">
-              <div className="relative w-[196px] h-[196px] rounded-cover bg-canvas border border-hairline flex items-center justify-center overflow-hidden">
-                {qrLoading ? (
-                  <Loader2 className="w-5 h-5 text-ink-secondary animate-spin" />
-                ) : qrDataUrl ? (
-                  <img
-                    src={qrDataUrl}
-                    alt="网易云扫码登录"
-                    className={`w-full h-full object-contain ${
-                      qrExpired ? "opacity-25" : ""
+          {tab === "web" ? (
+            <div className="space-y-4">
+              <div className="p-4 rounded-cover bg-canvas border border-hairline space-y-2.5">
+                <div className="flex items-center gap-2 font-mono-num text-[10px] tracking-[0.12em] uppercase text-ink-muted">
+                  <span
+                    className={`w-1.5 h-1.5 rounded-full ${
+                      webPolling ? "bg-signal signal-pulse" : "bg-ink-muted"
                     }`}
                   />
-                ) : null}
-
-                {qrExpired && !qrLoading && (
-                  <button
-                    type="button"
-                    onClick={() => void initQrFlow()}
-                    className="absolute inset-0 flex flex-col items-center justify-center gap-1.5 bg-black/65 text-ink-primary text-[12px] hover:bg-black/75 transition-colors"
-                  >
-                    <RefreshCw className="w-4 h-4" />
-                    <span>点击刷新二维码</span>
-                  </button>
+                  <span>
+                    {webPolling
+                      ? "WAITING FOR OFFICIAL SIGN-IN"
+                      : "OFFICIAL MUSIC.163.COM SESSION"}
+                  </span>
+                </div>
+                <p className="text-[12.5px] text-ink-secondary leading-relaxed select-text">
+                  {webStatus}
+                </p>
+                {webError && (
+                  <p className="text-[12px] text-signal select-text">
+                    {webError}
+                  </p>
                 )}
               </div>
-              <p className="mt-3.5 text-[12px] text-ink-secondary text-center select-text">
-                {qrStatus}
-              </p>
-              <p className="mt-1 text-[11px] text-ink-muted text-center">
-                凭证仅存储于系统原生密钥链，不以明文落盘
+
+              <button
+                type="button"
+                disabled={webOpening}
+                onClick={() => void handleOpenWebLogin()}
+                className="w-full h-9 rounded-control bg-ink-primary hover:opacity-90 disabled:opacity-45 text-ink-inverse text-[12.5px] font-semibold flex items-center justify-center gap-2 transition-opacity"
+              >
+                {webOpening || webPolling ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <ExternalLink className="w-3.5 h-3.5" />
+                )}
+                <span>
+                  {webOpening
+                    ? "正在打开..."
+                    : webPolling
+                      ? "重新聚焦官方登录窗口"
+                      : "打开网易云官方登录窗口"}
+                </span>
+              </button>
+
+              <p className="text-[11px] text-ink-muted text-center leading-relaxed">
+                无痕隔离官方环境，自动规避第三方扫码风控；凭证仅存于系统原生密钥链
               </p>
             </div>
           ) : (

@@ -4,9 +4,19 @@
     "windows": [
       {
         "label": "main",
+        "title": "Aria01",
+        "width": 1180,
+        "height": 760,
+        "minWidth": 920,
+        "minHeight": 620,
+        "center": true,
         "decorations": true,
         "titleBarStyle": "Overlay",
-        "hiddenTitle": true
+        "hiddenTitle": true,
+        "transparent": false,
+        "backgroundColor": "#09090b",
+        "resizable": true,
+        "shadow": true
       }
     ]
   }

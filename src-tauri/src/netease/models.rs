@@ -131,27 +131,23 @@ pub struct ArtistDetail {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ArtistSummary {
+    pub id: u64,
+    pub name: String,
+    pub avatar_url: String,
+    pub album_size: u64,
+    pub music_size: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SearchResult {
     pub tracks: Vec<Track>,
     pub playlists: Vec<PlaylistSummary>,
     pub albums: Vec<AlbumSummary>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct QrLoginKey {
-    pub unikey: String,
-    pub qr_url: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct QrCheckResult {
-    /// 800 = expired, 801 = waiting scan, 802 = scanned waiting confirm, 803 = success
-    pub code: i64,
-    pub message: String,
-    pub profile: Option<UserProfile>,
-    pub persist_warning: Option<String>,
+    pub artists: Vec<ArtistSummary>,
+    pub has_more: bool,
+    pub total: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -159,6 +155,14 @@ pub struct QrCheckResult {
 pub struct AuthImportResult {
     pub profile: UserProfile,
     pub persist_warning: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebLoginCheckResult {
+    /// "pending" | "closed" | "authenticated"
+    pub status: String,
+    pub result: Option<AuthImportResult>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -1,6 +1,6 @@
 use std::sync::OnceLock;
 
-use aes::cipher::{block_padding::Pkcs7, BlockEncryptMut, KeyInit, KeyIvInit};
+use aes::cipher::{block_padding::Pkcs7, BlockDecryptMut, BlockEncryptMut, KeyInit, KeyIvInit};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use md5::{Digest, Md5};
 use num_bigint::BigUint;
@@ -8,6 +8,7 @@ use rand::Rng;
 
 type Aes128CbcEnc = cbc::Encryptor<aes::Aes128>;
 type Aes128EcbEnc = ecb::Encryptor<aes::Aes128>;
+type Aes128EcbDec = ecb::Decryptor<aes::Aes128>;
 
 const PRESET_KEY: &[u8; 16] = b"0CoJUm6Qyw8W8jud";
 const IV: &[u8; 16] = b"0102030405060708";
@@ -41,7 +42,10 @@ fn aes_cbc_encrypt_base64(plaintext: &[u8], key: &[u8; 16]) -> String {
     buf[..plaintext.len()].copy_from_slice(plaintext);
     match encryptor.encrypt_padded_mut::<Pkcs7>(&mut buf, plaintext.len()) {
         Ok(ciphertext) => BASE64.encode(ciphertext),
-        Err(_) => String::new(),
+        Err(err) => {
+            tracing::error!("AES-128-CBC encryption failed unexpectedly: {err:?}");
+            String::new()
+        }
     }
 }
 
@@ -92,8 +96,43 @@ pub fn eapi_encrypt(api_path: &str, json_body: &str) -> String {
     buf[..msg_bytes.len()].copy_from_slice(msg_bytes);
     match encryptor.encrypt_padded_mut::<Pkcs7>(&mut buf, msg_bytes.len()) {
         Ok(encrypted) => hex::encode_upper(encrypted),
-        Err(_) => String::new(),
+        Err(err) => {
+            tracing::error!("EAPI AES-128-ECB encryption failed unexpectedly: {err:?}");
+            String::new()
+        }
     }
+}
+
+/// Decrypt an EAPI AES-128-ECB response body (supports both raw binary bytes and hex-encoded ciphertext).
+pub fn eapi_decrypt(ciphertext: &[u8]) -> Option<Vec<u8>> {
+    if ciphertext.is_empty() {
+        return None;
+    }
+
+    let try_decrypt_raw = |bytes: &[u8]| -> Option<Vec<u8>> {
+        if bytes.is_empty() || !bytes.len().is_multiple_of(16) {
+            return None;
+        }
+        let mut buf = bytes.to_vec();
+        let decryptor = Aes128EcbDec::new(EAPI_KEY.into());
+        let plain = decryptor.decrypt_padded_mut::<Pkcs7>(&mut buf).ok()?;
+        Some(plain.to_vec())
+    };
+
+    if let Some(plain) = try_decrypt_raw(ciphertext) {
+        return Some(plain);
+    }
+
+    let trimmed = std::str::from_utf8(ciphertext).ok()?.trim();
+    let decoded = hex::decode(trimmed).ok()?;
+    try_decrypt_raw(&decoded)
+}
+
+/// Generate a realistic 32-char uppercase hex deviceId for EAPI client headers.
+pub fn generate_device_id() -> String {
+    let mut bytes = [0u8; 16];
+    rand::thread_rng().fill(&mut bytes);
+    hex::encode_upper(bytes)
 }
 
 #[cfg(test)]
@@ -133,5 +172,31 @@ mod tests {
         assert!(hex_params
             .chars()
             .all(|c| c.is_ascii_digit() || ('A'..='F').contains(&c)));
+    }
+
+    #[test]
+    fn eapi_decrypt_roundtrips_binary_and_hex_ciphertext() {
+        let sample = br#"{"code":200,"ok":true}"#;
+        let encryptor = Aes128EcbEnc::new(EAPI_KEY.into());
+        let mut buf = vec![0u8; sample.len() + 16];
+        buf[..sample.len()].copy_from_slice(sample);
+        let cipher = encryptor
+            .encrypt_padded_mut::<Pkcs7>(&mut buf, sample.len())
+            .unwrap()
+            .to_vec();
+
+        let dec_bin = eapi_decrypt(&cipher).unwrap();
+        assert_eq!(dec_bin, sample);
+
+        let hex_cipher = hex::encode_upper(&cipher);
+        let dec_hex = eapi_decrypt(hex_cipher.as_bytes()).unwrap();
+        assert_eq!(dec_hex, sample);
+    }
+
+    #[test]
+    fn generates_valid_hex_device_id() {
+        let id = generate_device_id();
+        assert_eq!(id.len(), 32);
+        assert!(id.chars().all(|c| c.is_ascii_hexdigit()));
     }
 }

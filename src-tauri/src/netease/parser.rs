@@ -3,12 +3,15 @@ use std::collections::HashMap;
 use serde_json::Value;
 
 use crate::netease::models::{
-    AlbumRef, AlbumSummary, ArtistRef, NeteaseError, PlaylistSummary, QualityLevel, ResolvedAudio,
-    ResolvedTrackSource, Track, UserProfile,
+    AlbumRef, AlbumSummary, ArtistRef, ArtistSummary, NeteaseError, PlaylistSummary, QualityLevel,
+    ResolvedAudio, ResolvedTrackSource, Track, UserProfile,
 };
 
 pub fn ensure_api_ok(data: &Value, fallback_msg: &str) -> Result<(), NeteaseError> {
-    let code = data.get("code").and_then(|v| v.as_i64()).unwrap_or(200);
+    let code = data
+        .get("code")
+        .and_then(|v| v.as_i64())
+        .ok_or_else(|| NeteaseError::Parse("上游响应缺少有效状态码".into()))?;
     if code == 200 {
         return Ok(());
     }
@@ -45,22 +48,6 @@ pub fn parse_cookie_header(raw: &str) -> HashMap<String, String> {
         }
     }
     map
-}
-
-pub fn parse_single_set_cookie(raw: &str) -> Option<(String, String)> {
-    let lower = raw.to_ascii_lowercase();
-    // Ignore cookie-deletion headers (e.g. Max-Age=0) so they never clobber valid session cookies
-    if lower.contains("max-age=0") || lower.contains("1970") {
-        return None;
-    }
-    let first = raw.split(';').next()?.trim();
-    let (k, v) = first.split_once('=')?;
-    let key = k.trim();
-    let val = v.trim();
-    if key.is_empty() || val.is_empty() {
-        return None;
-    }
-    Some((key.to_string(), val.to_string()))
 }
 
 pub fn format_cookie_map(map: &HashMap<String, String>, for_eapi: bool) -> String {
@@ -124,7 +111,18 @@ pub fn parse_resolved_audio_item(
         .map(|s| s.saturating_mul(1000));
 
     let quality_label = format!("{} {}kbps", format.to_uppercase(), bitrate_kbps);
-    let quality_key = format!("{}_{}", quality_level.as_netease_level(), format);
+    let quality_key = if is_trial {
+        format!("{}_{}_trial", quality_level.as_netease_level(), format)
+    } else if bitrate_kbps > 0 {
+        format!(
+            "{}_{}_{}k",
+            quality_level.as_netease_level(),
+            format,
+            bitrate_kbps
+        )
+    } else {
+        format!("{}_{}", quality_level.as_netease_level(), format)
+    };
 
     Ok(ResolvedTrackSource {
         direct_url,
@@ -333,6 +331,23 @@ pub fn parse_album_summary(v: &Value) -> Option<AlbumSummary> {
     })
 }
 
+pub fn parse_artist_summary(v: &Value) -> Option<ArtistSummary> {
+    let id = v.get("id").and_then(|x| x.as_u64())?;
+    let name = v.get("name").and_then(|x| x.as_str())?.to_string();
+    let raw_avatar = v
+        .get("img1v1Url")
+        .or_else(|| v.get("picUrl"))
+        .and_then(|x| x.as_str())
+        .unwrap_or("");
+    Some(ArtistSummary {
+        id,
+        name,
+        avatar_url: normalize_https(raw_avatar),
+        album_size: v.get("albumSize").and_then(|x| x.as_u64()).unwrap_or(0),
+        music_size: v.get("musicSize").and_then(|x| x.as_u64()).unwrap_or(0),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -347,5 +362,52 @@ mod tests {
 
         let risk_err = ensure_api_ok(&json!({"code": -460, "message": "Cheating"}), "err").unwrap_err();
         assert!(matches!(risk_err, NeteaseError::Api { code: -460, .. }));
+
+        let missing_code = ensure_api_ok(&json!({"data": []}), "err").unwrap_err();
+        assert!(matches!(missing_code, NeteaseError::Parse(_)));
+    }
+
+    #[test]
+    fn isolates_trial_and_full_audio_quality_keys() {
+        let trial_item = json!({
+            "id": 2001,
+            "url": "https://m8.music.126.net/trial.mp3",
+            "br": 128000,
+            "type": "mp3",
+            "level": "standard",
+            "freeTrialInfo": { "start": 0, "end": 30 }
+        });
+        let full_item = json!({
+            "id": 2001,
+            "url": "https://m8.music.126.net/full.mp3",
+            "br": 128000,
+            "type": "mp3",
+            "level": "standard",
+            "freeTrialInfo": null
+        });
+        let trial = parse_resolved_audio_item(2001, &trial_item).unwrap();
+        let full = parse_resolved_audio_item(2001, &full_item).unwrap();
+        assert!(trial.metadata.is_trial);
+        assert!(!full.metadata.is_trial);
+        assert_ne!(trial.metadata.quality_key, full.metadata.quality_key);
+        assert!(trial.metadata.quality_key.ends_with("_trial"));
+        assert_eq!(full.metadata.quality_key, "standard_mp3_128k");
+    }
+
+    #[test]
+    fn parses_artist_summary_for_search() {
+        let sample = json!({
+            "id": 6452,
+            "name": "周杰伦",
+            "img1v1Url": "http://p1.music.126.net/artist.jpg",
+            "albumSize": 42,
+            "musicSize": 310
+        });
+        let artist = parse_artist_summary(&sample).unwrap();
+        assert_eq!(artist.id, 6452);
+        assert_eq!(artist.name, "周杰伦");
+        assert_eq!(artist.avatar_url, "https://p1.music.126.net/artist.jpg");
+        assert_eq!(artist.album_size, 42);
+        assert_eq!(artist.music_size, 310);
     }
 }

@@ -74,34 +74,24 @@ export function Masthead() {
     }
   }, [current]);
 
-  // Press "/" anywhere outside inputs to focus Masthead inline search
+  // Focus Masthead inline search on Ctrl/Cmd+K event dispatched by App
   useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key !== "/" || e.ctrlKey || e.metaKey || e.altKey) return;
-      const target = e.target as HTMLElement | null;
-      if (
-        target &&
-        (target.tagName === "INPUT" ||
-          target.tagName === "TEXTAREA" ||
-          target.tagName === "SELECT" ||
-          target.isContentEditable)
-      ) {
-        return;
-      }
-      e.preventDefault();
+    const onFocusSearch = () => {
       setSearchExpanded(true);
       window.requestAnimationFrame(() => {
         inputRef.current?.focus();
+        inputRef.current?.select();
       });
     };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
+    window.addEventListener("aria:focus-search", onFocusSearch);
+    return () => window.removeEventListener("aria:focus-search", onFocusSearch);
   }, []);
 
-  // StrictMode-safe async Tauri resize listener cleanup
+  // StrictMode-safe async Tauri resize listener cleanup (debounced to avoid IPC storms during drag-resize)
   useEffect(() => {
     let disposed = false;
     let unlisten: (() => void) | null = null;
+    let resizeTimer: number | null = null;
     try {
       const win = getCurrentWindow();
       void win
@@ -112,12 +102,18 @@ export function Masthead() {
         .catch(() => {});
       void win
         .onResized(() => {
-          void win
-            .isMaximized()
-            .then((val) => {
-              if (!disposed) setMaximized(val);
-            })
-            .catch(() => {});
+          if (resizeTimer !== null) {
+            window.clearTimeout(resizeTimer);
+          }
+          resizeTimer = window.setTimeout(() => {
+            resizeTimer = null;
+            void win
+              .isMaximized()
+              .then((val) => {
+                if (!disposed) setMaximized(val);
+              })
+              .catch(() => {});
+          }, 120);
         })
         .then((fn) => {
           if (disposed) {
@@ -132,6 +128,10 @@ export function Masthead() {
     }
     return () => {
       disposed = true;
+      if (resizeTimer !== null) {
+        window.clearTimeout(resizeTimer);
+        resizeTimer = null;
+      }
       if (unlisten) {
         unlisten();
         unlisten = null;
@@ -194,9 +194,11 @@ export function Masthead() {
 
   const handleMinimize = () => {
     try {
-      void getCurrentWindow().minimize();
+      void getCurrentWindow()
+        .minimize()
+        .catch((err) => console.warn("Window minimize failed:", err));
     } catch {
-      // Ignore
+      // Ignore outside Tauri runtime
     }
   };
 
@@ -205,16 +207,18 @@ export function Masthead() {
       const win = getCurrentWindow();
       await win.toggleMaximize();
       setMaximized(await win.isMaximized());
-    } catch {
-      // Ignore
+    } catch (err) {
+      console.warn("Window toggleMaximize failed:", err);
     }
   };
 
   const handleClose = () => {
     try {
-      void getCurrentWindow().close();
+      void getCurrentWindow()
+        .close()
+        .catch((err) => console.warn("Window close failed:", err));
     } catch {
-      // Ignore
+      // Ignore outside Tauri runtime
     }
   };
 

@@ -2,23 +2,23 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use futures_util::stream::{self, StreamExt};
 use reqwest::header::{HeaderMap, HeaderValue, COOKIE, REFERER, USER_AGENT};
 use reqwest::redirect::Policy;
 use serde_json::{json, Value};
 use tokio::sync::RwLock;
 
-use crate::infra::protocol::validate_cover_url;
-use crate::netease::crypto::{eapi_encrypt, weapi_encrypt};
+use crate::infra::protocol::{validate_audio_url, validate_cover_url};
+use crate::netease::crypto::{eapi_decrypt, eapi_encrypt, generate_device_id, weapi_encrypt};
 use crate::netease::lyric::parse_lrc;
 use crate::netease::models::{
     AlbumDetail, AlbumSummary, ArtistDetail, ArtistRef, LyricLine, NeteaseError, PlaylistDetail,
-    PlaylistSummary, QrCheckResult, QrLoginKey, QualityLevel, ResolvedTrackSource, SearchResult,
-    Track, UserProfile,
+    PlaylistSummary, QualityLevel, ResolvedTrackSource, SearchResult, Track, UserProfile,
 };
 use crate::netease::parser::{
     ensure_api_ok, extract_user_profile, format_cookie_map, normalize_https, parse_album_summary,
-    parse_artist_ref, parse_cookie_header, parse_playlist_summary, parse_resolved_audio_item,
-    parse_single_set_cookie, parse_track,
+    parse_artist_ref, parse_artist_summary, parse_cookie_header, parse_playlist_summary,
+    parse_resolved_audio_item, parse_track,
 };
 
 const WEB_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
@@ -27,9 +27,11 @@ const EAPI_UA: &str = "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.
 struct ClientState {
     api_http: reqwest::Client,
     stream_http: reqwest::Client,
+    audio_proxy_http: reqwest::Client,
     cover_http: reqwest::Client,
     follow_system_proxy: bool,
     cookies: HashMap<String, String>,
+    device_id: String,
 }
 
 #[derive(Clone)]
@@ -42,7 +44,8 @@ impl NeteaseClient {
         follow_system_proxy: bool,
         initial_cookie: Option<String>,
     ) -> Result<Self, NeteaseError> {
-        let (api_http, stream_http, cover_http) = build_http_clients(follow_system_proxy)?;
+        let (api_http, stream_http, audio_proxy_http, cover_http) =
+            build_http_clients(follow_system_proxy)?;
         let cookies = initial_cookie
             .map(|c| parse_cookie_header(&c))
             .unwrap_or_default();
@@ -51,9 +54,11 @@ impl NeteaseClient {
             state: Arc::new(RwLock::new(ClientState {
                 api_http,
                 stream_http,
+                audio_proxy_http,
                 cover_http,
                 follow_system_proxy,
                 cookies,
+                device_id: generate_device_id(),
             })),
         })
     }
@@ -66,11 +71,12 @@ impl NeteaseClient {
         if !need_rebuild {
             return Ok(());
         }
-        let (api_http, stream_http, cover_http) = build_http_clients(follow)?;
+        let (api_http, stream_http, audio_proxy_http, cover_http) = build_http_clients(follow)?;
         let mut guard = self.state.write().await;
         guard.follow_system_proxy = follow;
         guard.api_http = api_http;
         guard.stream_http = stream_http;
+        guard.audio_proxy_http = audio_proxy_http;
         guard.cover_http = cover_http;
         Ok(())
     }
@@ -83,11 +89,15 @@ impl NeteaseClient {
         self.state.read().await.stream_http.clone()
     }
 
+    pub async fn audio_proxy_http_client(&self) -> reqwest::Client {
+        self.state.read().await.audio_proxy_http.clone()
+    }
+
     pub async fn cover_http_client(&self) -> reqwest::Client {
         self.state.read().await.cover_http.clone()
     }
 
-    pub async fn set_cookie_string(&self, raw: &str) -> Result<(), NeteaseError> {
+    fn parse_and_validate_cookie(raw: &str) -> Result<HashMap<String, String>, NeteaseError> {
         if raw.contains('\r') || raw.contains('\n') {
             return Err(NeteaseError::InvalidInput(
                 "Cookie 包含非法换行符，请粘贴单行 Cookie 字符串".into(),
@@ -103,19 +113,56 @@ impl NeteaseClient {
         HeaderValue::from_str(&formatted).map_err(|_| {
             NeteaseError::InvalidInput("Cookie 包含非 ASCII 或非法控制字符，无法发送".into())
         })?;
+        Ok(parsed)
+    }
+
+    /// Validates a candidate cookie string without mutating active session cookies.
+    pub async fn verify_cookie_string(
+        &self,
+        raw: &str,
+    ) -> Result<Option<(UserProfile, HashMap<String, String>)>, NeteaseError> {
+        let parsed = Self::parse_and_validate_cookie(raw)?;
+        let has_music_u = parsed
+            .get("MUSIC_U")
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false);
+        if !has_music_u {
+            return Ok(None);
+        }
+
+        let weapi_data = self
+            .post_weapi_with_cookies("/weapi/w/nuser/account/get", json!({}), &parsed)
+            .await;
+
+        if let Ok(ref data) = weapi_data {
+            if let Some(profile) = extract_user_profile(data) {
+                return Ok(Some((profile, parsed)));
+            }
+        }
+
+        let eapi_data = self
+            .post_eapi_with_cookies(
+                "/eapi/w/nuser/account/get",
+                "/api/w/nuser/account/get",
+                json!({}),
+                &parsed,
+            )
+            .await?;
+
+        Ok(extract_user_profile(&eapi_data).map(|profile| (profile, parsed)))
+    }
+
+    /// Atomically applies already-verified session cookies and returns the serialized string.
+    pub async fn apply_verified_cookies(&self, cookies: HashMap<String, String>) -> String {
+        let exported = format_cookie_map(&cookies, false);
         let mut guard = self.state.write().await;
-        guard.cookies = parsed;
-        Ok(())
+        guard.cookies = cookies;
+        exported
     }
 
     pub async fn clear_cookies(&self) {
         let mut guard = self.state.write().await;
         guard.cookies.clear();
-    }
-
-    pub async fn export_cookie_string(&self) -> String {
-        let guard = self.state.read().await;
-        format_cookie_map(&guard.cookies, false)
     }
 
     pub async fn has_session(&self) -> bool {
@@ -127,21 +174,23 @@ impl NeteaseClient {
             .unwrap_or(false)
     }
 
-    async fn post_weapi(
+    async fn post_weapi(&self, path: &str, payload: Value) -> Result<Value, NeteaseError> {
+        let cookies = {
+            let guard = self.state.read().await;
+            guard.cookies.clone()
+        };
+        self.post_weapi_with_cookies(path, payload, &cookies).await
+    }
+
+    async fn post_weapi_with_cookies(
         &self,
         path: &str,
         mut payload: Value,
-        capture_set_cookies: bool,
+        cookies: &HashMap<String, String>,
     ) -> Result<Value, NeteaseError> {
-        let (http, cookie_header, csrf) = {
-            let guard = self.state.read().await;
-            let csrf = guard.cookies.get("__csrf").cloned().unwrap_or_default();
-            (
-                guard.api_http.clone(),
-                format_cookie_map(&guard.cookies, false),
-                csrf,
-            )
-        };
+        let http = self.http_client().await;
+        let csrf = cookies.get("__csrf").cloned().unwrap_or_default();
+        let cookie_header = format_cookie_map(cookies, false);
 
         if let Some(obj) = payload.as_object_mut() {
             obj.entry("csrf_token".to_string())
@@ -155,7 +204,8 @@ impl NeteaseClient {
         let separator = if path.contains('?') { "&" } else { "?" };
         let url = format!(
             "https://music.163.com{}{separator}csrf_token={}",
-            path, csrf
+            path,
+            urlencoding::encode(&csrf)
         );
 
         let mut headers = HeaderMap::new();
@@ -181,10 +231,6 @@ impl NeteaseClient {
             .send()
             .await?;
 
-        if capture_set_cookies {
-            self.capture_response_cookies(&resp).await;
-        }
-
         let text = resp.text().await?;
         serde_json::from_str(&text)
             .map_err(|e| NeteaseError::Parse(format!("weapi json error: {e}")))
@@ -194,18 +240,29 @@ impl NeteaseClient {
         &self,
         eapi_path: &str,
         sign_path: &str,
-        mut payload: Value,
-        capture_set_cookies: bool,
+        payload: Value,
     ) -> Result<Value, NeteaseError> {
-        let (http, cookie_header, csrf) = {
+        let cookies = {
             let guard = self.state.read().await;
-            let csrf = guard.cookies.get("__csrf").cloned().unwrap_or_default();
-            (
-                guard.api_http.clone(),
-                format_cookie_map(&guard.cookies, true),
-                csrf,
-            )
+            guard.cookies.clone()
         };
+        self.post_eapi_with_cookies(eapi_path, sign_path, payload, &cookies)
+            .await
+    }
+
+    async fn post_eapi_with_cookies(
+        &self,
+        eapi_path: &str,
+        sign_path: &str,
+        mut payload: Value,
+        cookies: &HashMap<String, String>,
+    ) -> Result<Value, NeteaseError> {
+        let (http, device_id) = {
+            let guard = self.state.read().await;
+            (guard.api_http.clone(), guard.device_id.clone())
+        };
+        let csrf = cookies.get("__csrf").cloned().unwrap_or_default();
+        let cookie_header = format_cookie_map(cookies, true);
 
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -214,7 +271,7 @@ impl NeteaseClient {
 
         let header_obj = json!({
             "osver": "14",
-            "deviceId": "aria01-desktop",
+            "deviceId": device_id,
             "appver": "8.10.90",
             "versioncode": "140",
             "mobilename": "",
@@ -231,6 +288,7 @@ impl NeteaseClient {
                 "header".to_string(),
                 Value::String(header_obj.to_string()),
             );
+            obj.entry("e_r".to_string()).or_insert(Value::Bool(false));
         }
 
         let json_str = serde_json::to_string(&payload)
@@ -258,88 +316,23 @@ impl NeteaseClient {
             .send()
             .await?;
 
-        if capture_set_cookies {
-            self.capture_response_cookies(&resp).await;
+        let raw_bytes = resp.bytes().await?;
+        if let Ok(parsed) = serde_json::from_slice::<Value>(&raw_bytes) {
+            return Ok(parsed);
         }
 
-        let text = resp.text().await?;
-        serde_json::from_str(&text)
-            .map_err(|e| NeteaseError::Parse(format!("eapi json error: {e}")))
-    }
-
-    async fn capture_response_cookies(&self, resp: &reqwest::Response) {
-        let set_cookies: Vec<String> = resp
-            .headers()
-            .get_all(reqwest::header::SET_COOKIE)
-            .iter()
-            .filter_map(|v| v.to_str().ok().map(|s| s.to_string()))
-            .collect();
-        if !set_cookies.is_empty() {
-            let mut guard = self.state.write().await;
-            for raw in set_cookies {
-                if let Some((k, v)) = parse_single_set_cookie(&raw) {
-                    guard.cookies.insert(k, v);
-                }
-            }
+        // Fallback: decrypt AES-128-ECB EAPI ciphertext response when server enforces encrypted body
+        if let Some(decrypted) = eapi_decrypt(&raw_bytes) {
+            return serde_json::from_slice::<Value>(&decrypted)
+                .map_err(|e| NeteaseError::Parse(format!("eapi decrypted json error: {e}")));
         }
+
+        Err(NeteaseError::Parse("eapi json error: invalid response body".into()))
     }
 
     // -------------------------------------------------------------------------
     // Authentication
     // -------------------------------------------------------------------------
-
-    pub async fn get_qr_key(&self) -> Result<QrLoginKey, NeteaseError> {
-        let data = self
-            .post_eapi(
-                "/eapi/login/qrcode/unikey",
-                "/api/login/qrcode/unikey",
-                json!({ "type": 3 }),
-                true,
-            )
-            .await?;
-
-        ensure_api_ok(&data, "获取二维码失败")?;
-
-        let unikey = data
-            .get("unikey")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| NeteaseError::Parse("missing unikey".into()))?
-            .to_string();
-
-        let qr_url = format!("https://music.163.com/login?codekey={}", unikey);
-        Ok(QrLoginKey { unikey, qr_url })
-    }
-
-    pub async fn check_qr_login(&self, unikey: &str) -> Result<QrCheckResult, NeteaseError> {
-        let data = self
-            .post_eapi(
-                "/eapi/login/qrcode/client/login",
-                "/api/login/qrcode/client/login",
-                json!({ "type": 3, "key": unikey }),
-                true,
-            )
-            .await?;
-
-        let code = data.get("code").and_then(|v| v.as_i64()).unwrap_or(-1);
-        let message = data
-            .get("message")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-
-        let profile = if code == 803 {
-            self.get_account_info().await.ok().flatten()
-        } else {
-            None
-        };
-
-        Ok(QrCheckResult {
-            code,
-            message,
-            profile,
-            persist_warning: None,
-        })
-    }
 
     pub async fn get_account_info(&self) -> Result<Option<UserProfile>, NeteaseError> {
         if !self.has_session().await {
@@ -347,7 +340,7 @@ impl NeteaseClient {
         }
 
         let weapi_data = self
-            .post_weapi("/weapi/w/nuser/account/get", json!({}), false)
+            .post_weapi("/weapi/w/nuser/account/get", json!({}))
             .await;
 
         if let Ok(ref data) = weapi_data {
@@ -362,7 +355,6 @@ impl NeteaseClient {
                 "/eapi/w/nuser/account/get",
                 "/api/w/nuser/account/get",
                 json!({}),
-                false,
             )
             .await?;
 
@@ -378,7 +370,7 @@ impl NeteaseClient {
             return Err(NeteaseError::AuthRequired);
         }
         let data = self
-            .post_weapi("/weapi/v3/discovery/recommend/songs", json!({}), false)
+            .post_weapi("/weapi/v3/discovery/recommend/songs", json!({}))
             .await?;
 
         ensure_api_ok(&data, "获取每日推荐失败")?;
@@ -402,7 +394,7 @@ impl NeteaseClient {
 
         for _ in 0..3 {
             let data = self
-                .post_weapi("/weapi/v1/radio/get", json!({}), false)
+                .post_weapi("/weapi/v1/radio/get", json!({}))
                 .await?;
             ensure_api_ok(&data, "获取私人 FM 失败")?;
             if let Some(arr) = data.get("data").and_then(|v| v.as_array()) {
@@ -433,7 +425,6 @@ impl NeteaseClient {
                     "offset": 0,
                     "includeVideo": false
                 }),
-                false,
             )
             .await?;
 
@@ -457,7 +448,6 @@ impl NeteaseClient {
             .post_weapi(
                 "/weapi/v6/playlist/detail",
                 json!({ "id": id, "n": 1000, "s": 0 }),
-                false,
             )
             .await?;
 
@@ -499,9 +489,9 @@ impl NeteaseClient {
             })
             .unwrap_or_default();
 
-        // Fetch full track details if Netease truncated `tracks`
+        // Fetch full track details if Netease truncated `tracks` (up to 2000 tracks with bounded concurrency)
         let tracks = if track_ids.len() > initial_tracks.len() && !track_ids.is_empty() {
-            let capped: Vec<u64> = track_ids.into_iter().take(500).collect();
+            let capped: Vec<u64> = track_ids.into_iter().take(2000).collect();
             match self.get_song_details(&capped).await {
                 Ok(full) if !full.is_empty() => full,
                 Ok(_) => initial_tracks,
@@ -554,15 +544,14 @@ impl NeteaseClient {
     }
 
     pub async fn get_song_details(&self, ids: &[u64]) -> Result<Vec<Track>, NeteaseError> {
-        let mut all_tracks = Vec::with_capacity(ids.len());
-
-        for chunk in ids.chunks(250) {
+        let chunks: Vec<Vec<u64>> = ids.chunks(250).map(|c| c.to_vec()).collect();
+        let mut results = stream::iter(chunks.into_iter().map(|chunk| async move {
             let c_param: Vec<Value> = chunk.iter().map(|id| json!({ "id": id })).collect();
             let c_str = serde_json::to_string(&c_param)
                 .map_err(|e| NeteaseError::Parse(e.to_string()))?;
 
             let data = self
-                .post_weapi("/weapi/v3/song/detail", json!({ "c": c_str }), false)
+                .post_weapi("/weapi/v3/song/detail", json!({ "c": c_str }))
                 .await?;
             ensure_api_ok(&data, "获取曲目详情失败")?;
 
@@ -575,14 +564,22 @@ impl NeteaseClient {
                 }
             }
 
+            let mut batch = Vec::with_capacity(chunk.len());
             if let Some(songs) = data.get("songs").and_then(|v| v.as_array()) {
                 for s in songs {
                     let tid = s.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
                     if let Some(track) = parse_track(s, priv_map.get(&tid).copied()) {
-                        all_tracks.push(track);
+                        batch.push(track);
                     }
                 }
             }
+            Ok::<Vec<Track>, NeteaseError>(batch)
+        }))
+        .buffered(4);
+
+        let mut all_tracks = Vec::with_capacity(ids.len());
+        while let Some(batch_res) = results.next().await {
+            all_tracks.extend(batch_res?);
         }
 
         Ok(all_tracks)
@@ -590,7 +587,7 @@ impl NeteaseClient {
 
     pub async fn get_liked_ids(&self, uid: u64) -> Result<Vec<u64>, NeteaseError> {
         let data = self
-            .post_weapi("/weapi/song/like/get", json!({ "uid": uid }), false)
+            .post_weapi("/weapi/song/like/get", json!({ "uid": uid }))
             .await?;
         ensure_api_ok(&data, "获取红心曲目列表失败")?;
 
@@ -602,24 +599,104 @@ impl NeteaseClient {
         Ok(ids)
     }
 
-    pub async fn like_track(&self, track_id: u64, like: bool) -> Result<(), NeteaseError> {
+    pub async fn like_track(
+        &self,
+        track_id: u64,
+        like: bool,
+        liked_playlist_id: Option<u64>,
+    ) -> Result<(), NeteaseError> {
         if !self.has_session().await {
             return Err(NeteaseError::AuthRequired);
         }
         let data = self
-            .post_weapi(
-                "/weapi/radio/like",
+            .post_eapi(
+                "/eapi/radio/like",
+                "/api/radio/like",
                 json!({
                     "alg": "itembased",
-                    "trackId": track_id,
-                    "like": like,
+                    "trackId": track_id.to_string(),
+                    "like": like.to_string(),
                     "time": "3"
                 }),
-                false,
             )
             .await?;
 
-        ensure_api_ok(&data, "红心操作失败")
+        match ensure_api_ok(&data, "红心操作失败") {
+            Ok(()) => Ok(()),
+            Err(NeteaseError::Api {
+                code: -460 | -462 | 250 | 400,
+                ..
+            }) if liked_playlist_id.is_some() => {
+                let pid = liked_playlist_id.unwrap_or(0);
+                let op = if like { "add" } else { "del" };
+                let fallback = self
+                    .post_eapi(
+                        "/eapi/playlist/manipulate/tracks",
+                        "/api/playlist/manipulate/tracks",
+                        json!({
+                            "op": op,
+                            "pid": pid.to_string(),
+                            "trackIds": format!("[{}]", track_id),
+                            "imme": "true"
+                        }),
+                    )
+                    .await?;
+                ensure_api_ok(&fallback, "红心操作失败")
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    pub async fn fm_trash(&self, track_id: u64) -> Result<(), NeteaseError> {
+        if !self.has_session().await {
+            return Err(NeteaseError::AuthRequired);
+        }
+        let data = self
+            .post_eapi(
+                "/eapi/radio/trash/add",
+                "/api/radio/trash/add",
+                json!({
+                    "alg": "RT",
+                    "songId": track_id.to_string(),
+                    "time": "25"
+                }),
+            )
+            .await?;
+        ensure_api_ok(&data, "私人 FM 移出失败")
+    }
+
+    pub async fn scrobble(
+        &self,
+        track_id: u64,
+        source_id: u64,
+        played_secs: u64,
+    ) -> Result<(), NeteaseError> {
+        if !self.has_session().await {
+            return Err(NeteaseError::AuthRequired);
+        }
+        let logs = json!([{
+            "action": "play",
+            "json": {
+                "download": 0,
+                "end": "playend",
+                "id": track_id,
+                "sourceId": source_id,
+                "time": played_secs,
+                "type": "song",
+                "wifi": 0,
+                "source": "list"
+            }
+        }]);
+        let logs_str =
+            serde_json::to_string(&logs).map_err(|e| NeteaseError::Parse(e.to_string()))?;
+        let data = self
+            .post_eapi(
+                "/eapi/feedback/weblog",
+                "/api/feedback/weblog",
+                json!({ "logs": logs_str }),
+            )
+            .await?;
+        ensure_api_ok(&data, "听歌打卡上报失败")
     }
 
     pub async fn subscribe_playlist(
@@ -630,13 +707,17 @@ impl NeteaseClient {
         if !self.has_session().await {
             return Err(NeteaseError::AuthRequired);
         }
-        let path = if subscribe {
-            "/weapi/playlist/subscribe"
+        let (eapi_path, sign_path) = if subscribe {
+            ("/eapi/playlist/subscribe", "/api/playlist/subscribe")
         } else {
-            "/weapi/playlist/unsubscribe"
+            ("/eapi/playlist/unsubscribe", "/api/playlist/unsubscribe")
         };
         let data = self
-            .post_weapi(path, json!({ "id": playlist_id }), false)
+            .post_eapi(
+                eapi_path,
+                sign_path,
+                json!({ "id": playlist_id.to_string() }),
+            )
             .await?;
 
         ensure_api_ok(&data, "收藏歌单失败")
@@ -661,7 +742,6 @@ impl NeteaseClient {
                         "offset": offset,
                         "total": true
                     }),
-                    false,
                 )
                 .await?;
 
@@ -705,13 +785,17 @@ impl NeteaseClient {
         if !self.has_session().await {
             return Err(NeteaseError::AuthRequired);
         }
-        let path = if subscribe {
-            "/weapi/album/sub"
+        let (eapi_path, sign_path) = if subscribe {
+            ("/eapi/album/sub", "/api/album/sub")
         } else {
-            "/weapi/album/unsub"
+            ("/eapi/album/unsub", "/api/album/unsub")
         };
         let data = self
-            .post_weapi(path, json!({ "id": album_id }), false)
+            .post_eapi(
+                eapi_path,
+                sign_path,
+                json!({ "id": album_id.to_string() }),
+            )
             .await?;
 
         ensure_api_ok(&data, "收藏专辑失败")
@@ -722,11 +806,7 @@ impl NeteaseClient {
             return Err(NeteaseError::AuthRequired);
         }
         let data = self
-            .post_weapi(
-                "/weapi/play-record/song/list",
-                json!({ "limit": limit }),
-                false,
-            )
+            .post_weapi("/weapi/play-record/song/list", json!({ "limit": limit }))
             .await?;
 
         ensure_api_ok(&data, "获取最近播放失败")?;
@@ -766,7 +846,6 @@ impl NeteaseClient {
                     "offset": offset,
                     "total": true
                 }),
-                false,
             )
             .await?;
 
@@ -774,13 +853,13 @@ impl NeteaseClient {
 
         let result = data.get("result").cloned().unwrap_or(Value::Null);
 
-        let tracks = result
+        let tracks: Vec<Track> = result
             .get("songs")
             .and_then(|v| v.as_array())
             .map(|arr| arr.iter().filter_map(|s| parse_track(s, None)).collect())
             .unwrap_or_default();
 
-        let playlists = result
+        let playlists: Vec<PlaylistSummary> = result
             .get("playlists")
             .and_then(|v| v.as_array())
             .map(|arr| {
@@ -790,22 +869,67 @@ impl NeteaseClient {
             })
             .unwrap_or_default();
 
-        let albums = result
+        let albums: Vec<AlbumSummary> = result
             .get("albums")
             .and_then(|v| v.as_array())
             .map(|arr| arr.iter().filter_map(parse_album_summary).collect())
             .unwrap_or_default();
 
+        let artists: Vec<_> = result
+            .get("artists")
+            .and_then(|v| v.as_array())
+            .map(|arr| arr.iter().filter_map(parse_artist_summary).collect())
+            .unwrap_or_default();
+
+        let (returned_count, total) = match search_type {
+            1000 => (
+                playlists.len() as u64,
+                result
+                    .get("playlistCount")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(playlists.len() as u64),
+            ),
+            10 => (
+                albums.len() as u64,
+                result
+                    .get("albumCount")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(albums.len() as u64),
+            ),
+            100 => (
+                artists.len() as u64,
+                result
+                    .get("artistCount")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(artists.len() as u64),
+            ),
+            _ => (
+                tracks.len() as u64,
+                result
+                    .get("songCount")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(tracks.len() as u64),
+            ),
+        };
+
+        let explicit_has_more = result.get("hasMore").and_then(|v| v.as_bool());
+        let has_more = returned_count > 0
+            && explicit_has_more
+                .unwrap_or_else(|| (offset as u64).saturating_add(returned_count) < total);
+
         Ok(SearchResult {
             tracks,
             playlists,
             albums,
+            artists,
+            has_more,
+            total,
         })
     }
 
     pub async fn get_album_detail(&self, id: u64) -> Result<AlbumDetail, NeteaseError> {
         let path = format!("/weapi/v1/album/{}", id);
-        let data = self.post_weapi(&path, json!({}), false).await?;
+        let data = self.post_weapi(&path, json!({})).await?;
 
         ensure_api_ok(&data, "获取专辑详情失败")?;
 
@@ -871,11 +995,10 @@ impl NeteaseClient {
         let albums_path = format!("/weapi/artist/albums/{}", id);
 
         let (artist_res, albums_res) = tokio::join!(
-            self.post_weapi(&artist_path, json!({}), false),
+            self.post_weapi(&artist_path, json!({})),
             self.post_weapi(
                 &albums_path,
                 json!({ "limit": 24, "offset": 0, "total": true }),
-                false
             )
         );
 
@@ -892,12 +1015,23 @@ impl NeteaseClient {
             .map(|arr| arr.iter().filter_map(|s| parse_track(s, None)).collect())
             .unwrap_or_default();
 
-        let albums: Vec<AlbumSummary> = albums_res
-            .ok()
-            .filter(|d| ensure_api_ok(d, "").is_ok())
-            .and_then(|d| d.get("hotAlbums").and_then(|v| v.as_array()).cloned())
-            .map(|arr| arr.iter().filter_map(parse_album_summary).collect())
-            .unwrap_or_default();
+        let albums: Vec<AlbumSummary> = match albums_res {
+            Ok(d) => match ensure_api_ok(&d, "获取歌手专辑失败") {
+                Ok(()) => d
+                    .get("hotAlbums")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| arr.iter().filter_map(parse_album_summary).collect())
+                    .unwrap_or_default(),
+                Err(err) => {
+                    tracing::warn!("Failed fetching artist {id} albums API response: {err}");
+                    Vec::new()
+                }
+            },
+            Err(err) => {
+                tracing::warn!("Failed fetching artist {id} albums: {err}");
+                Vec::new()
+            }
+        };
 
         Ok(ArtistDetail {
             id: artist.get("id").and_then(|v| v.as_u64()).unwrap_or(id),
@@ -948,7 +1082,6 @@ impl NeteaseClient {
                 "/eapi/song/enhance/player/url/v1",
                 "/api/song/enhance/player/url/v1",
                 payload,
-                false,
             )
             .await?;
 
@@ -973,7 +1106,6 @@ impl NeteaseClient {
                     "kv": -1,
                     "tv": -1
                 }),
-                false,
             )
             .await?;
 
@@ -988,15 +1120,34 @@ impl NeteaseClient {
     }
 }
 
+fn audio_redirect_policy() -> Policy {
+    Policy::custom(|attempt| {
+        if attempt.previous().len() >= 5 {
+            return attempt.error("Too many audio redirects");
+        }
+        if validate_audio_url(attempt.url().as_str()).is_ok() {
+            attempt.follow()
+        } else {
+            attempt.error("Blocked redirect to unsafe audio host")
+        }
+    })
+}
+
 fn build_http_clients(
     follow_system_proxy: bool,
-) -> Result<(reqwest::Client, reqwest::Client, reqwest::Client), NeteaseError> {
+) -> Result<(reqwest::Client, reqwest::Client, reqwest::Client, reqwest::Client), NeteaseError> {
     let mut api_builder = reqwest::Client::builder()
         .timeout(Duration::from_secs(18))
         .connect_timeout(Duration::from_secs(10));
 
     let mut stream_builder = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(10));
+        .connect_timeout(Duration::from_secs(10))
+        .redirect(audio_redirect_policy());
+
+    let mut audio_proxy_builder = reqwest::Client::builder()
+        .timeout(Duration::from_secs(25))
+        .connect_timeout(Duration::from_secs(10))
+        .redirect(audio_redirect_policy());
 
     let mut cover_builder = reqwest::Client::builder()
         .timeout(Duration::from_secs(15))
@@ -1015,12 +1166,14 @@ fn build_http_clients(
     if !follow_system_proxy {
         api_builder = api_builder.no_proxy();
         stream_builder = stream_builder.no_proxy();
+        audio_proxy_builder = audio_proxy_builder.no_proxy();
         cover_builder = cover_builder.no_proxy();
     }
 
     Ok((
         api_builder.build()?,
         stream_builder.build()?,
+        audio_proxy_builder.build()?,
         cover_builder.build()?,
     ))
 }

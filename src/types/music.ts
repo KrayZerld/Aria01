@@ -2,6 +2,8 @@ export type QualityLevel = "standard" | "exhigh" | "lossless" | "hires";
 
 export type PlayMode = "sequence" | "loopOne" | "shuffle";
 
+export type EqPreset = "flat" | "vocal" | "bass" | "lateNight";
+
 export type BackendErrorCode =
   | "AUTH_REQUIRED"
   | "TRACK_UNAVAILABLE"
@@ -97,27 +99,31 @@ export interface ArtistDetail {
   albums: AlbumSummary[];
 }
 
+export interface ArtistSummary {
+  id: number;
+  name: string;
+  avatarUrl: string;
+  albumSize: number;
+  musicSize: number;
+}
+
 export interface SearchResult {
   tracks: Track[];
   playlists: PlaylistSummary[];
   albums: AlbumSummary[];
-}
-
-export interface QrLoginKey {
-  unikey: string;
-  qrUrl: string;
-}
-
-export interface QrCheckResult {
-  code: number;
-  message: string;
-  profile: UserProfile | null;
-  persistWarning: string | null;
+  artists: ArtistSummary[];
+  hasMore: boolean;
+  total: number;
 }
 
 export interface AuthImportResult {
   profile: UserProfile;
   persistWarning: string | null;
+}
+
+export interface WebLoginCheckResult {
+  status: "pending" | "closed" | "authenticated";
+  result: AuthImportResult | null;
 }
 
 export interface LyricLine {
@@ -151,6 +157,8 @@ export interface AppSettings {
   preferredQuality: QualityLevel;
   skipTrialTracks: boolean;
   followSystemProxy: boolean;
+  minimizeToTray: boolean;
+  eqPreset: EqPreset;
   audioCacheLimitMb: number;
   coverCacheLimitMb: number;
 }

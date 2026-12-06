@@ -3,3 +3,4 @@ pub mod cache;
 pub mod media_controls;
 pub mod protocol;
 pub mod state_store;
+pub mod tray;

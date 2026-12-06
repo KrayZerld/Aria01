@@ -1,23 +1,33 @@
 :root {
   /* Obsidian Darkroom × Swiss Editorial Gallery */
   --bg-canvas: #09090b;
+  --bg-canvas-rgb: 9 9 11;
   --bg-surface: #111113;
+  --bg-surface-rgb: 17 17 19;
   --bg-elevated: #17171a;
+  --bg-elevated-rgb: 23 23 26;
   --bg-subtle: #1f1f23;
+  --bg-subtle-rgb: 31 31 35;
 
   --border-hairline: rgba(255, 255, 255, 0.095);
   --border-strong: rgba(255, 255, 255, 0.2);
   --border-faint: rgba(255, 255, 255, 0.055);
 
   --ink-primary: #f5f5f7;
+  --ink-primary-rgb: 245 245 247;
   --ink-secondary: #b2b2bc;
+  --ink-secondary-rgb: 178 178 188;
   --ink-muted: #82828e;
+  --ink-muted-rgb: 130 130 142;
   --ink-inverse: #09090b;
+  --ink-inverse-rgb: 9 9 11;
 
   /* International Swiss Vermilion — strictly for active playback & heart signals */
   --signal: #ff3b1f;
+  --signal-rgb: 255 59 31;
   --signal-soft: rgba(255, 59, 31, 0.14);
   --danger: #ef4444;
+  --danger-rgb: 239 68 68;
 
   /* Sharp Gallery Precision Radii */
   --radius-cover: 2px;

@@ -5,21 +5,21 @@ const config: Config = {
   theme: {
     extend: {
       colors: {
-        canvas: "var(--bg-canvas)",
-        surface: "var(--bg-surface)",
-        elevated: "var(--bg-elevated)",
-        subtle: "var(--bg-subtle)",
+        canvas: "rgb(var(--bg-canvas-rgb) / <alpha-value>)",
+        surface: "rgb(var(--bg-surface-rgb) / <alpha-value>)",
+        elevated: "rgb(var(--bg-elevated-rgb) / <alpha-value>)",
+        subtle: "rgb(var(--bg-subtle-rgb) / <alpha-value>)",
         ink: {
-          primary: "var(--ink-primary)",
-          secondary: "var(--ink-secondary)",
-          muted: "var(--ink-muted)",
-          inverse: "var(--ink-inverse)",
+          primary: "rgb(var(--ink-primary-rgb) / <alpha-value>)",
+          secondary: "rgb(var(--ink-secondary-rgb) / <alpha-value>)",
+          muted: "rgb(var(--ink-muted-rgb) / <alpha-value>)",
+          inverse: "rgb(var(--ink-inverse-rgb) / <alpha-value>)",
         },
         signal: {
-          DEFAULT: "var(--signal)",
+          DEFAULT: "rgb(var(--signal-rgb) / <alpha-value>)",
           soft: "var(--signal-soft)",
         },
-        danger: "var(--danger)",
+        danger: "rgb(var(--danger-rgb) / <alpha-value>)",
       },
       borderColor: {
         hairline: "var(--border-hairline)",

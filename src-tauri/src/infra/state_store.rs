@@ -20,10 +20,22 @@ pub struct AppSettings {
     pub skip_trial_tracks: bool,
     #[serde(default)]
     pub follow_system_proxy: bool,
+    #[serde(default = "default_minimize_to_tray")]
+    pub minimize_to_tray: bool,
+    #[serde(default = "default_eq_preset")]
+    pub eq_preset: String,
     #[serde(default = "default_audio_cache_mb")]
     pub audio_cache_limit_mb: u64,
     #[serde(default = "default_cover_cache_mb")]
     pub cover_cache_limit_mb: u64,
+}
+
+fn default_minimize_to_tray() -> bool {
+    true
+}
+
+fn default_eq_preset() -> String {
+    "flat".to_string()
 }
 
 fn default_audio_cache_mb() -> u64 {
@@ -40,6 +52,8 @@ impl Default for AppSettings {
             preferred_quality: QualityLevel::Lossless,
             skip_trial_tracks: false,
             follow_system_proxy: false,
+            minimize_to_tray: default_minimize_to_tray(),
+            eq_preset: default_eq_preset(),
             audio_cache_limit_mb: default_audio_cache_mb(),
             cover_cache_limit_mb: default_cover_cache_mb(),
         }
@@ -102,10 +116,25 @@ impl StateStore {
     pub fn load(app_data_dir: PathBuf) -> Self {
         let _ = fs::create_dir_all(&app_data_dir);
         let path = app_data_dir.join("state.json");
-        let parsed: PersistedState = fs::read_to_string(&path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
+        let parsed: PersistedState = match fs::read_to_string(&path) {
+            Ok(raw) => match serde_json::from_str(&raw) {
+                Ok(state) => state,
+                Err(err) => {
+                    tracing::warn!(
+                        "Persisted state {:?} is corrupted ({err}); backing up and resetting to defaults",
+                        path
+                    );
+                    let corrupt_path = path.with_extension("json.corrupt");
+                    let _ = fs::rename(&path, &corrupt_path);
+                    PersistedState::default()
+                }
+            },
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => PersistedState::default(),
+            Err(err) => {
+                tracing::warn!("Failed reading persisted state {:?}: {err}", path);
+                PersistedState::default()
+            }
+        };
 
         Self {
             path,
@@ -216,7 +245,7 @@ pub fn clamp_playback_snapshot(snapshot: &mut PlaybackSnapshot, max_len: usize) 
         } else {
             -1
         };
-    } else if snapshot.current_index < -1 || snapshot.current_index as usize >= total {
+    } else if snapshot.current_index < 0 || (snapshot.current_index as usize) >= total {
         snapshot.current_index = -1;
     }
 }
@@ -289,5 +318,20 @@ mod tests {
         let saved = reloaded.get_settings();
         assert!(saved.audio_cache_limit_mb >= 512 && saved.audio_cache_limit_mb < 520);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_settings_json_backfills_new_defaults() {
+        let legacy = r#"{
+            "preferredQuality": "exhigh",
+            "skipTrialTracks": true,
+            "followSystemProxy": false,
+            "audioCacheLimitMb": 2048,
+            "coverCacheLimitMb": 100
+        }"#;
+        let parsed: AppSettings = serde_json::from_str(legacy).unwrap();
+        assert!(parsed.minimize_to_tray);
+        assert_eq!(parsed.eq_preset, "flat");
+        assert_eq!(parsed.audio_cache_limit_mb, 2048);
     }
 }
