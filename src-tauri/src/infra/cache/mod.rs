@@ -1,0 +1,867 @@
+pub mod in_flight;
+pub mod namespace;
+
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use tokio::sync::{Notify, Semaphore};
+
+use crate::netease::models::ResolvedTrackSource;
+
+pub use in_flight::{
+    InFlightAudio, IN_FLIGHT_COMMITTING, IN_FLIGHT_COMPLETED, IN_FLIGHT_DOWNLOADING,
+    IN_FLIGHT_FAILED,
+};
+use namespace::{
+    persist_index_bytes, remove_files_unlocked, sha256_hex, sweep_orphans_unlocked,
+    write_file_atomic, NamespaceCache, TMP_FILE_SEQ,
+};
+
+const MAX_REGISTERED_STREAMS: usize = 128;
+const STREAM_TTL: Duration = Duration::from_secs(15 * 60);
+
+/// Active background audio downloads cap: at most 2 concurrent tracks (current + preloaded next).
+pub const MAX_ACTIVE_AUDIO_DOWNLOADS: usize = 2;
+
+/// Bounded concurrent cover disk persistence tasks so scrolling large grids never spikes memory/IO.
+const MAX_CONCURRENT_COVER_WRITES: usize = 4;
+
+pub const MIN_AUDIO_CACHE_MB: u64 = 64;
+pub const MAX_AUDIO_CACHE_MB: u64 = 16_384;
+pub const MIN_COVER_CACHE_MB: u64 = 32;
+pub const MAX_COVER_CACHE_MB: u64 = 2_048;
+
+pub fn clamp_audio_limit_mb(limit_mb: u64) -> u64 {
+    limit_mb.clamp(MIN_AUDIO_CACHE_MB, MAX_AUDIO_CACHE_MB)
+}
+
+pub fn clamp_cover_limit_mb(limit_mb: u64) -> u64 {
+    limit_mb.clamp(MIN_COVER_CACHE_MB, MAX_COVER_CACHE_MB)
+}
+
+pub struct InFlightCoverGuard {
+    key: String,
+    notify: Arc<Notify>,
+    map: Arc<Mutex<HashMap<String, Arc<Notify>>>>,
+}
+
+impl Drop for InFlightCoverGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.map.lock() {
+            if let Some(cur) = map.get(&self.key) {
+                if Arc::ptr_eq(cur, &self.notify) {
+                    map.remove(&self.key);
+                }
+            }
+        }
+        self.notify.notify_waiters();
+    }
+}
+
+pub enum CoverFetchSlot {
+    Owner(InFlightCoverGuard),
+    Follower(Arc<Notify>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CacheClearTarget {
+    All,
+    Covers,
+    Audio,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CacheStats {
+    pub cover_bytes: u64,
+    pub cover_count: usize,
+    pub audio_bytes: u64,
+    pub audio_count: usize,
+    pub cover_limit_mb: u64,
+    pub audio_limit_mb: u64,
+}
+
+struct RegisteredStream {
+    source: ResolvedTrackSource,
+    registered_at: Instant,
+}
+
+#[derive(Clone)]
+pub struct CacheManager {
+    covers_dir: PathBuf,
+    audio_dir: PathBuf,
+    covers: Arc<Mutex<NamespaceCache>>,
+    audio: Arc<Mutex<NamespaceCache>>,
+    dirty_hint: Arc<AtomicBool>,
+    index_io_lock: Arc<Mutex<()>>,
+    stream_registry: Arc<Mutex<HashMap<String, RegisteredStream>>>,
+    in_flight_audio: Arc<Mutex<HashMap<String, Arc<InFlightAudio>>>>,
+    in_flight_audio_seq: Arc<AtomicU64>,
+    in_flight_covers: Arc<Mutex<HashMap<String, Arc<Notify>>>>,
+    cover_write_semaphore: Arc<Semaphore>,
+}
+
+impl CacheManager {
+    pub fn new(cache_root: PathBuf, cover_limit_mb: u64, audio_limit_mb: u64) -> Self {
+        let safe_cover_mb = clamp_cover_limit_mb(cover_limit_mb);
+        let safe_audio_mb = clamp_audio_limit_mb(audio_limit_mb);
+        let covers_dir = cache_root.join("covers");
+        let audio_dir = cache_root.join("audio");
+        let covers = NamespaceCache::open_fast(
+            covers_dir.clone(),
+            safe_cover_mb.saturating_mul(1024 * 1024),
+        );
+        let audio =
+            NamespaceCache::open_fast(audio_dir.clone(), safe_audio_mb.saturating_mul(1024 * 1024));
+
+        Self {
+            covers_dir,
+            audio_dir,
+            covers: Arc::new(Mutex::new(covers)),
+            audio: Arc::new(Mutex::new(audio)),
+            dirty_hint: Arc::new(AtomicBool::new(false)),
+            index_io_lock: Arc::new(Mutex::new(())),
+            stream_registry: Arc::new(Mutex::new(HashMap::new())),
+            in_flight_audio: Arc::new(Mutex::new(HashMap::new())),
+            in_flight_audio_seq: Arc::new(AtomicU64::new(1)),
+            in_flight_covers: Arc::new(Mutex::new(HashMap::new())),
+            cover_write_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_COVER_WRITES)),
+        }
+    }
+
+    fn mark_dirty_hint(&self) {
+        self.dirty_hint.store(true, Ordering::SeqCst);
+    }
+
+    pub fn has_dirty_indexes(&self) -> bool {
+        self.dirty_hint.load(Ordering::SeqCst)
+    }
+
+    pub fn cover_write_semaphore(&self) -> Arc<Semaphore> {
+        Arc::clone(&self.cover_write_semaphore)
+    }
+
+    /// Background startup maintenance: prunes missing index entries and sweeps stale/orphaned files
+    /// without blocking the GUI main thread or holding mutexes during disk IO.
+    pub fn run_startup_maintenance(&self) {
+        self.maintain_namespace(&self.covers, &self.covers_dir, &HashSet::new());
+        let protected = self.active_audio_temp_paths();
+        self.maintain_namespace(&self.audio, &self.audio_dir, &protected);
+        self.flush_dirty_indexes();
+    }
+
+    fn maintain_namespace(
+        &self,
+        ns_lock: &Arc<Mutex<NamespaceCache>>,
+        dir: &Path,
+        protected_files: &HashSet<PathBuf>,
+    ) {
+        let pairs = match ns_lock.lock() {
+            Ok(g) => g.entry_file_pairs(),
+            Err(_) => return,
+        };
+
+        let missing_keys: Vec<String> = pairs
+            .into_iter()
+            .filter_map(|(key, filename)| {
+                if !dir.join(&filename).exists() {
+                    Some(key)
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        let known_files = match ns_lock.lock() {
+            Ok(mut g) => {
+                if !missing_keys.is_empty() {
+                    g.prune_missing_keys(&missing_keys);
+                    self.mark_dirty_hint();
+                }
+                g.known_filenames()
+            }
+            Err(_) => return,
+        };
+
+        sweep_orphans_unlocked(dir, &known_files, protected_files, true);
+    }
+
+    fn active_audio_temp_paths(&self) -> HashSet<PathBuf> {
+        self.in_flight_audio
+            .lock()
+            .map(|map| map.values().map(|t| t.temp_path.clone()).collect())
+            .unwrap_or_default()
+    }
+
+    pub fn audio_cache_key(track_id: u64, quality_key: &str) -> String {
+        format!("{}_{}", track_id, quality_key)
+    }
+
+    pub fn register_stream(&self, source: ResolvedTrackSource) {
+        let key = Self::audio_cache_key(source.metadata.track_id, &source.metadata.quality_key);
+        if let Ok(mut reg) = self.stream_registry.lock() {
+            let now = Instant::now();
+            reg.retain(|_, v| now.duration_since(v.registered_at) < STREAM_TTL);
+            while reg.len() >= MAX_REGISTERED_STREAMS {
+                if let Some(oldest_key) = reg
+                    .iter()
+                    .min_by_key(|(_, v)| v.registered_at)
+                    .map(|(k, _)| k.clone())
+                {
+                    reg.remove(&oldest_key);
+                } else {
+                    break;
+                }
+            }
+            reg.insert(
+                key,
+                RegisteredStream {
+                    source,
+                    registered_at: now,
+                },
+            );
+        }
+    }
+
+    pub fn get_registered_stream(&self, key: &str) -> Option<ResolvedTrackSource> {
+        let mut reg = self.stream_registry.lock().ok()?;
+        let now = Instant::now();
+        if let Some(entry) = reg.get(key) {
+            if now.duration_since(entry.registered_at) < STREAM_TTL {
+                return Some(entry.source.clone());
+            }
+            reg.remove(key);
+        }
+        None
+    }
+
+    pub fn get_cover(&self, url: &str) -> Option<(PathBuf, String)> {
+        let res = self.covers.lock().ok()?.get_path(url);
+        if res.is_some() {
+            self.mark_dirty_hint();
+        }
+        res
+    }
+
+    pub fn begin_or_wait_cover(&self, url: &str) -> Option<CoverFetchSlot> {
+        let mut map = self.in_flight_covers.lock().ok()?;
+        if let Some(existing) = map.get(url) {
+            return Some(CoverFetchSlot::Follower(Arc::clone(existing)));
+        }
+        let notify = Arc::new(Notify::new());
+        map.insert(url.to_string(), Arc::clone(&notify));
+        Some(CoverFetchSlot::Owner(InFlightCoverGuard {
+            key: url.to_string(),
+            notify,
+            map: Arc::clone(&self.in_flight_covers),
+        }))
+    }
+
+    pub fn remove_cover(&self, url: &str) {
+        let path = self
+            .covers
+            .lock()
+            .ok()
+            .and_then(|mut g| g.remove_entry(url));
+        if let Some(p) = path {
+            self.mark_dirty_hint();
+            let _ = fs::remove_file(p);
+        }
+    }
+
+    /// Writes cover artwork to disk completely OUTSIDE the covers mutex, then updates index & evicts outside lock.
+    pub fn put_cover(
+        &self,
+        url: &str,
+        bytes: &[u8],
+        content_type: &str,
+    ) -> Result<PathBuf, String> {
+        let filename = format!("{}.bin", sha256_hex(url));
+        let seq_id = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = self.covers_dir.join(format!(
+            "{}.{}.{}.part",
+            filename,
+            std::process::id(),
+            seq_id
+        ));
+        let final_path = self.covers_dir.join(&filename);
+
+        // Cover images are re-fetchable cache items; atomic rename without per-image fsync prevents IO storms.
+        if let Err(err) = write_file_atomic(&tmp_path, &final_path, bytes, false) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+
+        let evictions = {
+            let mut guard = self
+                .covers
+                .lock()
+                .map_err(|_| "cover cache lock poisoned".to_string())?;
+            guard.record_entry(url, filename, bytes.len() as u64, content_type)
+        };
+        self.mark_dirty_hint();
+
+        let busy = remove_files_unlocked(evictions);
+        if !busy.is_empty() {
+            if let Ok(mut guard) = self.covers.lock() {
+                guard.restore_busy_entries(busy);
+            }
+            self.mark_dirty_hint();
+        }
+        Ok(final_path)
+    }
+
+    pub fn get_audio(&self, key: &str) -> Option<(PathBuf, String)> {
+        let res = self.audio.lock().ok()?.get_path(key);
+        if res.is_some() {
+            self.mark_dirty_hint();
+        }
+        res
+    }
+
+    pub fn remove_audio(&self, key: &str) {
+        let path = self.audio.lock().ok().and_then(|mut g| g.remove_entry(key));
+        if let Some(p) = path {
+            self.mark_dirty_hint();
+            let _ = fs::remove_file(p);
+        }
+    }
+
+    pub fn audio_temp_path(&self, key: &str) -> PathBuf {
+        let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+        self.audio_dir.join(format!(
+            "{}.{}.{}.dl.part",
+            sha256_hex(key),
+            std::process::id(),
+            seq
+        ))
+    }
+
+    /// Commits a completed audio temp file to cache OUTSIDE the audio mutex, then updates index & evicts unlocked.
+    /// Re-checks `tracker.is_cancelled()` before rename and under the index lock so a concurrent `clear("audio")`
+    /// or window eviction can never be resurrected by an in-flight commit.
+    pub fn commit_audio_file(
+        &self,
+        key: &str,
+        temp_path: &Path,
+        content_type: &str,
+        tracker: Option<&InFlightAudio>,
+    ) -> Result<PathBuf, String> {
+        if tracker.is_some_and(InFlightAudio::is_cancelled) {
+            return Err("cancelled before audio commit".to_string());
+        }
+
+        let filename = format!("{}.bin", sha256_hex(key));
+        let final_path = self.audio_dir.join(&filename);
+        let size_bytes = fs::metadata(temp_path).map_err(|e| e.to_string())?.len();
+
+        fs::rename(temp_path, &final_path).map_err(|e| e.to_string())?;
+
+        let evictions = {
+            let mut guard = self
+                .audio
+                .lock()
+                .map_err(|_| "audio cache lock poisoned".to_string())?;
+            if tracker.is_some_and(InFlightAudio::is_cancelled) {
+                drop(guard);
+                let _ = fs::remove_file(&final_path);
+                return Err("cancelled during audio commit".to_string());
+            }
+            guard.record_entry(key, filename, size_bytes, content_type)
+        };
+        self.mark_dirty_hint();
+
+        let busy = remove_files_unlocked(evictions);
+        if !busy.is_empty() {
+            if let Ok(mut guard) = self.audio.lock() {
+                guard.restore_busy_entries(busy);
+            }
+            self.mark_dirty_hint();
+        }
+        Ok(final_path)
+    }
+
+    /// Atomically returns an existing progressive download tracker or creates a new one.
+    /// Enforces a bounded active window (`MAX_ACTIVE_AUDIO_DOWNLOADS`): when exceeded,
+    /// cancels and removes the oldest active download(s) so rapid track skipping never saturates bandwidth/disk.
+    pub fn get_or_begin_audio_download(
+        &self,
+        key: &str,
+        default_content_type: &str,
+    ) -> Option<(Arc<InFlightAudio>, bool)> {
+        let mut map = self.in_flight_audio.lock().ok()?;
+        if let Some(existing) = map.get(key) {
+            if !existing.is_cancelled() {
+                return Some((Arc::clone(existing), false));
+            }
+            map.remove(key);
+        }
+
+        // Enforce bounded active download window by cancelling oldest downloads first
+        while map.len() >= MAX_ACTIVE_AUDIO_DOWNLOADS {
+            let oldest_key = map
+                .iter()
+                .min_by_key(|(_, tracker)| tracker.started_seq())
+                .map(|(k, _)| k.clone());
+            match oldest_key {
+                Some(evict_key) => {
+                    if let Some(old_tracker) = map.remove(&evict_key) {
+                        old_tracker.cancel();
+                    }
+                }
+                None => break,
+            }
+        }
+
+        let seq = self.in_flight_audio_seq.fetch_add(1, Ordering::Relaxed);
+        let temp_path = self.audio_temp_path(key);
+        let tracker = Arc::new(InFlightAudio::new(
+            temp_path,
+            default_content_type.to_string(),
+            seq,
+        ));
+        map.insert(key.to_string(), Arc::clone(&tracker));
+        Some((tracker, true))
+    }
+
+    pub fn finish_audio_download(&self, key: &str, expected: &Arc<InFlightAudio>) {
+        if let Ok(mut map) = self.in_flight_audio.lock() {
+            if let Some(cur) = map.get(key) {
+                if Arc::ptr_eq(cur, expected) {
+                    map.remove(key);
+                }
+            }
+        }
+    }
+
+    pub fn set_limits(&self, cover_limit_mb: u64, audio_limit_mb: u64) {
+        let safe_cover_mb = clamp_cover_limit_mb(cover_limit_mb);
+        let safe_audio_mb = clamp_audio_limit_mb(audio_limit_mb);
+
+        let cover_evictions = self
+            .covers
+            .lock()
+            .map(|mut g| g.set_limit_mb(safe_cover_mb))
+            .unwrap_or_default();
+        let cover_busy = remove_files_unlocked(cover_evictions);
+        if !cover_busy.is_empty() {
+            if let Ok(mut g) = self.covers.lock() {
+                g.restore_busy_entries(cover_busy);
+            }
+        }
+
+        let audio_evictions = self
+            .audio
+            .lock()
+            .map(|mut g| g.set_limit_mb(safe_audio_mb))
+            .unwrap_or_default();
+        let audio_busy = remove_files_unlocked(audio_evictions);
+        if !audio_busy.is_empty() {
+            if let Ok(mut g) = self.audio.lock() {
+                g.restore_busy_entries(audio_busy);
+            }
+        }
+
+        self.flush_dirty_indexes();
+    }
+
+    pub fn stats(&self) -> CacheStats {
+        let (cover_bytes, cover_count, cover_limit_mb) = self
+            .covers
+            .lock()
+            .map(|g| {
+                (
+                    g.total_bytes(),
+                    g.entries.len(),
+                    g.max_bytes / (1024 * 1024),
+                )
+            })
+            .unwrap_or((0, 0, 0));
+
+        let (audio_bytes, audio_count, audio_limit_mb) = self
+            .audio
+            .lock()
+            .map(|g| {
+                (
+                    g.total_bytes(),
+                    g.entries.len(),
+                    g.max_bytes / (1024 * 1024),
+                )
+            })
+            .unwrap_or((0, 0, 0));
+
+        CacheStats {
+            cover_bytes,
+            cover_count,
+            audio_bytes,
+            audio_count,
+            cover_limit_mb,
+            audio_limit_mb,
+        }
+    }
+
+    fn clear_namespace(
+        &self,
+        ns_lock: &Arc<Mutex<NamespaceCache>>,
+        dir: &Path,
+        protected_files: &HashSet<PathBuf>,
+    ) {
+        let drained = match ns_lock.lock() {
+            Ok(mut g) => g.drain_all(),
+            Err(_) => return,
+        };
+        let busy = remove_files_unlocked(drained);
+        let kept_files = match ns_lock.lock() {
+            Ok(mut g) => {
+                g.restore_busy_entries(busy);
+                g.known_filenames()
+            }
+            Err(_) => return,
+        };
+        sweep_orphans_unlocked(dir, &kept_files, protected_files, false);
+    }
+
+    pub fn clear(&self, target: CacheClearTarget) {
+        let empty = HashSet::new();
+        let cancel_in_flight = || -> HashSet<PathBuf> {
+            let mut active_temps = HashSet::new();
+            if let Ok(mut map) = self.in_flight_audio.lock() {
+                for (_, tracker) in map.drain() {
+                    tracker.cancel();
+                    active_temps.insert(tracker.temp_path.clone());
+                }
+            }
+            active_temps
+        };
+
+        match target {
+            CacheClearTarget::Covers => {
+                self.clear_namespace(&self.covers, &self.covers_dir, &empty);
+            }
+            CacheClearTarget::Audio => {
+                let protected = cancel_in_flight();
+                self.clear_namespace(&self.audio, &self.audio_dir, &protected);
+                if let Ok(mut reg) = self.stream_registry.lock() {
+                    reg.clear();
+                }
+            }
+            CacheClearTarget::All => {
+                let protected = cancel_in_flight();
+                self.clear_namespace(&self.covers, &self.covers_dir, &empty);
+                self.clear_namespace(&self.audio, &self.audio_dir, &protected);
+                if let Ok(mut reg) = self.stream_registry.lock() {
+                    reg.clear();
+                }
+            }
+        }
+        self.mark_dirty_hint();
+        self.flush_dirty_indexes();
+    }
+
+    /// Persists any dirty cover/audio index files atomically under a dedicated IO lock.
+    pub fn flush_dirty_indexes(&self) {
+        let Ok(_io_guard) = self.index_io_lock.lock() else {
+            return;
+        };
+        // Clear hint BEFORE locking namespaces so any concurrent mutation after this point re-arms it
+        self.dirty_hint.store(false, Ordering::SeqCst);
+
+        let cover_snap = self
+            .covers
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take_dirty_snapshot());
+        if let Some((index_path, bytes)) = cover_snap {
+            persist_index_bytes(&index_path, &bytes);
+        }
+
+        let audio_snap = self
+            .audio
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take_dirty_snapshot());
+        if let Some((index_path, bytes)) = audio_snap {
+            persist_index_bytes(&index_path, &bytes);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::netease::models::{QualityLevel, ResolvedAudio};
+
+    fn unique_test_dir(tag: &str) -> PathBuf {
+        let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "aria01_cache_{}_{}_{}",
+            tag,
+            std::process::id(),
+            seq
+        ))
+    }
+
+    #[test]
+    fn evicts_least_recently_used_entries_without_sleep() {
+        let temp_root = unique_test_dir("lru");
+        let manager = CacheManager::new(temp_root.clone(), MIN_COVER_CACHE_MB, MIN_AUDIO_CACHE_MB);
+        {
+            let mut g = manager.covers.lock().unwrap();
+            g.max_bytes = 10;
+        }
+
+        manager.put_cover("a", b"12345", "image/jpeg").unwrap();
+        manager.put_cover("b", b"12345", "image/jpeg").unwrap();
+
+        // Access "a" so "b" becomes least recently used
+        assert!(manager.get_cover("a").is_some());
+
+        // Adding "c" (5 bytes) exceeds 10 byte limit -> "b" should be evicted
+        manager.put_cover("c", b"12345", "image/jpeg").unwrap();
+
+        assert!(manager.get_cover("a").is_some());
+        assert!(manager.get_cover("c").is_some());
+        assert!(manager.get_cover("b").is_none());
+
+        let _ = fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn bounds_stream_registry_and_clears_on_audio_clear() {
+        let temp_root = unique_test_dir("streams");
+        let manager = CacheManager::new(temp_root.clone(), 64, 64);
+
+        for id in 0..(MAX_REGISTERED_STREAMS as u64 + 20) {
+            manager.register_stream(ResolvedTrackSource {
+                direct_url: format!("https://m8.music.126.net/{id}.mp3"),
+                metadata: ResolvedAudio {
+                    track_id: id,
+                    quality_key: "standard_mp3".into(),
+                    bitrate_kbps: 128,
+                    format: "mp3".into(),
+                    quality_level: QualityLevel::Standard,
+                    quality_label: "MP3 128kbps".into(),
+                    is_trial: false,
+                    trial_start_ms: None,
+                    trial_end_ms: None,
+                    source_name: "netease".into(),
+                },
+            });
+        }
+
+        let reg_len = manager.stream_registry.lock().unwrap().len();
+        assert!(reg_len <= MAX_REGISTERED_STREAMS);
+
+        manager.clear(CacheClearTarget::Audio);
+        assert_eq!(manager.stream_registry.lock().unwrap().len(), 0);
+
+        let _ = fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn startup_maintenance_recovers_corrupt_index_and_sweeps_orphan_and_part_files() {
+        let temp_root = unique_test_dir("sweep");
+        let covers_dir = temp_root.join("covers");
+        fs::create_dir_all(&covers_dir).unwrap();
+        let corrupt_idx = covers_dir.join("index.json");
+        let orphan_bin = covers_dir.join("deadbeef.bin");
+        let stale_part = covers_dir.join("stale.dl.part");
+        fs::write(&corrupt_idx, b"{broken json").unwrap();
+        fs::write(&orphan_bin, b"orphan data").unwrap();
+        fs::write(&stale_part, b"partial").unwrap();
+
+        let manager = CacheManager::new(temp_root.clone(), 64, 64);
+        assert!(covers_dir.join("index.json.corrupt").exists());
+
+        manager.run_startup_maintenance();
+        assert_eq!(manager.stats().cover_count, 0);
+        assert!(!orphan_bin.exists());
+        assert!(!stale_part.exists());
+
+        let _ = fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn in_flight_begin_commit_transitions_once() {
+        let tracker = InFlightAudio::new(PathBuf::from("dummy.part"), "audio/flac".into(), 1);
+        assert_eq!(tracker.status(), IN_FLIGHT_DOWNLOADING);
+        assert!(tracker.begin_commit());
+        assert_eq!(tracker.status(), IN_FLIGHT_COMMITTING);
+        assert!(!tracker.begin_commit());
+        tracker.mark_completed();
+        assert_eq!(tracker.status(), IN_FLIGHT_COMPLETED);
+    }
+
+    #[test]
+    fn zero_max_bytes_evicts_instead_of_growing_unbounded() {
+        let temp_root = unique_test_dir("zero_limit");
+        let manager = CacheManager::new(temp_root.clone(), MIN_COVER_CACHE_MB, MIN_AUDIO_CACHE_MB);
+        {
+            let mut g = manager.covers.lock().unwrap();
+            g.max_bytes = 0;
+        }
+        manager.put_cover("a", b"12345", "image/jpeg").unwrap();
+        assert_eq!(manager.stats().cover_count, 0);
+        assert_eq!(manager.stats().cover_bytes, 0);
+        let _ = fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn bounds_active_audio_downloads_to_two_and_cancels_oldest() {
+        let temp_root = unique_test_dir("bounded_inflight");
+        let manager = CacheManager::new(temp_root.clone(), 64, 128);
+
+        let (t1, owner1) = manager
+            .get_or_begin_audio_download("track_1", "audio/flac")
+            .unwrap();
+        let (t2, owner2) = manager
+            .get_or_begin_audio_download("track_2", "audio/flac")
+            .unwrap();
+        assert!(owner1 && owner2);
+        assert!(!t1.is_cancelled());
+        assert!(!t2.is_cancelled());
+
+        // Starting a 3rd track must cancel and evict track_1 (oldest), keeping track_2 and track_3
+        let (t3, owner3) = manager
+            .get_or_begin_audio_download("track_3", "audio/flac")
+            .unwrap();
+        assert!(owner3);
+        assert!(t1.is_cancelled());
+        assert!(!t2.is_cancelled());
+        assert!(!t3.is_cancelled());
+        assert_eq!(
+            manager.in_flight_audio.lock().unwrap().len(),
+            MAX_ACTIVE_AUDIO_DOWNLOADS
+        );
+
+        let _ = fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn audio_clear_drains_in_flight_trackers_for_fresh_redownload() {
+        let temp_root = unique_test_dir("drain_inflight");
+        let manager = CacheManager::new(temp_root.clone(), 64, 128);
+        let (first, is_owner_1) = manager
+            .get_or_begin_audio_download("100_lossless_flac", "audio/flac")
+            .unwrap();
+        assert!(is_owner_1);
+
+        manager.clear(CacheClearTarget::Audio);
+        assert!(first.is_cancelled());
+
+        let (second, is_owner_2) = manager
+            .get_or_begin_audio_download("100_lossless_flac", "audio/flac")
+            .unwrap();
+        assert!(is_owner_2);
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert!(!second.is_cancelled());
+
+        let _ = fs::remove_dir_all(&temp_root);
+    }
+
+    #[tokio::test]
+    async fn wait_until_never_misses_immediate_notifications() {
+        for _ in 0..40 {
+            let tracker = Arc::new(InFlightAudio::new(
+                PathBuf::from("dummy_immediate.part"),
+                "audio/flac".into(),
+                1,
+            ));
+            let writer = Arc::clone(&tracker);
+            let waiter = tokio::spawn(async move {
+                tracker
+                    .wait_until(Duration::from_millis(500), |t| t.downloaded_bytes() >= 1024)
+                    .await
+            });
+            tokio::task::yield_now().await;
+            writer.advance(1024);
+            let ok = waiter.await.unwrap();
+            assert!(ok, "wait_until should not lose wakeup");
+        }
+    }
+
+    #[test]
+    fn cancelled_tracker_cannot_commit_into_cleared_audio_cache() {
+        let temp_root = unique_test_dir("cancel_commit");
+        let manager = CacheManager::new(temp_root.clone(), 64, 128);
+        let (tracker, is_owner) = manager
+            .get_or_begin_audio_download("500_lossless_flac", "audio/flac")
+            .unwrap();
+        assert!(is_owner);
+        fs::write(&tracker.temp_path, b"fake flac payload").unwrap();
+
+        // Clear audio cache while tracker is finishing -> tracker becomes cancelled
+        manager.clear(CacheClearTarget::Audio);
+        assert!(tracker.is_cancelled());
+
+        let res = manager.commit_audio_file(
+            "500_lossless_flac",
+            &tracker.temp_path,
+            "audio/flac",
+            Some(&tracker),
+        );
+        assert!(res.is_err());
+        assert_eq!(manager.stats().audio_count, 0);
+        assert!(manager.get_audio("500_lossless_flac").is_none());
+
+        let _ = fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn dirty_hint_tracks_mutations_and_clears_after_flush() {
+        let temp_root = unique_test_dir("dirty_hint");
+        let manager = CacheManager::new(temp_root.clone(), 64, 128);
+        assert!(!manager.has_dirty_indexes());
+
+        manager
+            .put_cover("k1", b"cover-bytes", "image/jpeg")
+            .unwrap();
+        assert!(manager.has_dirty_indexes());
+
+        manager.flush_dirty_indexes();
+        assert!(!manager.has_dirty_indexes());
+
+        assert!(manager.get_cover("k1").is_some());
+        assert!(manager.has_dirty_indexes());
+
+        manager.flush_dirty_indexes();
+        assert!(!manager.has_dirty_indexes());
+
+        let _ = fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn startup_maintenance_preserves_current_pid_temp_files_and_sweeps_prior_pid_files() {
+        let temp_root = unique_test_dir("pid_temp_guard");
+        let covers_dir = temp_root.join("covers");
+        fs::create_dir_all(&covers_dir).unwrap();
+
+        let my_pid = std::process::id();
+        let other_pid = my_pid.wrapping_add(1);
+        let live_part = covers_dir.join(format!("cover.bin.{my_pid}.1.part"));
+        let live_tmp = covers_dir.join(format!("index.json.{my_pid}.1.tmp"));
+        let stale_part = covers_dir.join(format!("cover.bin.{other_pid}.1.part"));
+        let stale_tmp = covers_dir.join(format!("index.json.{other_pid}.1.tmp"));
+
+        fs::write(&live_part, b"in-progress").unwrap();
+        fs::write(&live_tmp, b"{}").unwrap();
+        fs::write(&stale_part, b"stale").unwrap();
+        fs::write(&stale_tmp, b"{}").unwrap();
+
+        let manager = CacheManager::new(temp_root.clone(), 64, 64);
+        manager.run_startup_maintenance();
+
+        assert!(live_part.exists(), "current-PID .part must be preserved");
+        assert!(live_tmp.exists(), "current-PID .tmp must be preserved");
+        assert!(!stale_part.exists(), "prior-PID .part must be swept");
+        assert!(!stale_tmp.exists(), "prior-PID .tmp must be swept");
+
+        let _ = fs::remove_dir_all(&temp_root);
+    }
+}

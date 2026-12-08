@@ -10,6 +10,37 @@ function routesEqual(a: NavRoute, b: NavRoute): boolean {
   return true;
 }
 
+const VALID_PAGES = new Set<NavRoute["page"]>([
+  "daily",
+  "fm",
+  "library",
+  "liked",
+  "recent",
+  "playlist",
+  "album",
+  "artist",
+  "search",
+  "settings",
+  "about",
+]);
+
+function isValidNavRoute(val: unknown): val is NavRoute {
+  if (!val || typeof val !== "object" || !("page" in val)) return false;
+  const page = (val as { page: unknown }).page;
+  if (typeof page !== "string" || !VALID_PAGES.has(page as NavRoute["page"])) {
+    return false;
+  }
+  if (page === "playlist" || page === "album" || page === "artist") {
+    const id = (val as { id?: unknown }).id;
+    return typeof id === "number" && Number.isFinite(id);
+  }
+  if (page === "search") {
+    const query = (val as { query?: unknown }).query;
+    return typeof query === "string";
+  }
+  return true;
+}
+
 interface NavState {
   history: NavRoute[];
   index: number;
@@ -19,9 +50,11 @@ interface NavState {
   navigate: (route: NavRoute) => void;
   goBack: () => void;
   goForward: () => void;
+  restoreHistory: (history: NavRoute[], index: number) => void;
 }
 
 const initialRoute: NavRoute = { page: "daily" };
+const MAX_NAV_HISTORY = 100;
 
 export const useNavStore = create<NavState>((set, get) => ({
   history: [initialRoute],
@@ -35,6 +68,9 @@ export const useNavStore = create<NavState>((set, get) => ({
     if (routesEqual(current, route)) return;
     const nextHistory = history.slice(0, index + 1);
     nextHistory.push(route);
+    if (nextHistory.length > MAX_NAV_HISTORY) {
+      nextHistory.splice(0, nextHistory.length - MAX_NAV_HISTORY);
+    }
     const nextIndex = nextHistory.length - 1;
     set({
       history: nextHistory,
@@ -66,6 +102,29 @@ export const useNavStore = create<NavState>((set, get) => ({
       current: history[nextIndex],
       canGoBack: nextIndex > 0,
       canGoForward: nextIndex < history.length - 1,
+    });
+  },
+
+  restoreHistory: (history, index) => {
+    const valid = Array.isArray(history)
+      ? history.filter((item): item is NavRoute => isValidNavRoute(item))
+      : [];
+    if (valid.length === 0) return;
+    const bounded =
+      valid.length > MAX_NAV_HISTORY
+        ? valid.slice(valid.length - MAX_NAV_HISTORY)
+        : valid;
+    const trimmedCount = valid.length - bounded.length;
+    const safeIndex = Math.max(
+      0,
+      Math.min(Math.floor(index) - trimmedCount, bounded.length - 1)
+    );
+    set({
+      history: bounded,
+      index: safeIndex,
+      current: bounded[safeIndex],
+      canGoBack: safeIndex > 0,
+      canGoForward: safeIndex < bounded.length - 1,
     });
   },
 }));

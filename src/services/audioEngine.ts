@@ -7,6 +7,12 @@ export interface AudioEngineCallbacks {
   onStateChange: (playing: boolean) => void;
 }
 
+export interface WaveformSample {
+  active: boolean;
+  peak: number;
+  rms: number;
+}
+
 /**
  * Platform-agnostic playback engine interface.
  */
@@ -14,13 +20,16 @@ export interface IAudioEngine {
   load(url: string, autoPlay: boolean, startAtSec?: number): Promise<void>;
   play(): Promise<void>;
   pause(): void;
+  stop(): void;
   seek(seconds: number): void;
   setVolume(volume: number): void;
   setMuted(muted: boolean): void;
   setEqPreset(preset: EqPreset): void;
   preload(url: string): void;
+  clearPreload(): void;
   getCurrentTime(): number;
   getDuration(): number;
+  sampleWaveform?(out: Float32Array): WaveformSample;
   setCallbacks(callbacks: AudioEngineCallbacks): void;
   dispose(): void;
 }
@@ -65,6 +74,7 @@ const EQ_PROFILES: Record<EqPreset, EqProfile> = {
 };
 
 const FADE_SECONDS = 0.16;
+const RESUME_CONTEXT_TIMEOUT_MS = 250;
 
 export class WebAudioEngine implements IAudioEngine {
   private audio: HTMLAudioElement;
@@ -75,27 +85,51 @@ export class WebAudioEngine implements IAudioEngine {
   private eqMidHigh: BiquadFilterNode | null = null;
   private eqHighShelf: BiquadFilterNode | null = null;
   private eqTrimNode: GainNode | null = null;
+  private analyserNode: AnalyserNode | null = null;
+  private timeDomainScratch: Float32Array<ArrayBuffer> | null = null;
   private gainNode: GainNode | null = null;
   private volume = 0.78;
   private muted = false;
   private eqPreset: EqPreset = "flat";
   private callbacks: AudioEngineCallbacks | null = null;
   private pauseTimer: ReturnType<typeof setTimeout> | null = null;
+  private metadataWaitCleanup: (() => void) | null = null;
+  private mediaElementSourceAttached = false;
+  private disposed = false;
   private activeUrl = "";
   private loadSeq = 0;
   private opSeq = 0;
   private pendingStartSec: number | null = null;
+  private lastReportedPlaying: boolean | null = null;
 
   constructor() {
-    this.audio = new Audio();
-    this.audio.crossOrigin = "anonymous";
-    this.audio.preload = "auto";
-
-    this.preloadAudio = new Audio();
-    this.preloadAudio.crossOrigin = "anonymous";
-    this.preloadAudio.preload = "auto";
-
+    this.audio = this.createAudioElement();
+    this.preloadAudio = this.createAudioElement();
     this.bindEvents();
+  }
+
+  private createAudioElement(): HTMLAudioElement {
+    const el = new Audio();
+    el.crossOrigin = "anonymous";
+    el.preload = "auto";
+    return el;
+  }
+
+  private ensureNotDisposed() {
+    if (!this.disposed) return;
+    this.disposed = false;
+    this.mediaElementSourceAttached = false;
+    this.audio = this.createAudioElement();
+    this.preloadAudio = this.createAudioElement();
+    this.bindEvents();
+  }
+
+  private clearMetadataWait() {
+    if (this.metadataWaitCleanup) {
+      const cleanup = this.metadataWaitCleanup;
+      this.metadataWaitCleanup = null;
+      cleanup();
+    }
   }
 
   private ensureAudioGraph() {
@@ -105,32 +139,38 @@ export class WebAudioEngine implements IAudioEngine {
       }
       return;
     }
+    if (this.mediaElementSourceAttached) {
+      // HTMLMediaElement can only be bound to one MediaElementAudioSourceNode per lifetime
+      this.audio.volume = this.effectiveVolume();
+      return;
+    }
     try {
       const AudioCtx = window.AudioContext;
       if (!AudioCtx) return;
-      this.ctx = new AudioCtx();
-      const source = this.ctx.createMediaElementSource(this.audio);
+      const ctx = new AudioCtx();
+      const source = ctx.createMediaElementSource(this.audio);
+      this.mediaElementSourceAttached = true;
 
-      const lowShelf = this.ctx.createBiquadFilter();
+      const lowShelf = ctx.createBiquadFilter();
       lowShelf.type = "lowshelf";
       lowShelf.frequency.value = 90;
 
-      const midLow = this.ctx.createBiquadFilter();
+      const midLow = ctx.createBiquadFilter();
       midLow.type = "peaking";
       midLow.frequency.value = 1500;
       midLow.Q.value = 1.1;
 
-      const midHigh = this.ctx.createBiquadFilter();
+      const midHigh = ctx.createBiquadFilter();
       midHigh.type = "peaking";
       midHigh.frequency.value = 3500;
       midHigh.Q.value = 1.2;
 
-      const highShelf = this.ctx.createBiquadFilter();
+      const highShelf = ctx.createBiquadFilter();
       highShelf.type = "highshelf";
       highShelf.frequency.value = 8000;
 
-      const trimNode = this.ctx.createGain();
-      const gainNode = this.ctx.createGain();
+      const trimNode = ctx.createGain();
+      const gainNode = ctx.createGain();
       gainNode.gain.value = this.effectiveVolume();
 
       source.connect(lowShelf);
@@ -138,14 +178,29 @@ export class WebAudioEngine implements IAudioEngine {
       midLow.connect(midHigh);
       midHigh.connect(highShelf);
       highShelf.connect(trimNode);
-      trimNode.connect(gainNode);
-      gainNode.connect(this.ctx.destination);
 
+      let analyser: AnalyserNode | null = null;
+      if (typeof ctx.createAnalyser === "function") {
+        analyser = ctx.createAnalyser();
+        analyser.fftSize = 512;
+        analyser.smoothingTimeConstant = 0.72;
+        trimNode.connect(analyser);
+        analyser.connect(gainNode);
+      } else {
+        trimNode.connect(gainNode);
+      }
+      gainNode.connect(ctx.destination);
+
+      this.ctx = ctx;
       this.eqLowShelf = lowShelf;
       this.eqMidLow = midLow;
       this.eqMidHigh = midHigh;
       this.eqHighShelf = highShelf;
       this.eqTrimNode = trimNode;
+      this.analyserNode = analyser;
+      this.timeDomainScratch = analyser
+        ? new Float32Array(new ArrayBuffer(analyser.fftSize * 4))
+        : null;
       this.gainNode = gainNode;
       this.applyEqImmediate();
     } catch (err) {
@@ -156,6 +211,8 @@ export class WebAudioEngine implements IAudioEngine {
       this.eqMidHigh = null;
       this.eqHighShelf = null;
       this.eqTrimNode = null;
+      this.analyserNode = null;
+      this.timeDomainScratch = null;
       this.gainNode = null;
       this.audio.volume = this.effectiveVolume();
     }
@@ -202,18 +259,24 @@ export class WebAudioEngine implements IAudioEngine {
     this.callbacks?.onTimeUpdate(this.audio.currentTime || 0, dur);
   };
 
+  private emitPlayingState(playing: boolean): void {
+    if (this.lastReportedPlaying === playing) return;
+    this.lastReportedPlaying = playing;
+    this.callbacks?.onStateChange(playing);
+  }
+
   private readonly handleEnded = () => {
     if (!this.activeUrl) return;
-    this.callbacks?.onStateChange(false);
+    this.emitPlayingState(false);
     this.callbacks?.onEnded();
   };
 
   private readonly handlePlay = () => {
-    this.callbacks?.onStateChange(true);
+    this.emitPlayingState(true);
   };
 
   private readonly handlePause = () => {
-    this.callbacks?.onStateChange(false);
+    this.emitPlayingState(false);
   };
 
   private readonly handleError = () => {
@@ -244,6 +307,7 @@ export class WebAudioEngine implements IAudioEngine {
 
   setCallbacks(callbacks: AudioEngineCallbacks): void {
     this.callbacks = callbacks;
+    this.lastReportedPlaying = null;
   }
 
   private clearPauseTimer() {
@@ -253,26 +317,97 @@ export class WebAudioEngine implements IAudioEngine {
     }
   }
 
+  private waitForMetadataBeforeStart(mySeq: number): Promise<void> {
+    this.clearMetadataWait();
+    if (this.audio.readyState >= 1) {
+      return Promise.resolve();
+    }
+    return new Promise<void>((resolve) => {
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        this.clearMetadataWait();
+        resolve();
+      };
+      const onReady = () => finish();
+      const timer = globalThis.setTimeout(finish, 1500);
+      this.audio.addEventListener("loadedmetadata", onReady);
+      this.audio.addEventListener("error", onReady);
+      this.metadataWaitCleanup = () => {
+        globalThis.clearTimeout(timer);
+        if (typeof this.audio.removeEventListener === "function") {
+          this.audio.removeEventListener("loadedmetadata", onReady);
+          this.audio.removeEventListener("error", onReady);
+        }
+        if (!settled && this.loadSeq !== mySeq) {
+          settled = true;
+          resolve();
+        }
+      };
+    });
+  }
+
   async load(url: string, autoPlay: boolean, startAtSec?: number): Promise<void> {
+    this.ensureNotDisposed();
     this.clearPauseTimer();
+    this.clearMetadataWait();
     this.opSeq += 1;
 
     const mySeq = ++this.loadSeq;
-    this.activeUrl = url;
-    this.pendingStartSec =
+    const targetStart =
       typeof startAtSec === "number" && Number.isFinite(startAtSec) && startAtSec > 0
         ? startAtSec
         : null;
+    this.activeUrl = url;
+    this.pendingStartSec = targetStart;
     this.audio.pause();
     this.audio.src = url;
     this.audio.load();
+
+    // When resuming from a non-zero offset, wait for metadata & seek BEFORE calling play()
+    // so playback never flashes audible audio from 00:00 before jumping.
+    // If metadata wait timed out while readyState is still 0, keep pendingStartSec intact
+    // so handleLoadedMetadata applies the seek once metadata arrives instead of losing progress.
+    if (autoPlay && targetStart !== null && this.loadSeq === mySeq) {
+      await this.waitForMetadataBeforeStart(mySeq);
+      if (this.loadSeq !== mySeq) return;
+      if (this.pendingStartSec !== null && this.audio.readyState >= 1) {
+        const sec = this.pendingStartSec;
+        this.pendingStartSec = null;
+        this.seek(sec);
+      }
+    }
 
     if (autoPlay && this.loadSeq === mySeq) {
       await this.play();
     }
   }
 
+  private suspendAudioContextIfRunning() {
+    if (this.ctx && this.ctx.state === "running") {
+      void this.ctx.suspend().catch(() => {});
+    }
+  }
+
+  private async resumeContextBounded(ctx: AudioContext): Promise<void> {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    try {
+      await Promise.race([
+        ctx.resume().catch(() => {}),
+        new Promise<void>((resolve) => {
+          timer = globalThis.setTimeout(resolve, RESUME_CONTEXT_TIMEOUT_MS);
+        }),
+      ]);
+    } finally {
+      if (timer !== null) {
+        globalThis.clearTimeout(timer);
+      }
+    }
+  }
+
   async play(): Promise<void> {
+    this.ensureNotDisposed();
     this.clearPauseTimer();
     const myOpSeq = ++this.opSeq;
 
@@ -280,8 +415,8 @@ export class WebAudioEngine implements IAudioEngine {
     const target = this.effectiveVolume();
 
     if (this.ctx && this.gainNode) {
-      if (this.ctx.state === "suspended") {
-        await this.ctx.resume().catch(() => {});
+      if (this.ctx.state !== "running" && this.ctx.state !== "closed") {
+        await this.resumeContextBounded(this.ctx);
         if (this.opSeq !== myOpSeq || !this.ctx || !this.gainNode) {
           return;
         }
@@ -328,11 +463,15 @@ export class WebAudioEngine implements IAudioEngine {
     this.opSeq += 1;
     if (this.audio.paused) {
       this.clearPauseTimer();
+      this.suspendAudioContextIfRunning();
+      this.emitPlayingState(false);
       return;
     }
 
     // Clear any existing fade-out timer before scheduling a new one to prevent leaked pauses
     this.clearPauseTimer();
+    // Reflect paused state immediately so rapid Space/toggle presses during the 160ms fade never re-pause
+    this.emitPlayingState(false);
 
     if (this.ctx && this.gainNode) {
       const myOpSeq = this.opSeq;
@@ -344,11 +483,27 @@ export class WebAudioEngine implements IAudioEngine {
         this.pauseTimer = null;
         if (this.opSeq === myOpSeq) {
           this.audio.pause();
+          this.suspendAudioContextIfRunning();
         }
       }, FADE_SECONDS * 1000);
     } else {
       this.audio.pause();
+      this.suspendAudioContextIfRunning();
     }
+  }
+
+  stop(): void {
+    this.loadSeq += 1;
+    this.opSeq += 1;
+    this.clearPauseTimer();
+    this.clearMetadataWait();
+    this.activeUrl = "";
+    this.pendingStartSec = null;
+    if (!this.audio.paused) {
+      this.audio.pause();
+    }
+    this.suspendAudioContextIfRunning();
+    this.emitPlayingState(false);
   }
 
   seek(seconds: number): void {
@@ -364,6 +519,7 @@ export class WebAudioEngine implements IAudioEngine {
   }
 
   setVolume(volume: number): void {
+    if (!Number.isFinite(volume)) return;
     this.volume = Math.max(0, Math.min(1, volume));
     this.applyVolumeImmediate();
   }
@@ -395,6 +551,12 @@ export class WebAudioEngine implements IAudioEngine {
     this.preloadAudio.load();
   }
 
+  clearPreload(): void {
+    if (!this.preloadAudio.src) return;
+    this.preloadAudio.removeAttribute("src");
+    this.preloadAudio.load();
+  }
+
   getCurrentTime(): number {
     return this.audio.currentTime || 0;
   }
@@ -403,12 +565,68 @@ export class WebAudioEngine implements IAudioEngine {
     return Number.isFinite(this.audio.duration) ? this.audio.duration : 0;
   }
 
+  sampleWaveform(out: Float32Array): WaveformSample {
+    if (
+      !this.analyserNode ||
+      !this.timeDomainScratch ||
+      this.audio.paused ||
+      this.muted ||
+      this.volume <= 0 ||
+      out.length === 0
+    ) {
+      out.fill(0);
+      return { active: false, peak: 0, rms: 0 };
+    }
+
+    this.analyserNode.getFloatTimeDomainData(this.timeDomainScratch);
+    const raw = this.timeDomainScratch;
+    const rawLen = raw.length;
+    const windowLen = Math.min(256, Math.floor(rawLen / 2));
+
+    // Rising zero-crossing trigger stabilizes waveform phase like a hardware oscilloscope
+    let triggerIdx = 0;
+    const searchLimit = rawLen - windowLen;
+    for (let i = 1; i < searchLimit; i++) {
+      if (raw[i - 1] <= 0 && raw[i] > 0) {
+        triggerIdx = i;
+        break;
+      }
+    }
+
+    const outLen = out.length;
+    let peak = 0;
+    let sumSq = 0;
+    for (let i = 0; i < outLen; i++) {
+      const pos =
+        outLen > 1 ? triggerIdx + (i / (outLen - 1)) * (windowLen - 1) : triggerIdx;
+      const idx0 = Math.floor(pos);
+      const idx1 = Math.min(rawLen - 1, idx0 + 1);
+      const frac = pos - idx0;
+      const sample = raw[idx0] + (raw[idx1] - raw[idx0]) * frac;
+      out[i] = sample;
+      const abs = Math.abs(sample);
+      if (abs > peak) peak = abs;
+      sumSq += sample * sample;
+    }
+
+    return {
+      active: true,
+      peak,
+      rms: Math.sqrt(sumSq / outLen),
+    };
+  }
+
   dispose(): void {
+    this.disposed = true;
+    this.loadSeq += 1;
     this.opSeq += 1;
     this.clearPauseTimer();
+    this.clearMetadataWait();
     this.unbindEvents();
     this.callbacks = null;
+    this.lastReportedPlaying = null;
     this.activeUrl = "";
+    this.pendingStartSec = null;
     this.audio.pause();
     this.audio.removeAttribute("src");
     this.audio.load();
@@ -422,6 +640,8 @@ export class WebAudioEngine implements IAudioEngine {
       this.eqMidHigh = null;
       this.eqHighShelf = null;
       this.eqTrimNode = null;
+      this.analyserNode = null;
+      this.timeDomainScratch = null;
       this.gainNode = null;
     }
   }

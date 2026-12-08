@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Loader2, LogIn, Play, RefreshCw } from "lucide-react";
+import { LogIn, Play, RefreshCw } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 import { CoverImage } from "@/components/CoverImage";
+import { DailyIssueSkeleton } from "@/components/PageSkeletons";
 import { TrackTable } from "@/components/TrackTable";
 import { getErrorMessage, tauriApi } from "@/services/tauriApi";
 import { useAuthStore } from "@/stores/useAuthStore";
 import { useNavStore } from "@/stores/useNavStore";
+import { useOverlayStore } from "@/stores/useOverlayStore";
 import { usePlayerStore } from "@/stores/usePlayerStore";
 import type { Track } from "@/types/music";
 
@@ -18,19 +20,20 @@ function formatTodayIssueDate(): string {
 }
 
 export function DailyIssuePage() {
-  const { profile, openLoginModal } = useAuthStore(
+  const { initialized, profile, openLoginModal } = useAuthStore(
     useShallow((s) => ({
+      initialized: s.initialized,
       profile: s.profile,
       openLoginModal: s.openLoginModal,
     }))
   );
-  const { hasCurrentTrack, playTrackFromList, toggleHeroOpen } = usePlayerStore(
+  const { hasCurrentTrack, playTrackFromList } = usePlayerStore(
     useShallow((s) => ({
       hasCurrentTrack: s.currentTrack !== null,
       playTrackFromList: s.playTrackFromList,
-      toggleHeroOpen: s.toggleHeroOpen,
     }))
   );
+  const toggleHeroOpen = useOverlayStore((s) => s.toggleHeroOpen);
   const navigate = useNavStore((s) => s.navigate);
 
   const [tracks, setTracks] = useState<Track[]>([]);
@@ -40,6 +43,11 @@ export function DailyIssuePage() {
 
   const loadData = useCallback(async () => {
     const myReqId = ++reqIdRef.current;
+    if (!initialized) {
+      setLoading(true);
+      setError(null);
+      return;
+    }
     if (!profile) {
       setTracks([]);
       setLoading(false);
@@ -61,7 +69,7 @@ export function DailyIssuePage() {
         setLoading(false);
       }
     }
-  }, [profile]);
+  }, [initialized, profile]);
 
   useEffect(() => {
     void loadData();
@@ -70,25 +78,29 @@ export function DailyIssuePage() {
     };
   }, [loadData]);
 
+  if (!initialized) {
+    return <DailyIssueSkeleton />;
+  }
+
   if (!profile) {
     return (
-      <div className="min-h-[calc(100vh-196px)] flex items-center justify-center">
+      <div className="min-h-[var(--page-min-h)] flex items-center justify-center">
         <div className="w-full max-w-[440px] p-8 rounded-cover bg-surface border border-hairline space-y-4">
-          <div className="flex items-center gap-2 font-mono-num text-[10.5px] tracking-[0.14em] uppercase text-ink-muted">
+          <div className="flex items-center gap-2 font-mono-num text-micro tracking-[0.14em] uppercase text-ink-muted">
             <span className="w-1.5 h-1.5 rounded-full bg-signal" />
             <span>DAILY · {formatTodayIssueDate()}</span>
           </div>
           <h2 className="text-[26px] font-semibold tracking-[-0.03em] text-ink-primary leading-tight">
             登录以查看「每日推荐」
           </h2>
-          <p className="text-[13px] text-ink-secondary leading-relaxed">
+          <p className="text-body-md text-ink-secondary leading-relaxed">
             登录网易云音乐即可同步你的个性化推荐、红心曲库与歌单。未登录状态下，也可点击顶部搜索图标（或按 Ctrl+K）直接搜歌试听。
           </p>
           <div className="pt-2 flex items-center gap-3">
             <button
               type="button"
               onClick={openLoginModal}
-              className="h-9 px-5 rounded-control bg-ink-primary hover:opacity-90 text-ink-inverse text-[12.5px] font-semibold inline-flex items-center gap-2 transition-opacity"
+              className="h-9 px-5 rounded-control bg-ink-primary hover:opacity-90 text-ink-inverse text-body font-semibold inline-flex items-center gap-2 transition-opacity"
             >
               <LogIn className="w-3.5 h-3.5" />
               <span>立即登录</span>
@@ -96,7 +108,7 @@ export function DailyIssuePage() {
             <button
               type="button"
               onClick={() => navigate({ page: "search", query: "坂本龙一" })}
-              className="h-9 px-4 rounded-control border border-hairline hover:border-strong text-[12.5px] text-ink-secondary hover:text-ink-primary transition-colors"
+              className="h-9 px-4 rounded-control border border-hairline hover:border-strong text-body text-ink-secondary hover:text-ink-primary transition-colors"
             >
               先去搜歌
             </button>
@@ -107,22 +119,17 @@ export function DailyIssuePage() {
   }
 
   if (loading) {
-    return (
-      <div className="h-64 flex items-center justify-center text-ink-secondary gap-2 text-[13px]">
-        <Loader2 className="w-4 h-4 animate-spin text-ink-primary" />
-        <span>正在策展今日曲目...</span>
-      </div>
-    );
+    return <DailyIssueSkeleton />;
   }
 
   if (error) {
     return (
       <div className="py-20 text-center space-y-3">
-        <p className="text-[13px] text-ink-secondary">加载失败：{error}</p>
+        <p className="text-body-md text-ink-secondary">加载失败：{error}</p>
         <button
           type="button"
           onClick={() => void loadData()}
-          className="h-8 px-4 rounded-control border border-hairline hover:border-strong text-[12px] text-ink-primary inline-flex items-center gap-1.5 transition-colors"
+          className="h-8 px-4 rounded-control border border-hairline hover:border-strong text-body-sm text-ink-primary inline-flex items-center gap-1.5 transition-colors"
         >
           <RefreshCw className="w-3.5 h-3.5" />
           <span>重试</span>
@@ -143,18 +150,18 @@ export function DailyIssuePage() {
   return (
     <div className="space-y-10">
       {/* Magazine Issue Masthead */}
-      <section className="grid grid-cols-1 lg:grid-cols-12 gap-8 pb-9 border-b border-hairline items-end">
+      <section className="grid grid-cols-1 lg:grid-cols-12 gap-8 2xl:gap-12 pb-9 border-b border-hairline items-end">
         <div className="lg:col-span-6 space-y-4">
-          <div className="flex items-center gap-2.5 font-mono-num text-[11px] tracking-[0.14em] uppercase text-ink-secondary">
+          <div className="flex items-center gap-2.5 font-mono-num text-caption tracking-[0.14em] uppercase text-ink-secondary">
             <span className="w-1.5 h-1.5 rounded-full bg-signal" />
             <span>DAILY · {formatTodayIssueDate()}</span>
             <span className="text-ink-muted">/</span>
             <span>{tracks.length} TRACKS</span>
           </div>
-          <h1 className="text-[44px] sm:text-[52px] font-semibold tracking-[-0.035em] leading-[1.04] text-ink-primary">
+          <h1 className="text-[44px] sm:text-[52px] 2xl:text-[58px] font-semibold tracking-[-0.035em] leading-[1.04] text-ink-primary">
             每日推荐
           </h1>
-          <p className="text-[13.5px] text-ink-secondary max-w-[440px] leading-relaxed">
+          <p className="text-title-sm text-ink-secondary max-w-[480px] leading-relaxed">
             根据你的收听品味每日 06:00 更新
           </p>
           <div className="pt-2 flex items-center gap-3">
@@ -162,7 +169,7 @@ export function DailyIssuePage() {
               type="button"
               onClick={handlePlayAll}
               disabled={tracks.length === 0}
-              className="h-9 px-5 rounded-control bg-ink-primary hover:opacity-90 disabled:opacity-35 text-ink-inverse text-[12.5px] font-semibold inline-flex items-center gap-2 transition-opacity"
+              className="h-9 px-5 rounded-control bg-ink-primary hover:opacity-90 disabled:opacity-35 text-ink-inverse text-body font-semibold inline-flex items-center gap-2 transition-opacity"
             >
               <Play className="w-3.5 h-3.5 fill-current" />
               <span>播放全部</span>
@@ -170,8 +177,8 @@ export function DailyIssuePage() {
             {hasCurrentTrack && (
               <button
                 type="button"
-                onClick={toggleHeroOpen}
-                className="h-9 px-4 rounded-control border border-hairline hover:border-strong text-[12.5px] text-ink-primary transition-colors"
+                onClick={() => toggleHeroOpen(true)}
+                className="h-9 px-4 rounded-control border border-hairline hover:border-strong text-body text-ink-primary transition-colors"
               >
                 展开播放页
               </button>
@@ -201,10 +208,10 @@ export function DailyIssuePage() {
                   </span>
                 </div>
                 <div className="min-w-0">
-                  <div className="text-[12.5px] font-medium text-ink-primary truncate group-hover:underline">
+                  <div className="text-body font-medium text-ink-primary truncate group-hover:underline">
                     {track.name}
                   </div>
-                  <div className="text-[11px] text-ink-secondary truncate mt-0.5">
+                  <div className="text-caption text-ink-secondary truncate mt-0.5">
                     {track.artists.map((a) => a.name).join(" / ")}
                   </div>
                 </div>
@@ -216,7 +223,7 @@ export function DailyIssuePage() {
 
       {/* Curated Swiss Tracklist */}
       <section className="space-y-4">
-        <div className="flex items-center justify-between font-mono-num text-[10.5px] tracking-[0.14em] uppercase text-ink-muted">
+        <div className="flex items-center justify-between font-mono-num text-micro tracking-[0.14em] uppercase text-ink-muted">
           <span>CURATED TRACKLIST</span>
           <span>DAILY EDITION</span>
         </div>

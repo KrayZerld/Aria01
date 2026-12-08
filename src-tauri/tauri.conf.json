@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Aria01",
-  "version": "0.2.0",
+  "version": "0.2.2",
   "identifier": "com.aria01.player",
   "build": {
     "beforeDevCommand": "pnpm dev",
@@ -23,7 +23,9 @@
         "transparent": false,
         "backgroundColor": "#09090b",
         "resizable": true,
-        "shadow": true
+        "shadow": true,
+        "dragDropEnabled": false,
+        "additionalBrowserArgs": "--disable-features=msWebOOUI,msPdfOOUI,HardwareMediaKeyHandling,MediaSessionService --autoplay-policy=no-user-gesture-required"
       }
     ],
     "security": {
@@ -37,6 +39,7 @@
       "icons/32x32.png",
       "icons/128x128.png",
       "icons/128x128@2x.png",
+      "icons/icon.icns",
       "icons/icon.ico"
     ]
   }

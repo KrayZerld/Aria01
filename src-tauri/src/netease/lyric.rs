@@ -52,7 +52,10 @@ fn parse_timestamp(tag: &str) -> Option<u64> {
     let (min_str, sec_part) = tag.split_once(':')?;
     let minutes: u64 = min_str.trim().parse().ok()?;
 
-    let (sec_str, frac_str) = match sec_part.split_once('.').or_else(|| sec_part.split_once(':')) {
+    let (sec_str, frac_str) = match sec_part
+        .split_once('.')
+        .or_else(|| sec_part.split_once(':'))
+    {
         Some((s, f)) => (s, Some(f)),
         None => (sec_part, None),
     };

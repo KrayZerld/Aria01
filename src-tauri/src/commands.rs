@@ -1,19 +1,23 @@
-use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
-use tauri::{
-    AppHandle, Manager, Monitor, PhysicalPosition, State, Url, WebviewUrl, WebviewWindow,
-    WebviewWindowBuilder,
-};
+use tauri::{AppHandle, Manager, State, Url};
 use tracing::warn;
 
 use crate::error::{AppError, ErrorCode};
 use crate::infra::auth_store::AuthStore;
 use crate::infra::cache::{
-    clamp_audio_limit_mb, clamp_cover_limit_mb, CacheManager, CacheStats,
+    clamp_audio_limit_mb, clamp_cover_limit_mb, CacheClearTarget, CacheManager, CacheStats,
 };
-use crate::infra::media_controls::{MediaControlsManager, MediaMetadataInput, MediaPlaybackInput};
+use crate::infra::hibernate::{
+    cancel_idle_hibernate, evaluate_idle_hibernate, handle_main_ready, HibernateController,
+    HibernateSnapshot, WakeupPayload, MAIN_WINDOW_LABEL,
+};
+pub use crate::infra::login_window::WEB_LOGIN_WINDOW_LABEL;
+use crate::infra::login_window::{open_or_focus_web_login_window, NETEASE_WEB_LOGIN_URL};
+use crate::infra::mcp_bridge::{
+    LivePlaybackState, McpBridgeController, McpBridgeStatus, McpCommandAck,
+};
 use crate::infra::state_store::{AppSettings, PlaybackSnapshot, StateStore, WindowGeometry};
 use crate::netease::client::NeteaseClient;
 use crate::netease::models::{
@@ -21,19 +25,8 @@ use crate::netease::models::{
     PlaylistSummary, QualityLevel, ResolvedAudio, SearchResult, Track, UserProfile,
     WebLoginCheckResult,
 };
+use crate::netease::parser::{is_valid_cookie_token, ESSENTIAL_AUTH_COOKIE_KEYS};
 use crate::netease::resolver::TrackResolver;
-
-pub const WEB_LOGIN_WINDOW_LABEL: &str = "netease-login";
-const NETEASE_WEB_LOGIN_URL: &str = "https://music.163.com/";
-const WEB_LOGIN_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
-
-const LOGIN_TARGET_WIDTH: f64 = 1220.0;
-const LOGIN_TARGET_HEIGHT: f64 = 780.0;
-const LOGIN_MIN_WIDTH: f64 = 960.0;
-const LOGIN_MIN_HEIGHT: f64 = 640.0;
-const LOGIN_WORK_AREA_RATIO: f64 = 0.92;
-const LOGIN_DECOR_WIDTH_ALLOWANCE: f64 = 16.0;
-const LOGIN_DECOR_HEIGHT_ALLOWANCE: f64 = 40.0;
 
 pub struct AppState {
     pub netease: NeteaseClient,
@@ -41,8 +34,10 @@ pub struct AppState {
     pub auth_store: AuthStore,
     pub cache: CacheManager,
     pub state_store: StateStore,
-    pub media_controls: MediaControlsManager,
+    pub hibernate: HibernateController,
+    pub mcp_bridge: McpBridgeController,
     pub last_normal_geometry: Arc<Mutex<Option<WindowGeometry>>>,
+    pub settings_write_lock: Arc<tokio::sync::Mutex<()>>,
     pub is_quitting: Arc<AtomicBool>,
 }
 
@@ -52,205 +47,18 @@ pub struct AppState {
 
 #[tauri::command]
 pub async fn auth_get_account(state: State<'_, AppState>) -> Result<Option<UserProfile>, AppError> {
-    state.netease.get_account_info().await.map_err(AppError::from)
-}
-
-fn compute_login_window_logical_size(
-    work_area_w: u32,
-    work_area_h: u32,
-    scale_factor: f64,
-) -> (f64, f64, f64, f64) {
-    let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
-        scale_factor
-    } else {
-        1.0
-    };
-    let avail_w = (work_area_w as f64) / scale;
-    let avail_h = (work_area_h as f64) / scale;
-
-    let max_inner_w = (avail_w * LOGIN_WORK_AREA_RATIO - LOGIN_DECOR_WIDTH_ALLOWANCE).max(320.0);
-    let max_inner_h = (avail_h * LOGIN_WORK_AREA_RATIO - LOGIN_DECOR_HEIGHT_ALLOWANCE).max(320.0);
-
-    let width = LOGIN_TARGET_WIDTH.min(max_inner_w).round();
-    let height = LOGIN_TARGET_HEIGHT.min(max_inner_h).round();
-    let min_width = LOGIN_MIN_WIDTH.min(width).round();
-    let min_height = LOGIN_MIN_HEIGHT.min(height).round();
-    (width, height, min_width, min_height)
-}
-
-#[derive(Clone, Copy)]
-struct PhysicalWindowRect {
-    x: i32,
-    y: i32,
-    width: u32,
-    height: u32,
-}
-
-fn compute_centered_clamped_position(
-    work_area: PhysicalWindowRect,
-    anchor: Option<PhysicalWindowRect>,
-    win_w: u32,
-    win_h: u32,
-) -> (i32, i32) {
-    let target = match anchor {
-        Some(a) if a.width > 0 && a.height > 0 => a,
-        _ => work_area,
-    };
-
-    let desired_x = (target.x as i64) + (target.width as i64 - win_w as i64) / 2;
-    let desired_y = (target.y as i64) + (target.height as i64 - win_h as i64) / 2;
-
-    let wx = work_area.x as i64;
-    let wy = work_area.y as i64;
-    let max_x = wx + (work_area.width as i64 - win_w as i64).max(0);
-    let max_y = wy + (work_area.height as i64 - win_h as i64).max(0);
-
-    (
-        desired_x.clamp(wx, max_x) as i32,
-        desired_y.clamp(wy, max_y) as i32,
-    )
-}
-
-fn is_window_center_in_any_work_area(
-    monitors: &[Monitor],
-    pos_x: i32,
-    pos_y: i32,
-    win_w: u32,
-    win_h: u32,
-) -> bool {
-    if monitors.is_empty() {
-        return true;
-    }
-    let center_x = (pos_x as i64) + (win_w as i64) / 2;
-    let center_y = (pos_y as i64) + (win_h as i64) / 2;
-    monitors.iter().any(|m| {
-        let wa = m.work_area();
-        let left = wa.position.x as i64;
-        let top = wa.position.y as i64;
-        let right = left + wa.size.width as i64;
-        let bottom = top + wa.size.height as i64;
-        center_x >= left && center_x <= right && center_y >= top && center_y <= bottom
-    })
-}
-
-fn resolve_target_monitor_and_anchor(
-    app: &AppHandle,
-) -> (Option<Monitor>, Option<PhysicalWindowRect>) {
-    if let Some(main_win) = app.get_webview_window("main") {
-        let monitor = main_win
-            .current_monitor()
-            .ok()
-            .flatten()
-            .or_else(|| main_win.primary_monitor().ok().flatten());
-
-        let visible = main_win.is_visible().unwrap_or(false);
-        let minimized = main_win.is_minimized().unwrap_or(false);
-        let anchor = if visible && !minimized {
-            match (main_win.outer_position(), main_win.outer_size()) {
-                (Ok(pos), Ok(size)) if size.width > 0 && size.height > 0 => {
-                    Some(PhysicalWindowRect {
-                        x: pos.x,
-                        y: pos.y,
-                        width: size.width,
-                        height: size.height,
-                    })
-                }
-                _ => None,
-            }
-        } else {
-            None
-        };
-        return (monitor, anchor);
-    }
-
-    (app.primary_monitor().ok().flatten(), None)
-}
-
-fn center_login_window_on_anchor(
-    win: &WebviewWindow,
-    monitor: Option<&Monitor>,
-    anchor: Option<PhysicalWindowRect>,
-) {
-    let Some(mon) = monitor else {
-        let _ = win.center();
-        return;
-    };
-    let wa = mon.work_area();
-    if let Ok(outer) = win.outer_size() {
-        let work_area = PhysicalWindowRect {
-            x: wa.position.x,
-            y: wa.position.y,
-            width: wa.size.width,
-            height: wa.size.height,
-        };
-        let (x, y) = compute_centered_clamped_position(work_area, anchor, outer.width, outer.height);
-        let _ = win.set_position(PhysicalPosition::new(x, y));
-    }
+    let profile = state
+        .netease
+        .get_account_info()
+        .await
+        .map_err(AppError::from)?;
+    state.hibernate.set_cached_profile(profile.clone());
+    Ok(profile)
 }
 
 #[tauri::command]
 pub async fn auth_web_login_open(app: AppHandle) -> Result<(), AppError> {
-    if let Some(existing) = app.get_webview_window(WEB_LOGIN_WINDOW_LABEL) {
-        let _ = existing.unminimize();
-        let _ = existing.show();
-
-        // Only re-center if the window center drifted outside every monitor's work area
-        if let (Ok(pos), Ok(size), Ok(monitors)) = (
-            existing.outer_position(),
-            existing.outer_size(),
-            existing.available_monitors(),
-        ) {
-            if !is_window_center_in_any_work_area(&monitors, pos.x, pos.y, size.width, size.height)
-            {
-                let (monitor, anchor) = resolve_target_monitor_and_anchor(&app);
-                center_login_window_on_anchor(&existing, monitor.as_ref(), anchor);
-            }
-        }
-
-        let _ = existing.set_focus();
-        return Ok(());
-    }
-
-    let target_url = Url::parse(NETEASE_WEB_LOGIN_URL)
-        .map_err(|e| AppError::internal("解析登录页面地址", e))?;
-
-    let (target_monitor, anchor) = resolve_target_monitor_and_anchor(&app);
-    let (width, height, min_width, min_height) = match target_monitor.as_ref() {
-        Some(mon) => {
-            let wa = mon.work_area();
-            compute_login_window_logical_size(wa.size.width, wa.size.height, mon.scale_factor())
-        }
-        None => (
-            LOGIN_TARGET_WIDTH,
-            LOGIN_TARGET_HEIGHT,
-            LOGIN_MIN_WIDTH,
-            LOGIN_MIN_HEIGHT,
-        ),
-    };
-
-    let win = WebviewWindowBuilder::new(
-        &app,
-        WEB_LOGIN_WINDOW_LABEL,
-        WebviewUrl::External(target_url),
-    )
-    .title("登录网易云音乐 — Aria01")
-    .inner_size(width, height)
-    .min_inner_size(min_width, min_height)
-    .visible(false)
-    .decorations(true)
-    .incognito(true)
-    .user_agent(WEB_LOGIN_UA)
-    .build()
-    .map_err(|e| AppError::internal("打开官方登录窗口", e))?;
-
-    // Two-pass placement handles mixed-DPI multi-monitor transitions cleanly before reveal
-    center_login_window_on_anchor(&win, target_monitor.as_ref(), anchor);
-    center_login_window_on_anchor(&win, target_monitor.as_ref(), anchor);
-
-    let _ = win.show();
-    let _ = win.set_focus();
-
-    Ok(())
+    open_or_focus_web_login_window(&app)
 }
 
 #[tauri::command]
@@ -265,8 +73,8 @@ pub async fn auth_web_login_check(
         });
     };
 
-    let target_url = Url::parse(NETEASE_WEB_LOGIN_URL)
-        .map_err(|e| AppError::internal("解析登录页面地址", e))?;
+    let target_url =
+        Url::parse(NETEASE_WEB_LOGIN_URL).map_err(|e| AppError::internal("解析登录页面地址", e))?;
 
     let cookies = win
         .cookies_for_url(target_url)
@@ -285,12 +93,14 @@ pub async fn auth_web_login_check(
 
     let cookie_str = cookies
         .iter()
-        .filter(|c| !c.name().is_empty() && !c.value().is_empty())
-        .map(|c| format!("{}={}", c.name(), c.value()))
+        .filter(|c| {
+            ESSENTIAL_AUTH_COOKIE_KEYS.contains(&c.name())
+                && is_valid_cookie_token(c.value().trim())
+        })
+        .map(|c| format!("{}={}", c.name(), c.value().trim()))
         .collect::<Vec<_>>()
         .join("; ");
 
-    // Verify candidate cookies without mutating any existing active session
     match state.netease.verify_cookie_string(&cookie_str).await {
         Ok(Some((profile, verified_cookies))) => {
             let exported = state.netease.apply_verified_cookies(verified_cookies).await;
@@ -308,6 +118,7 @@ pub async fn auth_web_login_check(
                 }
             };
 
+            state.hibernate.set_cached_profile(Some(profile.clone()));
             let _ = win.close();
             if let Some(main_win) = app.get_webview_window("main") {
                 let _ = main_win.set_focus();
@@ -350,7 +161,6 @@ pub async fn auth_import_cookie(
         return Err(AppError::invalid_input("Cookie 不能为空"));
     }
 
-    // Verify candidate cookie first so failed imports never clobber an active session
     match state.netease.verify_cookie_string(trimmed).await {
         Ok(Some((profile, verified_cookies))) => {
             let exported = state.netease.apply_verified_cookies(verified_cookies).await;
@@ -366,6 +176,7 @@ pub async fn auth_import_cookie(
                     Some("系统密钥链写入失败，本次登录仅在当前会话有效，重启后需重新登录".into())
                 }
             };
+            state.hibernate.set_cached_profile(Some(profile.clone()));
             Ok(AuthImportResult {
                 profile,
                 persist_warning,
@@ -381,6 +192,7 @@ pub async fn auth_import_cookie(
 
 #[tauri::command]
 pub async fn auth_logout(state: State<'_, AppState>) -> Result<(), AppError> {
+    state.hibernate.set_cached_profile(None);
     state.netease.clear_cookies().await;
     let auth_store = state.auth_store.clone();
     let res = tokio::task::spawn_blocking(move || auth_store.clear_cookie())
@@ -398,12 +210,20 @@ pub async fn auth_logout(state: State<'_, AppState>) -> Result<(), AppError> {
 
 #[tauri::command]
 pub async fn netease_daily_songs(state: State<'_, AppState>) -> Result<Vec<Track>, AppError> {
-    state.netease.get_daily_songs().await.map_err(AppError::from)
+    state
+        .netease
+        .get_daily_songs()
+        .await
+        .map_err(AppError::from)
 }
 
 #[tauri::command]
 pub async fn netease_personal_fm(state: State<'_, AppState>) -> Result<Vec<Track>, AppError> {
-    state.netease.get_personal_fm().await.map_err(AppError::from)
+    state
+        .netease
+        .get_personal_fm()
+        .await
+        .map_err(AppError::from)
 }
 
 #[tauri::command]
@@ -431,10 +251,7 @@ pub async fn netease_playlist_detail(
 }
 
 #[tauri::command]
-pub async fn netease_liked_ids(
-    state: State<'_, AppState>,
-    uid: u64,
-) -> Result<Vec<u64>, AppError> {
+pub async fn netease_liked_ids(state: State<'_, AppState>, uid: u64) -> Result<Vec<u64>, AppError> {
     state
         .netease
         .get_liked_ids(uid)
@@ -457,10 +274,7 @@ pub async fn netease_like_track(
 }
 
 #[tauri::command]
-pub async fn netease_fm_trash(
-    state: State<'_, AppState>,
-    track_id: u64,
-) -> Result<(), AppError> {
+pub async fn netease_fm_trash(state: State<'_, AppState>, track_id: u64) -> Result<(), AppError> {
     state
         .netease
         .fm_trash(track_id)
@@ -585,7 +399,7 @@ pub async fn netease_lyric(
 }
 
 // -----------------------------------------------------------------------------
-// Audio Resolution, Cache, Settings, Session & System Media Commands
+// Audio Resolution, Cache, Settings, Session & Hibernate Lifecycle Commands
 // -----------------------------------------------------------------------------
 
 #[tauri::command]
@@ -617,12 +431,38 @@ pub async fn cache_get_stats(state: State<'_, AppState>) -> Result<CacheStats, A
 
 #[tauri::command]
 pub async fn cache_clear(
+    app: AppHandle,
     state: State<'_, AppState>,
-    target: String,
+    target: CacheClearTarget,
 ) -> Result<CacheStats, AppError> {
     let cache = state.cache.clone();
+    #[cfg(target_os = "windows")]
+    let login_profile_to_clean = if target == CacheClearTarget::All
+        && app.get_webview_window(WEB_LOGIN_WINDOW_LABEL).is_none()
+    {
+        app.path()
+            .app_cache_dir()
+            .ok()
+            .map(|dir| dir.join("web-login-profile"))
+    } else {
+        None
+    };
+    #[cfg(not(target_os = "windows"))]
+    let _ = &app;
+
     tokio::task::spawn_blocking(move || {
-        cache.clear(&target);
+        cache.clear(target);
+        #[cfg(target_os = "windows")]
+        if let Some(profile_dir) = login_profile_to_clean {
+            if profile_dir.exists() {
+                if let Err(err) = std::fs::remove_dir_all(&profile_dir) {
+                    warn!(
+                        "Deferred removing web-login-profile {:?}: {err}",
+                        profile_dir
+                    );
+                }
+            }
+        }
         cache.stats()
     })
     .await
@@ -641,14 +481,19 @@ fn sanitize_settings(mut settings: AppSettings) -> AppSettings {
         "vocal" | "bass" | "lateNight" => settings.eq_preset,
         _ => "flat".to_string(),
     };
+    settings.ui_scale = crate::infra::state_store::sanitize_ui_scale(settings.ui_scale);
     settings
 }
 
 #[tauri::command]
 pub async fn settings_save(
+    app: AppHandle,
     state: State<'_, AppState>,
     settings: AppSettings,
 ) -> Result<AppSettings, AppError> {
+    // Strictly serialize settings updates so concurrent saves never race proxy rebuild or rollback
+    let _write_guard = state.settings_write_lock.lock().await;
+
     let sanitized = sanitize_settings(settings);
     let prev_settings = state.state_store.get_settings();
 
@@ -667,7 +512,8 @@ pub async fn settings_save(
     {
         let rollback_store = state.state_store.clone();
         let rollback_val = prev_settings;
-        let _ = tokio::task::spawn_blocking(move || rollback_store.save_settings(rollback_val)).await;
+        let _ =
+            tokio::task::spawn_blocking(move || rollback_store.save_settings(rollback_val)).await;
         return Err(AppError::from(err));
     }
 
@@ -680,6 +526,50 @@ pub async fn settings_save(
     .await
     .map_err(|e| AppError::internal("应用缓存容量上限", e))?;
 
+    if sanitized.mcp_bridge_enabled != prev_settings.mcp_bridge_enabled {
+        if let Err(err) = state
+            .mcp_bridge
+            .set_enabled(app.clone(), sanitized.mcp_bridge_enabled)
+            .await
+        {
+            if sanitized.follow_system_proxy != prev_settings.follow_system_proxy {
+                let _ = state
+                    .netease
+                    .set_follow_system_proxy(prev_settings.follow_system_proxy)
+                    .await;
+            }
+            if sanitized.cover_cache_limit_mb != prev_settings.cover_cache_limit_mb
+                || sanitized.audio_cache_limit_mb != prev_settings.audio_cache_limit_mb
+            {
+                let rollback_cache = state.cache.clone();
+                let prev_cover_mb = prev_settings.cover_cache_limit_mb;
+                let prev_audio_mb = prev_settings.audio_cache_limit_mb;
+                let _ = tokio::task::spawn_blocking(move || {
+                    rollback_cache.set_limits(prev_cover_mb, prev_audio_mb);
+                })
+                .await;
+            }
+            let rollback_store = state.state_store.clone();
+            let rollback_val = prev_settings;
+            let _ = tokio::task::spawn_blocking(move || rollback_store.save_settings(rollback_val))
+                .await;
+            return Err(AppError::internal("切换本地 MCP 桥接状态", err));
+        }
+    }
+
+    if (sanitized.ui_scale - prev_settings.ui_scale).abs() > f64::EPSILON {
+        let app_for_zoom = app.clone();
+        let target_scale = sanitized.ui_scale;
+        if let Err(err) = app.run_on_main_thread(move || {
+            if let Some(window) = app_for_zoom.get_webview_window(MAIN_WINDOW_LABEL) {
+                crate::apply_main_window_zoom(&window, target_scale);
+            }
+        }) {
+            warn!("Failed dispatching UI zoom update to main thread: {err}");
+        }
+    }
+
+    evaluate_idle_hibernate(&app);
     Ok(sanitized)
 }
 
@@ -701,110 +591,73 @@ pub async fn session_save(
 }
 
 #[tauri::command]
-pub async fn media_sync_metadata(
+pub async fn playback_report_state(
     app: AppHandle,
     state: State<'_, AppState>,
-    mut input: MediaMetadataInput,
+    playing: bool,
 ) -> Result<(), AppError> {
-    // Prefer local cached cover file URI for SMTC if already cached on disk (any cached size)
-    if let Some(ref cover_url) = input.cover_url {
-        if let Some((path, _)) = state.cache.get_cover_any_size(cover_url) {
-            input.cover_url = Some(path_to_file_uri(&path));
-        }
+    state.hibernate.set_playing(playing);
+    if playing {
+        cancel_idle_hibernate(&app);
+    } else {
+        evaluate_idle_hibernate(&app);
     }
-    state.media_controls.update_metadata(&app, input);
     Ok(())
 }
 
 #[tauri::command]
-pub async fn media_sync_playback(
-    app: AppHandle,
+pub async fn session_save_hibernate(
     state: State<'_, AppState>,
-    input: MediaPlaybackInput,
+    snapshot: HibernateSnapshot,
 ) -> Result<(), AppError> {
-    state.media_controls.update_playback(&app, input);
+    state.hibernate.save_snapshot(snapshot);
     Ok(())
 }
 
-fn path_to_file_uri(path: &Path) -> String {
-    let normalized = path.to_string_lossy().replace('\\', "/");
-    let encoded_segments: Vec<String> = normalized
-        .trim_start_matches('/')
-        .split('/')
-        .enumerate()
-        .map(|(idx, seg)| {
-            // Preserve Windows drive letter segment like "C:"
-            if idx == 0 && seg.len() == 2 && seg.ends_with(':') {
-                seg.to_string()
-            } else {
-                urlencoding::encode(seg).into_owned()
-            }
-        })
-        .collect();
-    format!("file:///{}", encoded_segments.join("/"))
+#[tauri::command]
+pub async fn session_consume_wakeup(state: State<'_, AppState>) -> Result<WakeupPayload, AppError> {
+    Ok(state.hibernate.consume_wakeup())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+#[tauri::command]
+pub async fn app_main_ready(app: AppHandle) -> Result<(), AppError> {
+    handle_main_ready(&app);
+    Ok(())
+}
 
-    #[test]
-    fn login_window_uses_full_target_size_on_large_display() {
-        let (w, h, min_w, min_h) = compute_login_window_logical_size(2560, 1392, 1.5);
-        assert_eq!((w, h), (1220.0, 780.0));
-        assert_eq!((min_w, min_h), (960.0, 640.0));
-    }
+// -----------------------------------------------------------------------------
+// Local MCP Bridge Commands
+// -----------------------------------------------------------------------------
 
-    #[test]
-    fn login_window_scales_down_on_high_dpi_1080p_without_overflow() {
-        // 1920x1020 work area @ 150% -> 1280x680 logical
-        let (w, h, min_w, min_h) = compute_login_window_logical_size(1920, 1020, 1.5);
-        assert!((1100.0..=1220.0).contains(&w));
-        assert!(h < 640.0);
-        assert!(min_w <= w);
-        assert!(min_h <= h);
-    }
+#[tauri::command]
+pub async fn mcp_get_status(state: State<'_, AppState>) -> Result<McpBridgeStatus, AppError> {
+    let enabled = state.state_store.get_settings().mcp_bridge_enabled;
+    Ok(state.mcp_bridge.status(enabled).await)
+}
 
-    #[test]
-    fn centers_on_main_window_and_clamps_within_monitor_work_area() {
-        // Main window near right-bottom edge of a 1920x1032 work area
-        let (x, y) = compute_centered_clamped_position(
-            PhysicalWindowRect {
-                x: 0,
-                y: 0,
-                width: 1920,
-                height: 1032,
-            },
-            Some(PhysicalWindowRect {
-                x: 1200,
-                y: 600,
-                width: 1180,
-                height: 760,
-            }),
-            1220,
-            780,
-        );
-        assert_eq!(x, 700); // clamped to 1920 - 1220
-        assert_eq!(y, 252); // clamped to 1032 - 780
+#[tauri::command]
+pub async fn mcp_rotate_token(state: State<'_, AppState>) -> Result<McpBridgeStatus, AppError> {
+    state
+        .mcp_bridge
+        .rotate_token()
+        .await
+        .map_err(|e| AppError::internal("重置本地 MCP 令牌", e))
+}
 
-        // Centered main window on a secondary monitor starting at x = -1920
-        let (sx, sy) = compute_centered_clamped_position(
-            PhysicalWindowRect {
-                x: -1920,
-                y: 0,
-                width: 1920,
-                height: 1032,
-            },
-            Some(PhysicalWindowRect {
-                x: -1550,
-                y: 136,
-                width: 1180,
-                height: 760,
-            }),
-            1220,
-            780,
-        );
-        assert_eq!(sx, -1570);
-        assert_eq!(sy, 126);
-    }
+#[tauri::command]
+pub async fn mcp_sync_live_state(
+    state: State<'_, AppState>,
+    live_state: LivePlaybackState,
+) -> Result<(), AppError> {
+    state.mcp_bridge.update_live_state(live_state);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn mcp_command_ack(
+    state: State<'_, AppState>,
+    ack: McpCommandAck,
+) -> Result<(), AppError> {
+    state.mcp_bridge.resolve_command_ack(ack);
+    Ok(())
 }

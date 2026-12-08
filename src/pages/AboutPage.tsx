@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { Check, Globe, Mail } from "lucide-react";
 import aboutAvatar from "@/assets/about-avatar.webp";
 import { useToastStore } from "@/stores/useToastStore";
-import pkg from "../../package.json";
+import { version as APP_VERSION } from "../../package.json";
 
 const HOMEPAGE_URL = "https://krayzerld.github.io/";
 const CONTACT_EMAIL = "Kray7erld@gmail.com";
@@ -59,11 +59,11 @@ export function AboutPage() {
   };
 
   return (
-    <div className="w-full space-y-8">
+    <div className="w-full max-w-[1120px] mx-auto space-y-8">
       {/* Header */}
       <div className="pb-6 border-b border-hairline flex flex-wrap items-end justify-between gap-4">
         <div>
-          <div className="flex items-center gap-2 font-mono-num text-[10.5px] tracking-[0.14em] uppercase text-ink-muted">
+          <div className="flex items-center gap-2 font-mono-num text-micro tracking-[0.14em] uppercase text-ink-muted">
             <span className="w-1.5 h-1.5 rounded-full bg-signal" />
             <span>ABOUT · COLOPHON</span>
           </div>
@@ -71,8 +71,8 @@ export function AboutPage() {
             关于
           </h1>
         </div>
-        <div className="font-mono-num text-[11px] tracking-[0.12em] uppercase text-ink-secondary">
-          ARIA / 01 · v{pkg.version}
+        <div className="font-mono-num text-caption tracking-[0.12em] uppercase text-ink-secondary">
+          ARIA / 01 · v{APP_VERSION}
         </div>
       </div>
 
@@ -92,10 +92,10 @@ export function AboutPage() {
               <span className="text-[28px] font-semibold tracking-[-0.03em] text-ink-primary leading-none">
                 Aria01
               </span>
-              <span className="px-2 py-0.5 rounded-cover border border-strong font-mono-num text-[11px] text-ink-primary leading-none">
-                v{pkg.version}
+              <span className="px-2 py-0.5 rounded-cover border border-strong font-mono-num text-caption text-ink-primary leading-none">
+                v{APP_VERSION}
               </span>
-              <span className="px-2 py-0.5 rounded-cover border border-hairline font-mono-num text-[10.5px] tracking-[0.06em] text-ink-secondary leading-none">
+              <span className="px-2 py-0.5 rounded-cover border border-hairline font-mono-num text-micro tracking-[0.06em] text-ink-secondary leading-none">
                 APACHE-2.0
               </span>
             </div>
@@ -104,7 +104,7 @@ export function AboutPage() {
               KrayZerld &amp; Geminyan
             </div>
 
-            <p className="font-mono-num text-[11.5px] tracking-[0.04em] text-ink-muted">
+            <p className="font-mono-num text-label tracking-[0.04em] text-ink-muted">
               License Apache 2.0 · Minimalist Desktop Music Player
             </p>
           </div>
@@ -116,13 +116,14 @@ export function AboutPage() {
             type="button"
             onClick={() => void copyValue("homepage", HOMEPAGE_URL)}
             aria-label="点击复制主页地址"
+            data-tooltip={copiedField === "homepage" ? "已复制到剪贴板" : "点击复制主页地址"}
             className="group p-5 sm:px-7 flex items-center justify-between gap-4 text-left hover:bg-white/[0.025] transition-colors"
           >
             <div className="min-w-0 space-y-1">
-              <div className="font-mono-num text-[10.5px] tracking-[0.12em] uppercase text-ink-muted">
+              <div className="font-mono-num text-micro tracking-[0.12em] uppercase text-ink-muted">
                 HOMEPAGE
               </div>
-              <div className="font-mono-num text-[13px] text-ink-primary truncate">
+              <div className="font-mono-num text-body-md text-ink-primary truncate">
                 {HOMEPAGE_URL}
               </div>
             </div>
@@ -146,13 +147,14 @@ export function AboutPage() {
             type="button"
             onClick={() => void copyValue("email", CONTACT_EMAIL)}
             aria-label="点击复制邮箱地址"
+            data-tooltip={copiedField === "email" ? "已复制到剪贴板" : "点击复制邮箱地址"}
             className="group p-5 sm:px-7 flex items-center justify-between gap-4 text-left hover:bg-white/[0.025] transition-colors"
           >
             <div className="min-w-0 space-y-1">
-              <div className="font-mono-num text-[10.5px] tracking-[0.12em] uppercase text-ink-muted">
+              <div className="font-mono-num text-micro tracking-[0.12em] uppercase text-ink-muted">
                 EMAIL
               </div>
-              <div className="font-mono-num text-[13px] text-ink-primary truncate">
+              <div className="font-mono-num text-body-md text-ink-primary truncate">
                 {CONTACT_EMAIL}
               </div>
             </div>

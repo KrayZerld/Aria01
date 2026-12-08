@@ -3,9 +3,12 @@ use std::sync::atomic::Ordering;
 use tauri::image::Image;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{App, AppHandle, Emitter, Manager};
+use tauri::{App, AppHandle, Manager};
 
 use crate::commands::AppState;
+use crate::infra::hibernate::{
+    cancel_idle_hibernate, dispatch_tray_media_action, ensure_main_window, evaluate_idle_hibernate,
+};
 
 const MENU_SHOW: &str = "tray_show";
 const MENU_TOGGLE: &str = "tray_toggle";
@@ -14,11 +17,7 @@ const MENU_NEXT: &str = "tray_next";
 const MENU_QUIT: &str = "tray_quit";
 
 pub fn show_and_focus_main_window(app: &AppHandle) {
-    if let Some(window) = app.get_webview_window("main") {
-        let _ = window.show();
-        let _ = window.unminimize();
-        let _ = window.set_focus();
-    }
+    ensure_main_window(app, true);
 }
 
 fn toggle_main_window_visibility(app: &AppHandle) {
@@ -26,12 +25,14 @@ fn toggle_main_window_visibility(app: &AppHandle) {
         let visible = window.is_visible().unwrap_or(false);
         let minimized = window.is_minimized().unwrap_or(false);
         if visible && !minimized {
+            crate::persist_window_and_cache_async(&window);
             let _ = window.hide();
+            evaluate_idle_hibernate(app);
         } else {
-            let _ = window.show();
-            let _ = window.unminimize();
-            let _ = window.set_focus();
+            ensure_main_window(app, true);
         }
+    } else {
+        ensure_main_window(app, true);
     }
 }
 
@@ -61,25 +62,11 @@ pub fn setup_tray(app: &App) -> Result<(), Box<dyn std::error::Error>> {
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id.as_ref() {
             MENU_SHOW => show_and_focus_main_window(app),
-            MENU_TOGGLE => {
-                let _ = app.emit(
-                    "aria://media-control",
-                    serde_json::json!({ "action": "toggle" }),
-                );
-            }
-            MENU_PREV => {
-                let _ = app.emit(
-                    "aria://media-control",
-                    serde_json::json!({ "action": "previous" }),
-                );
-            }
-            MENU_NEXT => {
-                let _ = app.emit(
-                    "aria://media-control",
-                    serde_json::json!({ "action": "next" }),
-                );
-            }
+            MENU_TOGGLE => dispatch_tray_media_action(app, "toggle"),
+            MENU_PREV => dispatch_tray_media_action(app, "previous"),
+            MENU_NEXT => dispatch_tray_media_action(app, "next"),
             MENU_QUIT => {
+                cancel_idle_hibernate(app);
                 if let Some(state) = app.try_state::<AppState>() {
                     state.is_quitting.store(true, Ordering::SeqCst);
                 }
@@ -89,7 +76,7 @@ pub fn setup_tray(app: &App) -> Result<(), Box<dyn std::error::Error>> {
                     let _ = login_win.close();
                 }
                 if let Some(window) = app.get_webview_window("main") {
-                    crate::persist_window_and_cache(&window);
+                    crate::persist_window_and_cache_sync(&window);
                 } else if let Some(state) = app.try_state::<AppState>() {
                     state.cache.flush_dirty_indexes();
                 }

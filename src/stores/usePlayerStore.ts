@@ -1,17 +1,41 @@
 import { create } from "zustand";
-import { listen } from "@tauri-apps/api/event";
 import { audioEngine } from "@/services/audioEngine";
 import {
   getAudioProxyUrl,
   getErrorMessage,
   tauriApi,
 } from "@/services/tauriApi";
+import { useNavStore } from "@/stores/useNavStore";
+import { useOverlayStore } from "@/stores/useOverlayStore";
+import { usePlaybackProgressStore } from "@/stores/usePlaybackProgressStore";
 import { useSettingsStore } from "@/stores/useSettingsStore";
 import {
   resetToastTimerForTest,
   useToastStore,
 } from "@/stores/useToastStore";
+import {
+  bindTauriMediaControlListener,
+  type MediaControlBinding,
+} from "@/stores/player/mediaControl";
+import {
+  flushSessionPersist,
+  resetPersistenceForTest,
+  saveHibernateSnapshotToBackend,
+  scheduleSessionPersist,
+} from "@/stores/player/persistence";
+import { PreloadController } from "@/stores/player/preload";
+import {
+  FM_MIN_UPCOMING_COUNT,
+  createQueueKeys,
+  createSingleQueueKey,
+  mergeAndTrimFmQueue,
+} from "@/stores/player/queueActions";
+import { createQueueMutators } from "@/stores/player/queueMutations";
+import { ScrobbleTracker } from "@/stores/player/scrobble";
+import { restorePlayerSession } from "@/stores/player/sessionBootstrap";
+import { ShuffleDeck } from "@/stores/player/shuffle";
 import type {
+  DjPickMeta,
   LyricLine,
   PlayMode,
   PlaybackSnapshot,
@@ -21,13 +45,10 @@ import type {
 import { findActiveLyricIndex } from "@/utils/format";
 import { computeNextQueueIndex, nextPlayMode } from "@/utils/queueLogic";
 
+export { flushSessionPersist };
+
 const MAX_CONSECUTIVE_PLAYBACK_ERRORS = 3;
 const STREAM_STALE_THRESHOLD_MS = 12 * 60 * 1000;
-const SCROBBLE_MIN_SECONDS = 30;
-const FM_MIN_UPCOMING_COUNT = 4;
-const FM_MAX_QUEUE_LENGTH = 100;
-const FM_TRIM_TRIGGER_INDEX = 50;
-const FM_KEEP_HISTORY_BEHIND = 20;
 
 interface PlayerState {
   queue: Track[];
@@ -38,27 +59,28 @@ interface PlayerState {
   isFmMode: boolean;
   isPlaying: boolean;
   isLoadingTrack: boolean;
-  currentTimeSec: number;
-  durationSec: number;
   volume: number;
   muted: boolean;
   playMode: PlayMode;
   showLyrics: boolean;
-  heroOpen: boolean;
-  queueOpen: boolean;
   lyrics: LyricLine[];
-  activeLyricIndex: number;
+  djPicks: Record<string, DjPickMeta>;
 
   initPlayer: () => Promise<void>;
-  bindMediaControlListener: () => () => void;
+  bindMediaControlListener: () => MediaControlBinding;
   showToast: (msg: string) => void;
-  playTrackFromList: (tracks: Track[], index: number) => Promise<void>;
+  playTrackFromList: (
+    tracks: Track[],
+    index: number,
+    djMeta?: DjPickMeta
+  ) => Promise<void>;
   startFmPlayback: (tracks: Track[], index?: number) => Promise<void>;
   trashCurrentFmTrack: () => Promise<void>;
   playIndex: (
     index: number,
     autoPlay?: boolean,
-    skipGuard?: number
+    skipGuard?: number,
+    startAtSec?: number
   ) => Promise<void>;
   togglePlay: () => Promise<void>;
   playNext: (fromAutoEnd?: boolean) => Promise<void>;
@@ -67,11 +89,24 @@ interface PlayerState {
   setVolume: (vol: number) => void;
   toggleMute: () => void;
   cyclePlayMode: () => void;
+  setPlayMode: (mode: PlayMode) => void;
   toggleShowLyrics: () => void;
-  toggleHeroOpen: () => void;
-  closeHero: () => void;
-  toggleQueueOpen: () => void;
-  closeQueue: () => void;
+  setDjPickMeta: (trackId: number, meta: DjPickMeta) => void;
+  insertNextFromDj: (
+    track: Track,
+    djMeta: DjPickMeta,
+    options?: {
+      wakeAndPlay?: boolean;
+      breakLoopOne?: boolean;
+      isAutoDj?: boolean;
+    }
+  ) => Promise<{
+    inserted: boolean;
+    wokeAndPlayed: boolean;
+    brokeLoopOne: boolean;
+    skipped?: boolean;
+    skipReason?: string;
+  }>;
   insertNextInQueue: (track: Track) => void;
   appendToQueue: (track: Track) => void;
   reorderQueue: (fromIndex: number, toIndex: number) => void;
@@ -80,81 +115,96 @@ interface PlayerState {
   dismissToast: () => void;
 }
 
-let sessionSaveTimer: ReturnType<typeof setTimeout> | null = null;
-let pendingSessionSnapshot: PlaybackSnapshot | null = null;
-let preloadedTrackId: number | null = null;
-let smtcLastSyncMs = 0;
+const scrobble = new ScrobbleTracker();
+const shuffleDeck = new ShuffleDeck();
+const preloader = new PreloadController();
+
 let requestNonce = 0;
 let consecutiveErrorCount = 0;
-let playerBootstrapped = false;
-let queueKeyCounter = 1;
+let initPlayerPromise: Promise<void> | null = null;
 let fmRefillPromise: Promise<boolean> | null = null;
 let resolvedAtMs = 0;
 let recoveredNonce = -1;
-let activeTrackListenedSec = 0;
-let lastTimeUpdateSec = 0;
-let scrobbledNonce = -1;
 
-function createQueueKeys(tracks: Track[]): string[] {
-  return tracks.map((t) => `q-${queueKeyCounter++}-${t.id}`);
-}
-
-function createSingleQueueKey(track: Track): string {
-  return `q-${queueKeyCounter++}-${track.id}`;
+export function setShuffleRngForTest(rng: () => number): void {
+  shuffleDeck.setRngForTest(rng);
 }
 
 export function resetPlayerInternalsForTest(): void {
-  if (sessionSaveTimer !== null) {
-    globalThis.clearTimeout(sessionSaveTimer);
-    sessionSaveTimer = null;
-  }
-  pendingSessionSnapshot = null;
+  resetPersistenceForTest();
   resetToastTimerForTest();
-  preloadedTrackId = null;
-  smtcLastSyncMs = 0;
+  scrobble.resetAll();
+  shuffleDeck.reset();
+  shuffleDeck.setRngForTest(Math.random);
+  preloader.resetForTest();
+  usePlaybackProgressStore.getState().resetProgress(0, 0);
+  useOverlayStore.getState().resetOverlays();
   requestNonce = 0;
   consecutiveErrorCount = 0;
-  playerBootstrapped = false;
+  initPlayerPromise = null;
   fmRefillPromise = null;
   resolvedAtMs = 0;
   recoveredNonce = -1;
-  activeTrackListenedSec = 0;
-  lastTimeUpdateSec = 0;
-  scrobbledNonce = -1;
 }
 
-export function flushSessionPersist(): void {
-  if (sessionSaveTimer !== null) {
-    globalThis.clearTimeout(sessionSaveTimer);
-    sessionSaveTimer = null;
-  }
-  if (!pendingSessionSnapshot) return;
-  const snap = pendingSessionSnapshot;
-  pendingSessionSnapshot = null;
-  void tauriApi.sessionSave(snap).catch((err) => {
-    console.warn("Failed saving playback session:", err);
+export function persistHibernateSnapshot(): void {
+  const player = usePlayerStore.getState();
+  const progress = usePlaybackProgressStore.getState();
+  const overlay = useOverlayStore.getState();
+  const nav = useNavStore.getState();
+  saveHibernateSnapshotToBackend({
+    currentTimeSec: progress.currentTimeSec,
+    isFmMode: player.isFmMode,
+    heroOpen: overlay.heroOpen,
+    queueOpen: overlay.queueOpen,
+    navHistory: nav.history,
+    navIndex: nav.index,
   });
 }
 
-function scheduleSessionPersist(state: PlayerState, immediate = false) {
-  pendingSessionSnapshot = {
+function reportPlaybackStateSafe(playing: boolean): void {
+  void tauriApi.playbackReportState(playing).catch((err) => {
+    console.warn("Failed reporting playback state to backend:", err);
+  });
+}
+
+function snapshotFromState(state: PlayerState): PlaybackSnapshot {
+  const validIds = new Set(state.queue.map((t) => String(t.id)));
+  const prunedDjPicks: Record<string, DjPickMeta> = {};
+  for (const [k, meta] of Object.entries(state.djPicks)) {
+    if (validIds.has(k)) {
+      prunedDjPicks[k] = meta;
+    }
+  }
+  return {
     queue: state.queue,
     currentIndex: state.currentIndex,
     volume: state.volume,
     muted: state.muted,
     playMode: state.playMode,
     showLyrics: state.showLyrics,
+    djPicks: prunedDjPicks,
   };
-  if (immediate) {
-    flushSessionPersist();
-    return;
+}
+
+function resolveTargetIndex(
+  state: Pick<PlayerState, "queue" | "queueKeys" | "currentIndex" | "playMode">,
+  direction: 1 | -1,
+  fromAutoEnd: boolean,
+  peekOnly: boolean
+): number {
+  if (state.playMode === "shuffle") {
+    return peekOnly
+      ? shuffleDeck.peek(state.queue, state.queueKeys, state.currentIndex, direction)
+      : shuffleDeck.step(state.queue, state.queueKeys, state.currentIndex, direction);
   }
-  if (sessionSaveTimer !== null) {
-    globalThis.clearTimeout(sessionSaveTimer);
-  }
-  sessionSaveTimer = globalThis.setTimeout(() => {
-    flushSessionPersist();
-  }, 450);
+  return computeNextQueueIndex(
+    state.queue,
+    state.currentIndex,
+    state.playMode,
+    direction,
+    fromAutoEnd
+  );
 }
 
 export const usePlayerStore = create<PlayerState>((set, get) => {
@@ -162,29 +212,33 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
     useToastStore.getState().showToast(msg);
   };
 
-  const reportScrobbleIfEligible = (forceComplete = false) => {
-    const state = get();
-    const track = state.currentTrack;
-    if (!track || scrobbledNonce === requestNonce) return;
+  const persistSession = (immediate = false) => {
+    scheduleSessionPersist(snapshotFromState(get()), immediate);
+  };
 
-    const durSec =
-      state.durationSec > 0 ? state.durationSec : track.durationMs / 1000;
-    const shortTrackEligible =
-      durSec > 0 &&
-      durSec < SCROBBLE_MIN_SECONDS + 10 &&
-      activeTrackListenedSec >= Math.max(5, durSec * 0.8);
-    const qualified =
-      activeTrackListenedSec >= SCROBBLE_MIN_SECONDS ||
-      shortTrackEligible ||
-      (forceComplete && activeTrackListenedSec >= 5);
-
-    if (!qualified) return;
-
-    scrobbledNonce = requestNonce;
-    const playedSecs = Math.max(1, Math.floor(activeTrackListenedSec));
-    const sourceId = track.album.id || 0;
-    void tauriApi.neteaseScrobble(track.id, sourceId, playedSecs).catch(() => {
-      // Unauthenticated or transient network failure; never interrupt playback
+  const stopAndClearActiveTrack = (
+    nextQueue: Track[],
+    nextKeys: string[],
+    resetFm: boolean
+  ) => {
+    requestNonce += 1;
+    preloader.clear();
+    shuffleDeck.reset();
+    audioEngine.stop();
+    reportPlaybackStateSafe(false);
+    usePlaybackProgressStore.getState().resetProgress(0, 0);
+    useOverlayStore.getState().closeHero();
+    set({
+      queue: nextQueue,
+      queueKeys: nextKeys,
+      currentIndex: -1,
+      currentTrack: null,
+      resolvedAudio: null,
+      ...(resetFm ? { isFmMode: false } : {}),
+      isPlaying: false,
+      isLoadingTrack: false,
+      lyrics: [],
+      ...(nextQueue.length === 0 ? { djPicks: {} } : {}),
     });
   };
 
@@ -200,33 +254,16 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
         const latest = get();
         if (!latest.isFmMode) return false;
 
-        const existingIds = new Set(latest.queue.map((t) => t.id));
-        const fresh = batch.filter((t) => t.playable && !existingIds.has(t.id));
-        const additions =
-          fresh.length > 0 ? fresh : batch.filter((t) => t.playable);
-        if (additions.length === 0) return false;
+        const merged = mergeAndTrimFmQueue(
+          latest.queue,
+          latest.queueKeys,
+          latest.currentIndex,
+          batch
+        );
+        if (!merged) return false;
 
-        let mergedQueue = [...latest.queue, ...additions];
-        let mergedKeys = [...latest.queueKeys, ...createQueueKeys(additions)];
-        let nextCurrentIndex = latest.currentIndex;
-
-        // Bound long-running FM queue growth by trimming played history behind the cursor
-        if (
-          mergedQueue.length > FM_MAX_QUEUE_LENGTH &&
-          nextCurrentIndex > FM_TRIM_TRIGGER_INDEX
-        ) {
-          const dropCount = nextCurrentIndex - FM_KEEP_HISTORY_BEHIND;
-          mergedQueue = mergedQueue.slice(dropCount);
-          mergedKeys = mergedKeys.slice(dropCount);
-          nextCurrentIndex -= dropCount;
-        }
-
-        set({
-          queue: mergedQueue,
-          queueKeys: mergedKeys,
-          currentIndex: nextCurrentIndex,
-        });
-        scheduleSessionPersist(get(), true);
+        set(merged);
+        persistSession(true);
         return true;
       } catch (err) {
         console.warn("Personal FM auto-refill failed:", err);
@@ -252,32 +289,18 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
       void refillFmQueueIfNeeded();
     }
     if (state.queue.length <= 1 || state.currentIndex < 0) return;
-    const nextIdx = computeNextQueueIndex(
-      state.queue,
-      state.currentIndex,
-      state.playMode,
-      1,
-      true
-    );
+
+    const nextIdx = resolveTargetIndex(state, 1, true, true);
     if (nextIdx < 0 || nextIdx === state.currentIndex) return;
-    const nextTrack = state.queue[nextIdx];
-    if (!nextTrack || preloadedTrackId === nextTrack.id) return;
-    preloadedTrackId = nextTrack.id;
 
     const preferred = useSettingsStore.getState().settings.preferredQuality;
-    void tauriApi
-      .audioResolve(nextTrack, preferred)
-      .then((res) => {
-        audioEngine.preload(getAudioProxyUrl(res.trackId, res.qualityKey));
-      })
-      .catch(() => {});
+    preloader.schedule(state.queue[nextIdx], preferred);
   };
 
   const handlePlaybackErrorFallback = (message: string) => {
     const st = get();
     consecutiveErrorCount += 1;
 
-    // Circuit-breaker: stop infinite skip loops on network drop or loopOne failure
     if (
       st.playMode === "loopOne" ||
       consecutiveErrorCount >= MAX_CONSECUTIVE_PLAYBACK_ERRORS
@@ -292,13 +315,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
     }
 
     showToast(message);
-    const nextIdx = computeNextQueueIndex(
-      st.queue,
-      st.currentIndex,
-      st.playMode,
-      1,
-      false
-    );
+    const nextIdx = resolveTargetIndex(st, 1, false, false);
     if (nextIdx >= 0 && nextIdx !== st.currentIndex) {
       void get().playIndex(nextIdx, true, consecutiveErrorCount);
     } else {
@@ -331,6 +348,98 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
     }
   };
 
+  const registerAudioCallbacks = () => {
+    audioEngine.setCallbacks({
+      onTimeUpdate: (currentSec, durSec) => {
+        if (currentSec > 1) {
+          consecutiveErrorCount = 0;
+        }
+        const state = get();
+        scrobble.recordTick(currentSec, state.isPlaying);
+
+        const effectiveDur =
+          durSec > 0
+            ? durSec
+            : (state.currentTrack?.durationMs ?? 0) / 1000;
+        const activeLyricIndex = findActiveLyricIndex(
+          state.lyrics,
+          currentSec * 1000
+        );
+
+        usePlaybackProgressStore.getState().setProgress({
+          currentTimeSec: currentSec,
+          durationSec: effectiveDur,
+          activeLyricIndex,
+        });
+
+        if (effectiveDur > 20 && effectiveDur - currentSec < 15) {
+          preloadNextTrackIfNeeded();
+        }
+      },
+      onEnded: () => {
+        consecutiveErrorCount = 0;
+        const st = get();
+        const { durationSec } = usePlaybackProgressStore.getState();
+        scrobble.reportIfEligible(
+          st.currentTrack,
+          durationSec,
+          requestNonce,
+          true
+        );
+        void get().playNext(true);
+      },
+      onStateChange: (playing) => {
+        set({ isPlaying: playing });
+        reportPlaybackStateSafe(playing);
+        if (!playing) {
+          persistHibernateSnapshot();
+        }
+      },
+      onError: (message) => {
+        const st = get();
+        const { currentTimeSec } = usePlaybackProgressStore.getState();
+        const curNonce = requestNonce;
+        const isStaleLink =
+          resolvedAtMs > 0 &&
+          Date.now() - resolvedAtMs > STREAM_STALE_THRESHOLD_MS;
+
+        if (
+          st.currentTrack &&
+          st.resolvedAudio &&
+          recoveredNonce !== curNonce &&
+          (currentTimeSec > 1 || isStaleLink)
+        ) {
+          recoveredNonce = curNonce;
+          void attemptSeamlessStreamRecovery(
+            st.currentTrack,
+            currentTimeSec,
+            curNonce
+          ).then((ok) => {
+            if (!ok && requestNonce === curNonce) {
+              handlePlaybackErrorFallback(message);
+            }
+          });
+          return;
+        }
+
+        handlePlaybackErrorFallback(message);
+      },
+    });
+  };
+
+  const queueMutators = createQueueMutators({
+    getState: () => get(),
+    setState: (patch) => set(patch),
+    preloader,
+    shuffleDeck,
+    showToast,
+    persistSession,
+    playTrackFromList: (tracks, index) => get().playTrackFromList(tracks, index),
+    playIndex: (index, autoPlay, skipGuard) =>
+      get().playIndex(index, autoPlay, skipGuard),
+    stopAndClearActiveTrack,
+  });
+
   return {
     queue: [],
     queueKeys: [],
@@ -340,222 +449,63 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
     isFmMode: false,
     isPlaying: false,
     isLoadingTrack: false,
-    currentTimeSec: 0,
-    durationSec: 0,
     volume: 0.78,
     muted: false,
     playMode: "sequence",
     showLyrics: true,
-    heroOpen: false,
-    queueOpen: false,
     lyrics: [],
-    activeLyricIndex: -1,
+    djPicks: {},
 
     showToast,
     dismissToast: () => useToastStore.getState().dismissToast(),
 
-    bindMediaControlListener: () => {
-      let disposed = false;
-      let unlisten: (() => void) | null = null;
+    bindMediaControlListener: () =>
+      bindTauriMediaControlListener(() => {
+        const st = get();
+        return {
+          onToggle: () => {
+            void st.togglePlay();
+          },
+          onNext: () => {
+            void st.playNext(false);
+          },
+          onPrevious: () => {
+            void st.playPrev();
+          },
+        };
+      }),
 
-      void listen<{ action: string; positionMs?: number }>(
-        "aria://media-control",
-        (event) => {
-          const { action, positionMs } = event.payload;
-          const st = get();
+    initPlayer: () => {
+      registerAudioCallbacks();
+      if (initPlayerPromise) {
+        return initPlayerPromise;
+      }
+
+      initPlayerPromise = restorePlayerSession({
+        getNonce: () => requestNonce,
+        scrobble,
+        shuffleDeck,
+        applyState: (patch) => set(patch),
+        setLyrics: (lyrics) => set({ lyrics }),
+        onPendingAction: (action) => {
           switch (action) {
-            case "play":
-              if (!st.isPlaying) void st.togglePlay();
-              break;
-            case "pause":
-            case "stop":
-              if (st.isPlaying) audioEngine.pause();
-              break;
             case "toggle":
-              void st.togglePlay();
+              void get().togglePlay();
               break;
             case "next":
-              void st.playNext(false);
+              void get().playNext(false);
               break;
             case "previous":
-              void st.playPrev();
-              break;
-            case "seek":
-              if (typeof positionMs === "number") {
-                st.seek(positionMs / 1000);
-              }
+              void get().playPrev();
               break;
           }
-        }
-      )
-        .then((fn) => {
-          if (disposed) {
-            fn();
-          } else {
-            unlisten = fn;
-          }
-        })
-        .catch(() => {
-          // Expected outside Tauri runtime (e.g. unit tests / browser preview)
-        });
-
-      return () => {
-        disposed = true;
-        if (unlisten) {
-          unlisten();
-          unlisten = null;
-        }
-      };
-    },
-
-    initPlayer: async () => {
-      audioEngine.setCallbacks({
-        onTimeUpdate: (currentSec, durSec) => {
-          if (currentSec > 1) {
-            consecutiveErrorCount = 0;
-          }
-          const state = get();
-          if (state.isPlaying) {
-            const delta = currentSec - lastTimeUpdateSec;
-            if (delta > 0 && delta <= 2.5) {
-              activeTrackListenedSec += delta;
-            }
-          }
-          lastTimeUpdateSec = currentSec;
-
-          const effectiveDur =
-            durSec > 0
-              ? durSec
-              : (state.currentTrack?.durationMs ?? 0) / 1000;
-          const activeLyricIndex = findActiveLyricIndex(
-            state.lyrics,
-            currentSec * 1000
-          );
-
-          set({
-            currentTimeSec: currentSec,
-            durationSec: effectiveDur,
-            activeLyricIndex,
-          });
-
-          // Preload next track ~15s before end
-          if (effectiveDur > 20 && effectiveDur - currentSec < 15) {
-            preloadNextTrackIfNeeded();
-          }
-
-          // Throttle SMTC playback position sync to once every 2s
-          const now = Date.now();
-          if (now - smtcLastSyncMs > 2000 && state.currentTrack) {
-            smtcLastSyncMs = now;
-            void tauriApi
-              .mediaSyncPlayback({
-                playing: state.isPlaying,
-                positionMs: Math.floor(currentSec * 1000),
-              })
-              .catch(() => {});
-          }
-        },
-        onEnded: () => {
-          consecutiveErrorCount = 0;
-          reportScrobbleIfEligible(true);
-          void get().playNext(true);
-        },
-        onStateChange: (playing) => {
-          set({ isPlaying: playing });
-          const st = get();
-          if (st.currentTrack) {
-            void tauriApi
-              .mediaSyncPlayback({
-                playing,
-                positionMs: Math.floor(st.currentTimeSec * 1000),
-              })
-              .catch(() => {});
-          }
-        },
-        onError: (message) => {
-          const st = get();
-          const curNonce = requestNonce;
-          const isStaleLink =
-            resolvedAtMs > 0 && Date.now() - resolvedAtMs > STREAM_STALE_THRESHOLD_MS;
-
-          // Seamless URL renewal if paused for a long time or stream expired mid-track
-          if (
-            st.currentTrack &&
-            st.resolvedAudio &&
-            recoveredNonce !== curNonce &&
-            (st.currentTimeSec > 1 || isStaleLink)
-          ) {
-            recoveredNonce = curNonce;
-            const trackToRecover = st.currentTrack;
-            const resumeSec = st.currentTimeSec;
-            void attemptSeamlessStreamRecovery(
-              trackToRecover,
-              resumeSec,
-              curNonce
-            ).then((ok) => {
-              if (!ok && requestNonce === curNonce) {
-                handlePlaybackErrorFallback(message);
-              }
-            });
-            return;
-          }
-
-          handlePlaybackErrorFallback(message);
         },
       });
 
-      if (playerBootstrapped) {
-        return;
-      }
-      playerBootstrapped = true;
-
-      // Restore previous session snapshot (paused on launch)
-      const myNonce = requestNonce;
-      try {
-        const snap = await tauriApi.sessionLoad();
-        if (requestNonce !== myNonce) return;
-
-        const validIndex =
-          snap.currentIndex >= 0 && snap.currentIndex < snap.queue.length
-            ? snap.currentIndex
-            : -1;
-        const currentTrack = validIndex >= 0 ? snap.queue[validIndex] : null;
-        const mode: PlayMode =
-          snap.playMode === "loopOne" || snap.playMode === "shuffle"
-            ? snap.playMode
-            : "sequence";
-
-        audioEngine.setVolume(snap.volume);
-        audioEngine.setMuted(snap.muted);
-
-        set({
-          queue: snap.queue,
-          queueKeys: createQueueKeys(snap.queue),
-          currentIndex: validIndex,
-          currentTrack,
-          volume: snap.volume,
-          muted: snap.muted,
-          playMode: mode,
-          showLyrics: snap.showLyrics,
-          durationSec: currentTrack ? currentTrack.durationMs / 1000 : 0,
-        });
-
-        if (currentTrack) {
-          void tauriApi
-            .neteaseLyric(currentTrack.id)
-            .then((lyrics) => {
-              if (requestNonce === myNonce) {
-                set({ lyrics, activeLyricIndex: -1 });
-              }
-            })
-            .catch(() => {});
-        }
-      } catch (err) {
-        console.warn("Session restore skipped:", err);
-      }
+      return initPlayerPromise;
     },
 
-    playTrackFromList: async (tracks, index) => {
+    playTrackFromList: async (tracks, index, djMeta) => {
       if (index < 0 || index >= tracks.length) return;
       const target = tracks[index];
       if (!target.playable) {
@@ -563,12 +513,25 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
         return;
       }
       consecutiveErrorCount = 0;
-      preloadedTrackId = null;
-      set({
-        queue: tracks,
-        queueKeys: createQueueKeys(tracks),
-        isFmMode: false,
-      });
+      preloader.clear();
+      const queueKeys = createQueueKeys(tracks);
+      shuffleDeck.reset();
+      if (get().playMode === "shuffle") {
+        shuffleDeck.sync(tracks, queueKeys, index);
+      }
+      const nextDjPicks: Record<string, DjPickMeta> = {};
+      if (djMeta) {
+        for (const t of tracks) {
+          nextDjPicks[String(t.id)] = djMeta;
+        }
+      } else {
+        const prev = get().djPicks;
+        for (const t of tracks) {
+          const key = String(t.id);
+          if (prev[key]) nextDjPicks[key] = prev[key];
+        }
+      }
+      set({ queue: tracks, queueKeys, isFmMode: false, djPicks: nextDjPicks });
       await get().playIndex(index, true, 0);
     },
 
@@ -583,7 +546,8 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
         return;
       }
       consecutiveErrorCount = 0;
-      preloadedTrackId = null;
+      preloader.clear();
+      shuffleDeck.reset();
       set({
         queue: tracks,
         queueKeys: createQueueKeys(tracks),
@@ -598,23 +562,55 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
       const track = state.currentTrack;
       if (!track) return;
 
+      const myNonce = requestNonce;
       void tauriApi.neteaseFmTrash(track.id).catch((err) => {
         showToast(`FM 移出反馈失败：${getErrorMessage(err)}`);
       });
       showToast(`已移出不喜欢：${track.name}`);
 
-      if (state.isFmMode && state.currentIndex >= state.queue.length - 1) {
+      if (
+        state.isFmMode &&
+        state.currentIndex >= 0 &&
+        state.queue.length - 1 - state.currentIndex < FM_MIN_UPCOMING_COUNT
+      ) {
         await refillFmQueueIfNeeded();
+        if (requestNonce !== myNonce) return;
       }
-      await get().playNext(false);
+
+      const latest = get();
+      const removeIdx =
+        latest.currentIndex >= 0 &&
+        latest.queue[latest.currentIndex]?.id === track.id
+          ? latest.currentIndex
+          : latest.queue.findIndex((t) => t.id === track.id);
+
+      if (removeIdx < 0) {
+        await get().playNext(false);
+        return;
+      }
+
+      const nextQueue = latest.queue.filter((_, i) => i !== removeIdx);
+      const nextKeys = latest.queueKeys.filter((_, i) => i !== removeIdx);
+      const hasPlayable = nextQueue.some((t) => t.playable);
+
+      if (nextQueue.length === 0 || !hasPlayable) {
+        stopAndClearActiveTrack(nextQueue, nextKeys, false);
+        persistSession(true);
+        return;
+      }
+
+      const nextIdx = Math.min(removeIdx, nextQueue.length - 1);
+      set({ queue: nextQueue, queueKeys: nextKeys });
+      await get().playIndex(nextIdx, true, 0);
     },
 
-    playIndex: async (index, autoPlay = true, skipGuard = 0) => {
+    playIndex: async (index, autoPlay = true, skipGuard = 0, startAtSec = 0) => {
       const state = get();
       if (index < 0 || index >= state.queue.length) return;
       const track = state.queue[index];
 
-      reportScrobbleIfEligible(false);
+      const { durationSec } = usePlaybackProgressStore.getState();
+      scrobble.reportIfEligible(state.currentTrack, durationSec, requestNonce, false);
 
       if (skipGuard === 0) {
         consecutiveErrorCount = 0;
@@ -622,11 +618,10 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
 
       if (!track.playable) {
         if (skipGuard < Math.min(state.queue.length, 8)) {
-          const next = computeNextQueueIndex(
-            state.queue,
-            index,
-            state.playMode,
+          const next = resolveTargetIndex(
+            { ...state, currentIndex: index },
             1,
+            false,
             false
           );
           if (next >= 0 && next !== index) {
@@ -639,29 +634,36 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
       }
 
       const myNonce = ++requestNonce;
-      preloadedTrackId = null;
-      activeTrackListenedSec = 0;
-      lastTimeUpdateSec = 0;
+      const safeStartSec =
+        Number.isFinite(startAtSec) && startAtSec > 0 ? startAtSec : 0;
+      // Immediately silence previous track so its timeupdate/ended events never bleed into the new track
+      audioEngine.stop();
+      preloader.clear();
+      scrobble.resetForTrack(safeStartSec);
       resolvedAtMs = 0;
+
+      usePlaybackProgressStore
+        .getState()
+        .resetProgress(track.durationMs / 1000, safeStartSec);
 
       set({
         currentIndex: index,
         currentTrack: track,
         resolvedAudio: null,
+        isPlaying: false,
         isLoadingTrack: true,
-        currentTimeSec: 0,
-        durationSec: track.durationMs / 1000,
         lyrics: [],
-        activeLyricIndex: -1,
       });
-      scheduleSessionPersist(get(), true);
+      persistSession(true);
 
-      // Fetch lyrics in parallel without blocking audio start
       void tauriApi
         .neteaseLyric(track.id)
         .then((lyrics) => {
           if (requestNonce === myNonce) {
-            set({ lyrics, activeLyricIndex: -1 });
+            const curSec = usePlaybackProgressStore.getState().currentTimeSec;
+            const activeLyricIndex = findActiveLyricIndex(lyrics, curSec * 1000);
+            set({ lyrics });
+            usePlaybackProgressStore.getState().setProgress({ activeLyricIndex });
           }
         })
         .catch(() => {});
@@ -674,24 +676,17 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
         );
         if (requestNonce !== myNonce) return;
 
-        // Respect "auto-skip trial tracks" setting (re-read live queue after await)
         if (resolved.isTrial && settings.skipTrialTracks) {
           showToast(`已跳过 VIP 试听片段：${track.name}`);
           const latest = get();
           if (skipGuard < Math.min(latest.queue.length, 6)) {
-            const next = computeNextQueueIndex(
-              latest.queue,
-              latest.currentIndex,
-              latest.playMode,
-              1,
-              false
-            );
+            const next = resolveTargetIndex(latest, 1, false, false);
             if (next >= 0 && next !== latest.currentIndex) {
               await get().playIndex(next, autoPlay, skipGuard + 1);
               return;
             }
           }
-          set({ isLoadingTrack: false });
+          set({ isLoadingTrack: false, isPlaying: false });
           return;
         }
 
@@ -699,18 +694,11 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
         const proxyUrl = getAudioProxyUrl(resolved.trackId, resolved.qualityKey);
         set({ resolvedAudio: resolved, isLoadingTrack: false });
 
-        // Sync metadata to Windows SMTC / macOS Now Playing
-        void tauriApi
-          .mediaSyncMetadata({
-            title: track.name,
-            artist: track.artists.map((a) => a.name).join(" / "),
-            album: track.album.name,
-            coverUrl: track.coverUrl || undefined,
-            durationMs: track.durationMs,
-          })
-          .catch(() => {});
-
-        await audioEngine.load(proxyUrl, autoPlay);
+        await audioEngine.load(
+          proxyUrl,
+          autoPlay,
+          safeStartSec > 0 ? safeStartSec : undefined
+        );
 
         const post = get();
         if (
@@ -729,17 +717,13 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
         consecutiveErrorCount += 1;
         const latest = get();
         if (
+          autoPlay &&
+          latest.playMode !== "loopOne" &&
           skipGuard <
             Math.min(latest.queue.length, MAX_CONSECUTIVE_PLAYBACK_ERRORS - 1) &&
           consecutiveErrorCount < MAX_CONSECUTIVE_PLAYBACK_ERRORS
         ) {
-          const next = computeNextQueueIndex(
-            latest.queue,
-            latest.currentIndex,
-            latest.playMode,
-            1,
-            false
-          );
+          const next = resolveTargetIndex(latest, 1, false, false);
           if (next >= 0 && next !== latest.currentIndex) {
             await get().playIndex(next, autoPlay, skipGuard + 1);
           }
@@ -757,10 +741,15 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
       }
 
       consecutiveErrorCount = 0;
+      const { currentTimeSec } = usePlaybackProgressStore.getState();
 
-      // If restored from snapshot and audio stream isn't loaded yet, resolve & play now
       if (!state.resolvedAudio) {
-        await get().playIndex(state.currentIndex, true, 0);
+        await get().playIndex(
+          state.currentIndex,
+          true,
+          0,
+          currentTimeSec > 0 ? currentTimeSec : 0
+        );
         return;
       }
 
@@ -768,14 +757,13 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
       try {
         await audioEngine.play();
       } catch {
-        // Ignore stale failure if user already switched tracks or cleared queue while play() was pending
         if (requestNonce !== myNonce) return;
-        // Retry seamlessly preserving current position in case direct URL expired while paused
-        if (state.currentTimeSec > 1 && recoveredNonce !== myNonce) {
+        const latestTimeSec = usePlaybackProgressStore.getState().currentTimeSec;
+        if (latestTimeSec > 1 && recoveredNonce !== myNonce) {
           recoveredNonce = myNonce;
           const ok = await attemptSeamlessStreamRecovery(
             state.currentTrack,
-            state.currentTimeSec,
+            latestTimeSec,
             myNonce
           );
           if (ok || requestNonce !== myNonce) return;
@@ -791,7 +779,6 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
         consecutiveErrorCount = 0;
       }
 
-      // In Personal FM mode, seamlessly fetch the next batch before wrapping around
       if (state.isFmMode && state.currentIndex >= state.queue.length - 1) {
         const myNonce = requestNonce;
         const refilled = await refillFmQueueIfNeeded();
@@ -807,16 +794,21 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
       }
 
       const latest = get();
-      const nextIdx = computeNextQueueIndex(
-        latest.queue,
-        latest.currentIndex,
-        latest.playMode,
-        1,
-        fromAutoEnd
-      );
+      const nextIdx = resolveTargetIndex(latest, 1, fromAutoEnd, false);
       if (nextIdx < 0) return;
 
-      if (nextIdx === latest.currentIndex && fromAutoEnd && latest.resolvedAudio) {
+      if (
+        nextIdx === latest.currentIndex &&
+        fromAutoEnd &&
+        latest.resolvedAudio
+      ) {
+        requestNonce += 1;
+        consecutiveErrorCount = 0;
+        scrobble.resetForTrack(0);
+        usePlaybackProgressStore.getState().setProgress({
+          currentTimeSec: 0,
+          activeLyricIndex: findActiveLyricIndex(latest.lyrics, 0),
+        });
         audioEngine.seek(0);
         try {
           await audioEngine.play();
@@ -832,41 +824,40 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
     playPrev: async () => {
       consecutiveErrorCount = 0;
       const state = get();
-      if (state.currentTimeSec > 4) {
-        audioEngine.seek(0);
-        set({ currentTimeSec: 0 });
+      const { currentTimeSec } = usePlaybackProgressStore.getState();
+      if (currentTimeSec > 4 && state.currentTrack) {
+        if (!state.resolvedAudio) {
+          await get().playIndex(state.currentIndex, true, 0, 0);
+          return;
+        }
+        get().seek(0);
         return;
       }
-      const prevIdx = computeNextQueueIndex(
-        state.queue,
-        state.currentIndex,
-        state.playMode,
-        -1,
-        false
-      );
+      const prevIdx = resolveTargetIndex(state, -1, false, false);
       if (prevIdx < 0) return;
       await get().playIndex(prevIdx, true, 0);
     },
 
     seek: (seconds) => {
       const st = get();
-      const maxSec = st.durationSec > 0 ? st.durationSec : Number.POSITIVE_INFINITY;
+      const { durationSec } = usePlaybackProgressStore.getState();
+      const maxSec = durationSec > 0 ? durationSec : Number.POSITIVE_INFINITY;
       const clamped = Number.isFinite(seconds)
         ? Math.max(0, Math.min(seconds, maxSec))
         : 0;
-      lastTimeUpdateSec = clamped;
+      scrobble.syncCursor(clamped);
       audioEngine.seek(clamped);
       const activeLyricIndex = findActiveLyricIndex(st.lyrics, clamped * 1000);
-      set({ currentTimeSec: clamped, activeLyricIndex });
-      void tauriApi
-        .mediaSyncPlayback({
-          playing: st.isPlaying,
-          positionMs: Math.floor(clamped * 1000),
-        })
-        .catch(() => {});
+      usePlaybackProgressStore
+        .getState()
+        .setProgress({ currentTimeSec: clamped, activeLyricIndex });
+      if (!st.isPlaying) {
+        persistHibernateSnapshot();
+      }
     },
 
     setVolume: (vol) => {
+      if (!Number.isFinite(vol)) return;
       const clamped = Math.max(0, Math.min(1, vol));
       audioEngine.setVolume(clamped);
       if (clamped > 0 && get().muted) {
@@ -875,191 +866,153 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
       } else {
         set({ volume: clamped });
       }
-      scheduleSessionPersist(get());
+      persistSession(false);
     },
 
     toggleMute: () => {
       const next = !get().muted;
       audioEngine.setMuted(next);
       set({ muted: next });
-      scheduleSessionPersist(get(), true);
+      persistSession(true);
     },
 
     cyclePlayMode: () => {
       const next = nextPlayMode(get().playMode);
-      set({ playMode: next });
-      scheduleSessionPersist(get(), true);
+      get().setPlayMode(next);
     },
 
-    toggleShowLyrics: () => {
-      set((s) => ({ showLyrics: !s.showLyrics }));
-      scheduleSessionPersist(get(), true);
+    setPlayMode: (mode) => {
+      const state = get();
+      if (state.playMode === mode) return;
+      preloader.clear();
+      shuffleDeck.reset();
+      if (mode === "shuffle" && state.queue.length > 0) {
+        shuffleDeck.sync(state.queue, state.queueKeys, state.currentIndex);
+      }
+      set({ playMode: mode });
+      persistSession(true);
     },
 
-    toggleHeroOpen: () => {
-      if (!get().currentTrack) return;
-      set((s) => ({ heroOpen: !s.heroOpen, queueOpen: false }));
+    setDjPickMeta: (trackId, meta) => {
+      set((s) => ({
+        djPicks: {
+          ...s.djPicks,
+          [String(trackId)]: meta,
+        },
+      }));
     },
 
-    closeHero: () => set({ heroOpen: false }),
-    toggleQueueOpen: () => set((s) => ({ queueOpen: !s.queueOpen })),
-    closeQueue: () => set({ queueOpen: false }),
-
-    insertNextInQueue: (track) => {
+    insertNextFromDj: async (track, djMeta, options) => {
       if (!track.playable) {
         showToast("该曲目因版权限制暂不可播放");
-        return;
+        return { inserted: false, wokeAndPlayed: false, brokeLoopOne: false };
       }
+
+      const wakeAndPlay = options?.wakeAndPlay !== false;
+      const breakLoopOne = options?.breakLoopOne !== false;
+      const isAutoDj = Boolean(options?.isAutoDj);
+
       const state = get();
-      if (state.queue.length === 0 || state.currentIndex < 0) {
-        void get().playTrackFromList([track], 0);
-        return;
+      if (
+        isAutoDj &&
+        state.currentIndex >= 0 &&
+        state.currentIndex + 1 < state.queue.length
+      ) {
+        const nextTrack = state.queue[state.currentIndex + 1];
+        if (nextTrack && state.djPicks[String(nextTrack.id)]) {
+          return {
+            inserted: false,
+            wokeAndPlayed: false,
+            brokeLoopOne: false,
+            skipped: true,
+            skipReason: "next_already_dj_pick",
+          };
+        }
       }
+
+      let brokeLoopOne = false;
+      let effectiveMode = state.playMode;
+      if (breakLoopOne && state.playMode === "loopOne") {
+        effectiveMode = "sequence";
+        brokeLoopOne = true;
+        preloader.clear();
+        shuffleDeck.reset();
+      }
+
+      const nextDjPicks: Record<string, DjPickMeta> = {
+        ...state.djPicks,
+        [String(track.id)]: djMeta,
+      };
+
+      if (state.queue.length === 0 || state.currentIndex < 0) {
+        const queueKeys = createQueueKeys([track]);
+        set({
+          queue: [track],
+          queueKeys,
+          isFmMode: false,
+          playMode: effectiveMode,
+          djPicks: nextDjPicks,
+        });
+        if (wakeAndPlay) {
+          await get().playIndex(0, true, 0);
+          showToast(`✨ 已为你播起：${track.name}`);
+          persistSession(true);
+          return { inserted: true, wokeAndPlayed: true, brokeLoopOne };
+        }
+        persistSession(true);
+        showToast(`✨ 已加入队列：${track.name}`);
+        return { inserted: true, wokeAndPlayed: false, brokeLoopOne };
+      }
+
       const insertAt = Math.min(state.currentIndex + 1, state.queue.length);
       const nextQueue = [...state.queue];
       const nextKeys = [...state.queueKeys];
+      const insertedKey = createSingleQueueKey(track);
       nextQueue.splice(insertAt, 0, track);
-      nextKeys.splice(insertAt, 0, createSingleQueueKey(track));
-      set({ queue: nextQueue, queueKeys: nextKeys });
-      showToast(`已设为下一首播放：${track.name}`);
-      scheduleSessionPersist(get(), true);
-    },
+      nextKeys.splice(insertAt, 0, insertedKey);
+      preloader.clear();
 
-    appendToQueue: (track) => {
-      if (!track.playable) {
-        showToast("该曲目因版权限制暂不可播放");
-        return;
-      }
-      const state = get();
-      if (state.queue.length === 0 || state.currentIndex < 0) {
-        void get().playTrackFromList([track], 0);
-        return;
-      }
-      set({
-        queue: [...state.queue, track],
-        queueKeys: [...state.queueKeys, createSingleQueueKey(track)],
-      });
-      showToast(`已加入播放队列：${track.name}`);
-      scheduleSessionPersist(get(), true);
-    },
-
-    reorderQueue: (fromIndex, toIndex) => {
-      const state = get();
-      const len = state.queue.length;
-      if (
-        fromIndex === toIndex ||
-        fromIndex < 0 ||
-        toIndex < 0 ||
-        fromIndex >= len ||
-        toIndex >= len
-      ) {
-        return;
-      }
-
-      const nextQueue = [...state.queue];
-      const nextKeys = [...state.queueKeys];
-      const [movedTrack] = nextQueue.splice(fromIndex, 1);
-      const [movedKey] = nextKeys.splice(fromIndex, 1);
-      nextQueue.splice(toIndex, 0, movedTrack);
-      nextKeys.splice(toIndex, 0, movedKey);
-
-      let nextCurrentIndex = state.currentIndex;
-      if (state.currentIndex === fromIndex) {
-        nextCurrentIndex = toIndex;
-      } else if (fromIndex < state.currentIndex && toIndex >= state.currentIndex) {
-        nextCurrentIndex = state.currentIndex - 1;
-      } else if (fromIndex > state.currentIndex && toIndex <= state.currentIndex) {
-        nextCurrentIndex = state.currentIndex + 1;
+      if (effectiveMode === "shuffle") {
+        shuffleDeck.insertAfterCurrent(
+          nextQueue,
+          nextKeys,
+          state.currentIndex,
+          insertedKey
+        );
       }
 
       set({
         queue: nextQueue,
         queueKeys: nextKeys,
-        currentIndex: nextCurrentIndex,
+        playMode: effectiveMode,
+        djPicks: nextDjPicks,
       });
-      scheduleSessionPersist(get(), true);
-    },
 
-    removeFromQueue: (index) => {
-      const state = get();
-      if (index < 0 || index >= state.queue.length) return;
-      const nextQueue = state.queue.filter((_, i) => i !== index);
-      const nextKeys = state.queueKeys.filter((_, i) => i !== index);
-
-      if (nextQueue.length === 0) {
-        requestNonce += 1;
-        preloadedTrackId = null;
-        audioEngine.pause();
-        set({
-          queue: [],
-          queueKeys: [],
-          currentIndex: -1,
-          currentTrack: null,
-          resolvedAudio: null,
-          isFmMode: false,
-          isPlaying: false,
-          isLoadingTrack: false,
-          currentTimeSec: 0,
-          durationSec: 0,
-          lyrics: [],
-          activeLyricIndex: -1,
-          heroOpen: false,
-        });
-      } else if (index === state.currentIndex) {
-        const hasPlayableRemaining = nextQueue.some((t) => t.playable);
-        if (!hasPlayableRemaining) {
-          requestNonce += 1;
-          preloadedTrackId = null;
-          audioEngine.pause();
-          set({
-            queue: nextQueue,
-            queueKeys: nextKeys,
-            currentIndex: -1,
-            currentTrack: null,
-            resolvedAudio: null,
-            isPlaying: false,
-            isLoadingTrack: false,
-            currentTimeSec: 0,
-            durationSec: 0,
-            lyrics: [],
-            activeLyricIndex: -1,
-            heroOpen: false,
-          });
-        } else {
-          const nextIdx = Math.min(index, nextQueue.length - 1);
-          set({ queue: nextQueue, queueKeys: nextKeys });
-          void get().playIndex(nextIdx, state.isPlaying, 0);
-        }
-      } else {
-        const adjusted =
-          index < state.currentIndex ? state.currentIndex - 1 : state.currentIndex;
-        set({ queue: nextQueue, queueKeys: nextKeys, currentIndex: adjusted });
+      if (wakeAndPlay && !state.isPlaying) {
+        await get().playIndex(insertAt, true, 0);
+        showToast(`✨ 已为你播起：${track.name}`);
+        persistSession(true);
+        return { inserted: true, wokeAndPlayed: true, brokeLoopOne };
       }
-      scheduleSessionPersist(get(), true);
+
+      showToast(`✨ 已排入下一首：${track.name}`);
+      persistSession(true);
+      return { inserted: true, wokeAndPlayed: false, brokeLoopOne };
     },
+
+    toggleShowLyrics: () => {
+      set((s) => ({ showLyrics: !s.showLyrics }));
+      persistSession(true);
+    },
+
+    ...queueMutators,
 
     clearQueue: () => {
-      requestNonce += 1;
-      preloadedTrackId = null;
       consecutiveErrorCount = 0;
-      audioEngine.pause();
-      set({
-        queue: [],
-        queueKeys: [],
-        currentIndex: -1,
-        currentTrack: null,
-        resolvedAudio: null,
-        isFmMode: false,
-        isPlaying: false,
-        isLoadingTrack: false,
-        currentTimeSec: 0,
-        durationSec: 0,
-        lyrics: [],
-        activeLyricIndex: -1,
-        heroOpen: false,
-        queueOpen: false,
-      });
-      scheduleSessionPersist(get(), true);
+      stopAndClearActiveTrack([], [], true);
+      useOverlayStore.getState().closeQueue();
+      persistSession(true);
+      persistHibernateSnapshot();
     },
   };
 });

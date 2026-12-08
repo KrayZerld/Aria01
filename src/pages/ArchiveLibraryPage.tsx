@@ -1,7 +1,11 @@
 import { useEffect, useRef, useState } from "react";
-import { Heart, Loader2, LogIn, Play } from "lucide-react";
+import { Heart, LogIn, Play, RefreshCw } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 import { CoverImage } from "@/components/CoverImage";
+import {
+  ArchiveLibrarySkeleton,
+  CardGridSkeleton,
+} from "@/components/PageSkeletons";
 import { getErrorMessage, tauriApi } from "@/services/tauriApi";
 import { useAuthStore } from "@/stores/useAuthStore";
 import { useNavStore } from "@/stores/useNavStore";
@@ -13,22 +17,28 @@ type LibraryTab = "playlists" | "albums";
 
 export function ArchiveLibraryPage() {
   const {
+    initialized,
     profile,
     playlists,
     subscribedAlbums,
     albumsLoaded,
+    albumsAttempted,
     albumsLoading,
+    albumsError,
     likedIds,
     likedPlaylistId,
     openLoginModal,
     refreshSubscribedAlbums,
   } = useAuthStore(
     useShallow((s) => ({
+      initialized: s.initialized,
       profile: s.profile,
       playlists: s.playlists,
       subscribedAlbums: s.subscribedAlbums,
       albumsLoaded: s.albumsLoaded,
+      albumsAttempted: s.albumsAttempted,
       albumsLoading: s.albumsLoading,
+      albumsError: s.albumsError,
       likedIds: s.likedIds,
       likedPlaylistId: s.likedPlaylistId,
       openLoginModal: s.openLoginModal,
@@ -51,30 +61,47 @@ export function ArchiveLibraryPage() {
   }, []);
 
   useEffect(() => {
-    if (profile && tab === "albums" && !albumsLoaded && !albumsLoading) {
+    if (
+      profile &&
+      tab === "albums" &&
+      !albumsLoaded &&
+      !albumsAttempted &&
+      !albumsLoading
+    ) {
       void refreshSubscribedAlbums();
     }
-  }, [albumsLoaded, albumsLoading, profile, refreshSubscribedAlbums, tab]);
+  }, [
+    albumsAttempted,
+    albumsLoaded,
+    albumsLoading,
+    profile,
+    refreshSubscribedAlbums,
+    tab,
+  ]);
+
+  if (!initialized) {
+    return <ArchiveLibrarySkeleton />;
+  }
 
   if (!profile) {
     return (
-      <div className="min-h-[calc(100vh-196px)] flex items-center justify-center">
+      <div className="min-h-[var(--page-min-h)] flex items-center justify-center">
         <div className="w-full max-w-[440px] p-8 rounded-cover bg-surface border border-hairline space-y-4">
-          <div className="flex items-center gap-2 font-mono-num text-[10.5px] tracking-[0.14em] uppercase text-ink-muted">
+          <div className="flex items-center gap-2 font-mono-num text-micro tracking-[0.14em] uppercase text-ink-muted">
             <span className="w-1.5 h-1.5 rounded-full bg-signal" />
             <span>ARCHIVE · LIBRARY</span>
           </div>
           <h2 className="text-[26px] font-semibold tracking-[-0.03em] text-ink-primary leading-tight">
             登录以同步「私人曲库」
           </h2>
-          <p className="text-[13px] text-ink-secondary leading-relaxed">
+          <p className="text-body-md text-ink-secondary leading-relaxed">
             登录后你的红心音乐、歌单与已收藏专辑将在此集中呈现。
           </p>
           <div className="pt-2">
             <button
               type="button"
               onClick={openLoginModal}
-              className="h-9 px-5 rounded-control bg-ink-primary hover:opacity-90 text-ink-inverse text-[12.5px] font-semibold inline-flex items-center gap-2 transition-opacity"
+              className="h-9 px-5 rounded-control bg-ink-primary hover:opacity-90 text-ink-inverse text-body font-semibold inline-flex items-center gap-2 transition-opacity"
             >
               <LogIn className="w-3.5 h-3.5" />
               <span>立即登录</span>
@@ -139,7 +166,7 @@ export function ArchiveLibraryPage() {
       {/* Header + Clean 2-Tab Switcher (歌单 / 专辑) */}
       <div className="flex flex-wrap items-end justify-between gap-4 pb-6 border-b border-hairline">
         <div>
-          <div className="font-mono-num text-[10.5px] tracking-[0.14em] uppercase text-ink-muted">
+          <div className="font-mono-num text-micro tracking-[0.14em] uppercase text-ink-muted">
             ARCHIVE · LIBRARY
           </div>
           <h1 className="mt-1.5 text-[42px] font-semibold tracking-[-0.035em] leading-none text-ink-primary">
@@ -147,7 +174,7 @@ export function ArchiveLibraryPage() {
           </h1>
         </div>
 
-        <div className="flex items-center gap-7 text-[13px]">
+        <div className="flex items-center gap-7 text-body-md">
           <button
             type="button"
             onClick={() => setTab("playlists")}
@@ -158,7 +185,7 @@ export function ArchiveLibraryPage() {
             }`}
           >
             <span>歌单</span>
-            <span className="font-mono-num text-[11px] text-ink-muted">
+            <span className="font-mono-num text-caption text-ink-muted">
               {shelfPlaylists.length}
             </span>
           </button>
@@ -173,7 +200,7 @@ export function ArchiveLibraryPage() {
             }`}
           >
             <span>专辑</span>
-            <span className="font-mono-num text-[11px] text-ink-muted">
+            <span className="font-mono-num text-caption text-ink-muted">
               {subscribedAlbums.length}
             </span>
           </button>
@@ -184,7 +211,7 @@ export function ArchiveLibraryPage() {
       <section className="grid grid-cols-1 sm:grid-cols-12 border border-hairline bg-surface rounded-cover overflow-hidden">
         <div className="sm:col-span-8 p-6 sm:p-7 flex flex-col justify-between gap-5">
           <div>
-            <div className="flex items-center gap-2 font-mono-num text-[10.5px] tracking-[0.14em] uppercase text-ink-secondary">
+            <div className="flex items-center gap-2 font-mono-num text-micro tracking-[0.14em] uppercase text-ink-secondary">
               <span className="w-1.5 h-1.5 rounded-full bg-signal" />
               <span>
                 LIKED ARCHIVE · {likedPlaylist?.trackCount ?? likedIds.size}{" "}
@@ -194,7 +221,7 @@ export function ArchiveLibraryPage() {
             <h2 className="mt-2 text-[26px] font-semibold tracking-[-0.025em] text-ink-primary">
               {likedPlaylist?.name || "我喜欢的音乐"}
             </h2>
-            <p className="mt-1 text-[12.5px] text-ink-secondary">
+            <p className="mt-1 text-body text-ink-secondary">
               你的红心私人馆藏，随时一键连播或翻阅完整列表。
             </p>
           </div>
@@ -207,7 +234,7 @@ export function ArchiveLibraryPage() {
                   void handleQuickPlayPlaylist(likedPlaylistId);
                 }
               }}
-              className="h-8 px-4 rounded-control bg-ink-primary hover:opacity-90 disabled:opacity-35 text-ink-inverse text-[12px] font-semibold inline-flex items-center gap-1.5 transition-opacity"
+              className="h-8 px-4 rounded-control bg-ink-primary hover:opacity-90 disabled:opacity-35 text-ink-inverse text-body-sm font-semibold inline-flex items-center gap-1.5 transition-opacity"
             >
               <Play className="w-3 h-3 fill-current" />
               <span>播放红心</span>
@@ -215,7 +242,7 @@ export function ArchiveLibraryPage() {
             <button
               type="button"
               onClick={() => navigate({ page: "liked" })}
-              className="h-8 px-4 rounded-control border border-hairline hover:border-strong text-[12px] text-ink-primary transition-colors"
+              className="h-8 px-4 rounded-control border border-hairline hover:border-strong text-body-sm text-ink-primary transition-colors"
             >
               查看完整列表
             </button>
@@ -248,17 +275,17 @@ export function ArchiveLibraryPage() {
       {/* Tab Content: Playlists or Subscribed Albums */}
       {tab === "playlists" ? (
         <section className="space-y-4">
-          <div className="flex items-center justify-between font-mono-num text-[10.5px] tracking-[0.12em] uppercase text-ink-muted">
+          <div className="flex items-center justify-between font-mono-num text-micro tracking-[0.12em] uppercase text-ink-muted">
             <span>PLAYLIST CATALOG ({shelfPlaylists.length})</span>
             <span>CREATED &amp; SAVED</span>
           </div>
 
           {shelfPlaylists.length === 0 ? (
-            <div className="py-16 text-center text-[13px] text-ink-muted border border-hairline rounded-cover">
+            <div className="py-16 text-center text-body-md text-ink-muted border border-hairline rounded-cover">
               暂无歌单
             </div>
           ) : (
-            <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-x-5 gap-y-8">
+            <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 2xl:grid-cols-7 gap-x-5 2xl:gap-x-6 gap-y-8">
               {shelfPlaylists.map((pl, idx) => (
                 <div key={pl.id} className="group space-y-2.5 min-w-0">
                   <div className="relative aspect-square w-full rounded-cover overflow-hidden cover-frame">
@@ -277,6 +304,7 @@ export function ArchiveLibraryPage() {
                     <button
                       type="button"
                       aria-label="播放此歌单"
+                      data-tooltip="播放此歌单"
                       onClick={(e) => {
                         e.stopPropagation();
                         void handleQuickPlayPlaylist(pl.id);
@@ -293,14 +321,14 @@ export function ArchiveLibraryPage() {
                     className="w-full text-left space-y-0.5 block min-w-0"
                   >
                     <div className="flex items-baseline justify-between gap-2">
-                      <span className="text-[13px] font-medium text-ink-primary truncate group-hover:underline">
+                      <span className="text-body-md font-medium text-ink-primary truncate group-hover:underline">
                         {pl.name}
                       </span>
-                      <span className="font-mono-num text-[10px] text-ink-muted shrink-0">
+                      <span className="font-mono-num text-2xs text-ink-muted shrink-0">
                         {String(idx + 1).padStart(2, "0")}
                       </span>
                     </div>
-                    <div className="text-[11.5px] text-ink-secondary truncate">
+                    <div className="text-label text-ink-secondary truncate">
                       {pl.creatorName} ·{" "}
                       <span className="font-mono-num">{pl.trackCount}</span> 首
                     </div>
@@ -312,22 +340,33 @@ export function ArchiveLibraryPage() {
         </section>
       ) : (
         <section className="space-y-4">
-          <div className="flex items-center justify-between font-mono-num text-[10.5px] tracking-[0.12em] uppercase text-ink-muted">
+          <div className="flex items-center justify-between font-mono-num text-micro tracking-[0.12em] uppercase text-ink-muted">
             <span>SUBSCRIBED ALBUMS ({subscribedAlbums.length})</span>
             <span>REMOTE COLLECTION</span>
           </div>
 
           {albumsLoading && subscribedAlbums.length === 0 ? (
-            <div className="py-16 flex items-center justify-center gap-2 text-[13px] text-ink-secondary border border-hairline rounded-cover">
-              <Loader2 className="w-4 h-4 animate-spin text-ink-primary" />
-              <span>正在同步已收藏专辑...</span>
+            <CardGridSkeleton count={12} />
+          ) : albumsError && subscribedAlbums.length === 0 ? (
+            <div className="py-16 text-center space-y-3 border border-hairline rounded-cover">
+              <p className="text-body-md text-ink-secondary select-text">
+                加载已收藏专辑失败：{albumsError}
+              </p>
+              <button
+                type="button"
+                onClick={() => void refreshSubscribedAlbums()}
+                className="h-8 px-4 rounded-control border border-hairline hover:border-strong text-body-sm text-ink-primary inline-flex items-center gap-1.5 transition-colors"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                <span>重试</span>
+              </button>
             </div>
           ) : subscribedAlbums.length === 0 ? (
-            <div className="py-16 text-center text-[13px] text-ink-muted border border-hairline rounded-cover">
+            <div className="py-16 text-center text-body-md text-ink-muted border border-hairline rounded-cover">
               暂无已收藏专辑
             </div>
           ) : (
-            <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-x-5 gap-y-8">
+            <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 2xl:grid-cols-7 gap-x-5 2xl:gap-x-6 gap-y-8">
               {subscribedAlbums.map((alb, idx) => {
                 const year = formatYear(alb.publishTime);
                 return (
@@ -348,6 +387,7 @@ export function ArchiveLibraryPage() {
                       <button
                         type="button"
                         aria-label="播放此专辑"
+                        data-tooltip="播放此专辑"
                         onClick={(e) => {
                           e.stopPropagation();
                           void handleQuickPlayAlbum(alb.id);
@@ -364,14 +404,14 @@ export function ArchiveLibraryPage() {
                       className="w-full text-left space-y-0.5 block min-w-0"
                     >
                       <div className="flex items-baseline justify-between gap-2">
-                        <span className="text-[13px] font-medium text-ink-primary truncate group-hover:underline">
+                        <span className="text-body-md font-medium text-ink-primary truncate group-hover:underline">
                           {alb.name}
                         </span>
-                        <span className="font-mono-num text-[10px] text-ink-muted shrink-0">
+                        <span className="font-mono-num text-2xs text-ink-muted shrink-0">
                           {String(idx + 1).padStart(2, "0")}
                         </span>
                       </div>
-                      <div className="text-[11.5px] text-ink-secondary truncate">
+                      <div className="text-label text-ink-secondary truncate">
                         {alb.artistName}
                         {year ? (
                           <span className="font-mono-num"> · {year}</span>

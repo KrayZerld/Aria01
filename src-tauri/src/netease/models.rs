@@ -93,6 +93,8 @@ pub struct PlaylistDetail {
     pub track_count: u64,
     pub subscribed: bool,
     pub tracks: Vec<Track>,
+    #[serde(default)]
+    pub partial: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

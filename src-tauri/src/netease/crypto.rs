@@ -6,6 +6,8 @@ use md5::{Digest, Md5};
 use num_bigint::BigUint;
 use rand::Rng;
 
+use crate::netease::models::NeteaseError;
+
 type Aes128CbcEnc = cbc::Encryptor<aes::Aes128>;
 type Aes128EcbEnc = ecb::Encryptor<aes::Aes128>;
 type Aes128EcbDec = ecb::Decryptor<aes::Aes128>;
@@ -36,17 +38,14 @@ pub struct WeapiPayload {
     pub enc_sec_key: String,
 }
 
-fn aes_cbc_encrypt_base64(plaintext: &[u8], key: &[u8; 16]) -> String {
+fn aes_cbc_encrypt_base64(plaintext: &[u8], key: &[u8; 16]) -> Result<String, NeteaseError> {
     let encryptor = Aes128CbcEnc::new(key.into(), IV.into());
     let mut buf = vec![0u8; plaintext.len() + 16];
     buf[..plaintext.len()].copy_from_slice(plaintext);
-    match encryptor.encrypt_padded_mut::<Pkcs7>(&mut buf, plaintext.len()) {
-        Ok(ciphertext) => BASE64.encode(ciphertext),
-        Err(err) => {
-            tracing::error!("AES-128-CBC encryption failed unexpectedly: {err:?}");
-            String::new()
-        }
-    }
+    encryptor
+        .encrypt_padded_mut::<Pkcs7>(&mut buf, plaintext.len())
+        .map(|ciphertext| BASE64.encode(ciphertext))
+        .map_err(|err| NeteaseError::Parse(format!("AES-128-CBC encryption failed: {err:?}")))
 }
 
 fn rsa_encrypt_raw(reversed_secret_key: &[u8]) -> String {
@@ -56,21 +55,24 @@ fn rsa_encrypt_raw(reversed_secret_key: &[u8]) -> String {
     format!("{:0>256}", c.to_str_radix(16))
 }
 
-pub fn weapi_encrypt_with_key(json_body: &str, secret_key: &[u8; 16]) -> WeapiPayload {
-    let first = aes_cbc_encrypt_base64(json_body.as_bytes(), PRESET_KEY);
-    let params = aes_cbc_encrypt_base64(first.as_bytes(), secret_key);
+pub fn weapi_encrypt_with_key(
+    json_body: &str,
+    secret_key: &[u8; 16],
+) -> Result<WeapiPayload, NeteaseError> {
+    let first = aes_cbc_encrypt_base64(json_body.as_bytes(), PRESET_KEY)?;
+    let params = aes_cbc_encrypt_base64(first.as_bytes(), secret_key)?;
 
     let mut reversed = *secret_key;
     reversed.reverse();
     let enc_sec_key = rsa_encrypt_raw(&reversed);
 
-    WeapiPayload {
+    Ok(WeapiPayload {
         params,
         enc_sec_key,
-    }
+    })
 }
 
-pub fn weapi_encrypt(json_body: &str) -> WeapiPayload {
+pub fn weapi_encrypt(json_body: &str) -> Result<WeapiPayload, NeteaseError> {
     let mut rng = rand::thread_rng();
     let mut secret_key = [0u8; 16];
     for byte in &mut secret_key {
@@ -80,7 +82,7 @@ pub fn weapi_encrypt(json_body: &str) -> WeapiPayload {
     weapi_encrypt_with_key(json_body, &secret_key)
 }
 
-pub fn eapi_encrypt(api_path: &str, json_body: &str) -> String {
+pub fn eapi_encrypt(api_path: &str, json_body: &str) -> Result<String, NeteaseError> {
     let digest_input = format!("nobody{}use{}md5forencrypt", api_path, json_body);
     let mut hasher = Md5::new();
     hasher.update(digest_input.as_bytes());
@@ -94,13 +96,10 @@ pub fn eapi_encrypt(api_path: &str, json_body: &str) -> String {
     let msg_bytes = message.as_bytes();
     let mut buf = vec![0u8; msg_bytes.len() + 16];
     buf[..msg_bytes.len()].copy_from_slice(msg_bytes);
-    match encryptor.encrypt_padded_mut::<Pkcs7>(&mut buf, msg_bytes.len()) {
-        Ok(encrypted) => hex::encode_upper(encrypted),
-        Err(err) => {
-            tracing::error!("EAPI AES-128-ECB encryption failed unexpectedly: {err:?}");
-            String::new()
-        }
-    }
+    encryptor
+        .encrypt_padded_mut::<Pkcs7>(&mut buf, msg_bytes.len())
+        .map(hex::encode_upper)
+        .map_err(|err| NeteaseError::Parse(format!("EAPI AES-128-ECB encryption failed: {err:?}")))
 }
 
 /// Decrypt an EAPI AES-128-ECB response body (supports both raw binary bytes and hex-encoded ciphertext).
@@ -110,7 +109,7 @@ pub fn eapi_decrypt(ciphertext: &[u8]) -> Option<Vec<u8>> {
     }
 
     let try_decrypt_raw = |bytes: &[u8]| -> Option<Vec<u8>> {
-        if bytes.is_empty() || !bytes.len().is_multiple_of(16) {
+        if bytes.is_empty() || bytes.len() % 16 != 0 {
             return None;
         }
         let mut buf = bytes.to_vec();
@@ -142,20 +141,20 @@ mod tests {
     #[test]
     fn weapi_produces_deterministic_output_for_fixed_key() {
         let key = b"1234567890abcdef";
-        let payload = weapi_encrypt_with_key(r#"{"id":123456}"#, key);
+        let payload = weapi_encrypt_with_key(r#"{"id":123456}"#, key).unwrap();
         assert!(!payload.params.is_empty());
         assert_eq!(payload.enc_sec_key.len(), 256);
         assert!(payload.enc_sec_key.chars().all(|c| c.is_ascii_hexdigit()));
 
-        let payload2 = weapi_encrypt_with_key(r#"{"id":123456}"#, key);
+        let payload2 = weapi_encrypt_with_key(r#"{"id":123456}"#, key).unwrap();
         assert_eq!(payload.params, payload2.params);
         assert_eq!(payload.enc_sec_key, payload2.enc_sec_key);
     }
 
     #[test]
     fn weapi_random_keys_vary_ciphertext() {
-        let a = weapi_encrypt(r#"{"csrf_token":""}"#);
-        let b = weapi_encrypt(r#"{"csrf_token":""}"#);
+        let a = weapi_encrypt(r#"{"csrf_token":""}"#).unwrap();
+        let b = weapi_encrypt(r#"{"csrf_token":""}"#).unwrap();
         assert_eq!(a.enc_sec_key.len(), 256);
         assert_eq!(b.enc_sec_key.len(), 256);
         assert_ne!(a.enc_sec_key, b.enc_sec_key);
@@ -166,7 +165,8 @@ mod tests {
         let hex_params = eapi_encrypt(
             "/api/song/enhance/player/url/v1",
             r#"{"ids":"[33894312]","level":"lossless","encodeType":"flac"}"#,
-        );
+        )
+        .unwrap();
         assert!(!hex_params.is_empty());
         assert_eq!(hex_params.len() % 32, 0);
         assert!(hex_params

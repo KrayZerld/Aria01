@@ -43,7 +43,11 @@ impl TrackResolver for NeteaseTrackResolver {
         }
 
         // Request preferred quality first; if unavailable, attempt a graceful standard fallback.
-        match self.client.get_song_url_v1(track.id, preferred_quality).await {
+        match self
+            .client
+            .get_song_url_v1(track.id, preferred_quality)
+            .await
+        {
             Ok(resolved) => Ok(resolved),
             Err(NeteaseError::TrackUnavailable) if preferred_quality != QualityLevel::Standard => {
                 self.client

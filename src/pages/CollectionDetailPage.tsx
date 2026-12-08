@@ -3,14 +3,15 @@ import {
   ArrowLeft,
   Bookmark,
   BookmarkCheck,
-  Loader2,
   LogIn,
   Play,
   RefreshCw,
 } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 import { CoverImage } from "@/components/CoverImage";
+import { CollectionDetailSkeleton } from "@/components/PageSkeletons";
 import { TrackTable } from "@/components/TrackTable";
+import { useCoverColor } from "@/hooks/useCoverColor";
 import { getErrorMessage, tauriApi } from "@/services/tauriApi";
 import { useAuthStore } from "@/stores/useAuthStore";
 import { useNavStore } from "@/stores/useNavStore";
@@ -29,6 +30,8 @@ interface CollectionMeta {
   subscribed?: boolean;
   playlistId?: number;
   albumId?: number;
+  partial?: boolean;
+  totalTrackCount?: number;
   showCoverHeader: boolean;
 }
 
@@ -38,6 +41,7 @@ interface CollectionDetailPageProps {
 
 export function CollectionDetailPage({ route }: CollectionDetailPageProps) {
   const {
+    initialized,
     profile,
     likedPlaylistId,
     subscribedAlbumIds,
@@ -46,6 +50,7 @@ export function CollectionDetailPage({ route }: CollectionDetailPageProps) {
     toggleSubscribeAlbum,
   } = useAuthStore(
     useShallow((s) => ({
+      initialized: s.initialized,
       profile: s.profile,
       likedPlaylistId: s.likedPlaylistId,
       subscribedAlbumIds: s.subscribedAlbumIds,
@@ -62,11 +67,22 @@ export function CollectionDetailPage({ route }: CollectionDetailPageProps) {
   const [error, setError] = useState<string | null>(null);
   const [subscribing, setSubscribing] = useState(false);
   const reqIdRef = useRef(0);
+  const [ambientR, ambientG, ambientB] = useCoverColor(
+    meta?.coverUrl,
+    420,
+    Boolean(meta?.showCoverHeader && meta?.coverUrl)
+  );
 
   const needsAuth = route.page === "liked" || route.page === "recent";
 
   const loadData = useCallback(async () => {
     const myReqId = ++reqIdRef.current;
+    setSubscribing(false);
+    if (needsAuth && !initialized) {
+      setLoading(true);
+      setError(null);
+      return;
+    }
     if (needsAuth && !profile) {
       setMeta(null);
       setLoading(false);
@@ -96,6 +112,8 @@ export function CollectionDetailPage({ route }: CollectionDetailPageProps) {
             subtitle: detail.creatorName,
             coverUrl: detail.coverUrl || detail.tracks[0]?.coverUrl,
             tracks: detail.tracks,
+            partial: detail.partial,
+            totalTrackCount: detail.trackCount,
             showCoverHeader: true,
           });
         }
@@ -123,6 +141,8 @@ export function CollectionDetailPage({ route }: CollectionDetailPageProps) {
           canSubscribe: !isOwner,
           subscribed: detail.subscribed,
           playlistId: detail.id,
+          partial: detail.partial,
+          totalTrackCount: detail.trackCount,
           showCoverHeader: true,
         });
       } else if (route.page === "album") {
@@ -152,7 +172,7 @@ export function CollectionDetailPage({ route }: CollectionDetailPageProps) {
         setLoading(false);
       }
     }
-  }, [likedPlaylistId, needsAuth, profile, route]);
+  }, [initialized, likedPlaylistId, needsAuth, profile, route]);
 
   useEffect(() => {
     void loadData();
@@ -161,26 +181,30 @@ export function CollectionDetailPage({ route }: CollectionDetailPageProps) {
     };
   }, [loadData]);
 
+  if (needsAuth && !initialized) {
+    return <CollectionDetailSkeleton showCover={route.page !== "recent"} />;
+  }
+
   if (needsAuth && !profile) {
     const label = route.page === "liked" ? "我喜欢的音乐" : "最近播放";
     return (
-      <div className="min-h-[calc(100vh-196px)] flex items-center justify-center">
+      <div className="min-h-[var(--page-min-h)] flex items-center justify-center">
         <div className="w-full max-w-[440px] p-8 rounded-cover bg-surface border border-hairline space-y-4">
-          <div className="flex items-center gap-2 font-mono-num text-[10.5px] tracking-[0.14em] uppercase text-ink-muted">
+          <div className="flex items-center gap-2 font-mono-num text-micro tracking-[0.14em] uppercase text-ink-muted">
             <span className="w-1.5 h-1.5 rounded-full bg-signal" />
             <span>NETEASE CLOUD MUSIC</span>
           </div>
           <h2 className="text-[26px] font-semibold tracking-[-0.03em] text-ink-primary leading-tight">
             登录以查看「{label}」
           </h2>
-          <p className="text-[13px] text-ink-secondary leading-relaxed">
+          <p className="text-body-md text-ink-secondary leading-relaxed">
             扫码或导入 Cookie 即可同步你的红心馆藏、自建歌单与近期收听记录。
           </p>
           <div className="pt-2">
             <button
               type="button"
               onClick={openLoginModal}
-              className="h-9 px-5 rounded-control bg-ink-primary hover:opacity-90 text-ink-inverse text-[12.5px] font-semibold inline-flex items-center gap-2 transition-opacity"
+              className="h-9 px-5 rounded-control bg-ink-primary hover:opacity-90 text-ink-inverse text-body font-semibold inline-flex items-center gap-2 transition-opacity"
             >
               <LogIn className="w-3.5 h-3.5" />
               <span>立即登录</span>
@@ -192,24 +216,19 @@ export function CollectionDetailPage({ route }: CollectionDetailPageProps) {
   }
 
   if (loading) {
-    return (
-      <div className="h-64 flex items-center justify-center text-ink-secondary gap-2 text-[13px]">
-        <Loader2 className="w-4 h-4 animate-spin text-ink-primary" />
-        <span>正在加载曲目...</span>
-      </div>
-    );
+    return <CollectionDetailSkeleton showCover={route.page !== "recent"} />;
   }
 
   if (error || !meta) {
     return (
       <div className="py-20 text-center space-y-3">
-        <p className="text-[13px] text-ink-secondary">
+        <p className="text-body-md text-ink-secondary">
           加载失败：{error ?? "未知错误"}
         </p>
         <button
           type="button"
           onClick={() => void loadData()}
-          className="h-8 px-4 rounded-control border border-hairline hover:border-strong text-[12px] text-ink-primary inline-flex items-center gap-1.5 transition-colors"
+          className="h-8 px-4 rounded-control border border-hairline hover:border-strong text-body-sm text-ink-primary inline-flex items-center gap-1.5 transition-colors"
         >
           <RefreshCw className="w-3.5 h-3.5" />
           <span>重试</span>
@@ -231,26 +250,49 @@ export function CollectionDetailPage({ route }: CollectionDetailPageProps) {
 
   const handleSubscribe = async () => {
     if (subscribing) return;
+    const reqAtStart = reqIdRef.current;
     if (meta.playlistId) {
       const targetId = meta.playlistId;
       setSubscribing(true);
-      const next = await toggleSubscribePlaylist(targetId, isSubscribed);
-      setMeta((prev) =>
-        prev && prev.playlistId === targetId ? { ...prev, subscribed: next } : prev
-      );
-      setSubscribing(false);
+      try {
+        const next = await toggleSubscribePlaylist(targetId, isSubscribed);
+        if (reqIdRef.current !== reqAtStart) return;
+        setMeta((prev) =>
+          prev && prev.playlistId === targetId ? { ...prev, subscribed: next } : prev
+        );
+      } finally {
+        if (reqIdRef.current === reqAtStart) {
+          setSubscribing(false);
+        }
+      }
     } else if (meta.albumId) {
       setSubscribing(true);
-      await toggleSubscribeAlbum(meta.albumId, isSubscribed);
-      setSubscribing(false);
+      try {
+        await toggleSubscribeAlbum(meta.albumId, isSubscribed);
+      } finally {
+        if (reqIdRef.current === reqAtStart) {
+          setSubscribing(false);
+        }
+      }
     }
   };
 
   return (
-    <div className="space-y-8">
+    <div className="relative space-y-8">
+      {/* Ultra-restrained Detail Header Ambient Wash (<= 7.5% opacity, melts into canvas) */}
+      {meta.showCoverHeader && meta.coverUrl && (
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute -top-10 -left-14 -right-14 h-[340px] z-0 transition-opacity duration-500"
+          style={{
+            background: `radial-gradient(ellipse 68% 90% at 18% 22%, rgba(${ambientR}, ${ambientG}, ${ambientB}, 0.075) 0%, rgba(${ambientR}, ${ambientG}, ${ambientB}, 0.025) 45%, rgba(9, 9, 11, 0) 78%)`,
+          }}
+        />
+      )}
+
       {/* Architectural Editorial Header */}
       {meta.showCoverHeader ? (
-        <div className="flex flex-col sm:flex-row items-start sm:items-end gap-7 pb-8 border-b border-hairline">
+        <div className="relative z-10 flex flex-col sm:flex-row items-start sm:items-end gap-7 pb-8 border-b border-hairline">
           <div className="w-[172px] h-[172px] shrink-0 rounded-cover overflow-hidden cover-frame shadow-2xl">
             <CoverImage
               src={meta.coverUrl}
@@ -261,17 +303,17 @@ export function CollectionDetailPage({ route }: CollectionDetailPageProps) {
           </div>
 
           <div className="min-w-0 flex-1 space-y-2.5">
-            <div className="font-mono-num text-[10.5px] tracking-[0.14em] uppercase text-ink-secondary">
+            <div className="font-mono-num text-micro tracking-[0.14em] uppercase text-ink-secondary">
               {meta.kicker}
             </div>
             <h1 className="text-[34px] sm:text-[42px] font-semibold tracking-[-0.03em] leading-[1.08] text-ink-primary truncate">
               {meta.title}
             </h1>
-            <p className="text-[13.5px] text-ink-secondary truncate">
+            <p className="text-title-sm text-ink-secondary truncate">
               {meta.subtitle}
             </p>
             {meta.description && (
-              <p className="text-[12px] text-ink-muted line-clamp-2 max-w-[680px] leading-relaxed">
+              <p className="text-body-sm text-ink-muted line-clamp-2 max-w-[680px] leading-relaxed">
                 {meta.description}
               </p>
             )}
@@ -281,7 +323,7 @@ export function CollectionDetailPage({ route }: CollectionDetailPageProps) {
                 type="button"
                 onClick={handlePlayAll}
                 disabled={meta.tracks.length === 0}
-                className="h-9 px-5 rounded-control bg-ink-primary hover:opacity-90 disabled:opacity-35 text-ink-inverse text-[12.5px] font-semibold inline-flex items-center gap-2 transition-opacity"
+                className="h-9 px-5 rounded-control bg-ink-primary hover:opacity-90 disabled:opacity-35 text-ink-inverse text-body font-semibold inline-flex items-center gap-2 transition-opacity"
               >
                 <Play className="w-3.5 h-3.5 fill-current" />
                 <span>播放全部</span>
@@ -292,7 +334,7 @@ export function CollectionDetailPage({ route }: CollectionDetailPageProps) {
                   type="button"
                   onClick={() => void handleSubscribe()}
                   disabled={subscribing}
-                  className={`h-9 px-4 rounded-control border text-[12.5px] inline-flex items-center gap-1.5 transition-colors ${
+                  className={`h-9 px-4 rounded-control border text-body inline-flex items-center gap-1.5 transition-colors ${
                     isSubscribed
                       ? "border-strong bg-elevated text-ink-primary"
                       : "border-hairline hover:border-strong text-ink-secondary hover:text-ink-primary"
@@ -318,7 +360,7 @@ export function CollectionDetailPage({ route }: CollectionDetailPageProps) {
                 <button
                   type="button"
                   onClick={() => navigate({ page: "library" })}
-                  className="h-9 px-3.5 rounded-control border border-hairline hover:border-strong text-[12px] text-ink-secondary hover:text-ink-primary inline-flex items-center gap-1.5 transition-colors"
+                  className="h-9 px-3.5 rounded-control border border-hairline hover:border-strong text-body-sm text-ink-secondary hover:text-ink-primary inline-flex items-center gap-1.5 transition-colors"
                 >
                   <ArrowLeft className="w-3.5 h-3.5" />
                   <span>返回曲库</span>
@@ -331,7 +373,7 @@ export function CollectionDetailPage({ route }: CollectionDetailPageProps) {
         /* Recent Listening Log Header */
         <div className="pb-6 border-b border-hairline flex flex-wrap items-end justify-between gap-4">
           <div className="space-y-1.5">
-            <div className="font-mono-num text-[10.5px] tracking-[0.14em] uppercase text-ink-muted">
+            <div className="font-mono-num text-micro tracking-[0.14em] uppercase text-ink-muted">
               {meta.kicker}
             </div>
             <h1 className="text-[42px] font-semibold tracking-[-0.035em] leading-none text-ink-primary">
@@ -343,7 +385,7 @@ export function CollectionDetailPage({ route }: CollectionDetailPageProps) {
             type="button"
             onClick={handlePlayAll}
             disabled={meta.tracks.length === 0}
-            className="h-9 px-5 rounded-control bg-ink-primary hover:opacity-90 disabled:opacity-35 text-ink-inverse text-[12.5px] font-semibold inline-flex items-center gap-2 transition-opacity"
+            className="h-9 px-5 rounded-control bg-ink-primary hover:opacity-90 disabled:opacity-35 text-ink-inverse text-body font-semibold inline-flex items-center gap-2 transition-opacity"
           >
             <Play className="w-3.5 h-3.5 fill-current" />
             <span>播放全部</span>
@@ -351,8 +393,36 @@ export function CollectionDetailPage({ route }: CollectionDetailPageProps) {
         </div>
       )}
 
+      {/* Partial Tracklist Notice (e.g., partial upstream load or >2000 track cap) */}
+      {meta.partial && (
+        <div className="px-4 py-2.5 rounded-cover bg-surface border border-hairline flex flex-wrap items-center justify-between gap-3 text-body-sm text-ink-secondary">
+          <span>
+            当前仅加载了 {meta.tracks.length}
+            {meta.totalTrackCount && meta.totalTrackCount > meta.tracks.length
+              ? ` / ${meta.totalTrackCount}`
+              : ""}{" "}
+            首曲目（上游接口受限或超过单次加载上限）
+          </span>
+          <button
+            type="button"
+            onClick={() => void loadData()}
+            className="h-7 px-3 rounded-control border border-hairline hover:border-strong text-label text-ink-primary inline-flex items-center gap-1.5 transition-colors"
+          >
+            <RefreshCw className="w-3 h-3" />
+            <span>重新加载</span>
+          </button>
+        </div>
+      )}
+
       {/* Swiss Grid Tracklist */}
-      <TrackTable tracks={meta.tracks} />
+      <TrackTable
+        key={
+          route.page === "playlist" || route.page === "album"
+            ? `${route.page}-${route.id}`
+            : route.page
+        }
+        tracks={meta.tracks}
+      />
     </div>
   );
 }

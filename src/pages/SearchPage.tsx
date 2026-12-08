@@ -1,6 +1,7 @@
-import { useEffect, useRef, useState } from "react";
-import { Loader2 } from "lucide-react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { Loader2, RefreshCw } from "lucide-react";
 import { CoverImage } from "@/components/CoverImage";
+import { CardGridSkeleton, TrackTableSkeleton } from "@/components/PageSkeletons";
 import { TrackTable } from "@/components/TrackTable";
 import { getErrorMessage, tauriApi } from "@/services/tauriApi";
 import { useNavStore } from "@/stores/useNavStore";
@@ -45,7 +46,7 @@ export function SearchPage({ query }: SearchPageProps) {
   const navigate = useNavStore((s) => s.navigate);
   const reqIdRef = useRef(0);
 
-  useEffect(() => {
+  const runSearch = useCallback(() => {
     const trimmed = query.trim();
     const myReqId = ++reqIdRef.current;
     if (!trimmed) {
@@ -58,6 +59,7 @@ export function SearchPage({ query }: SearchPageProps) {
       return;
     }
 
+    setResult(null);
     setLoading(true);
     setLoadingMore(false);
     setError(null);
@@ -80,6 +82,13 @@ export function SearchPage({ query }: SearchPageProps) {
         }
       });
   }, [query, tab]);
+
+  useEffect(() => {
+    runSearch();
+    return () => {
+      reqIdRef.current += 1;
+    };
+  }, [runSearch]);
 
   const handleLoadMore = async () => {
     const trimmed = query.trim();
@@ -120,7 +129,7 @@ export function SearchPage({ query }: SearchPageProps) {
   };
 
   const tabClass = (active: boolean) =>
-    `pb-2.5 text-[12.5px] font-medium border-b-2 transition-colors ${
+    `pb-2.5 text-body font-medium border-b-2 transition-colors ${
       active
         ? "border-ink-primary text-ink-primary"
         : "border-transparent text-ink-secondary hover:text-ink-primary"
@@ -131,7 +140,7 @@ export function SearchPage({ query }: SearchPageProps) {
     return (
       <div className="pt-4 flex flex-col items-center gap-2">
         {loadMoreError && (
-          <p className="text-[12px] text-signal select-text">
+          <p className="text-body-sm text-signal select-text">
             加载更多失败：{loadMoreError}
           </p>
         )}
@@ -139,7 +148,7 @@ export function SearchPage({ query }: SearchPageProps) {
           type="button"
           disabled={loadingMore}
           onClick={() => void handleLoadMore()}
-          className="h-9 px-6 rounded-control border border-hairline hover:border-strong text-[12px] text-ink-primary inline-flex items-center gap-2 disabled:opacity-45 transition-colors"
+          className="h-9 px-6 rounded-control border border-hairline hover:border-strong text-body-sm text-ink-primary inline-flex items-center gap-2 disabled:opacity-45 transition-colors"
         >
           {loadingMore && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
           <span>
@@ -158,7 +167,7 @@ export function SearchPage({ query }: SearchPageProps) {
     <div className="space-y-7">
       {/* Header + Minimal Underline Tabs */}
       <div className="border-b border-hairline">
-        <div className="font-mono-num text-[10.5px] tracking-[0.14em] uppercase text-ink-muted">
+        <div className="font-mono-num text-micro tracking-[0.14em] uppercase text-ink-muted">
           SEARCH INDEX
         </div>
         <h1 className="mt-1.5 mb-5 text-[34px] font-semibold tracking-[-0.03em] text-ink-primary leading-tight">
@@ -197,13 +206,24 @@ export function SearchPage({ query }: SearchPageProps) {
       </div>
 
       {loading ? (
-        <div className="h-56 flex items-center justify-center text-ink-secondary gap-2 text-[13px]">
-          <Loader2 className="w-4 h-4 animate-spin text-ink-primary" />
-          <span>正在检索...</span>
-        </div>
-      ) : error && !result ? (
-        <div className="py-16 text-center text-[13px] text-ink-secondary">
-          搜索失败：{error}
+        tab === "songs" ? (
+          <TrackTableSkeleton rows={10} />
+        ) : (
+          <CardGridSkeleton count={14} />
+        )
+      ) : error ? (
+        <div className="py-16 text-center space-y-3">
+          <p className="text-body-md text-ink-secondary select-text">
+            搜索失败：{error}
+          </p>
+          <button
+            type="button"
+            onClick={runSearch}
+            className="h-8 px-4 rounded-control border border-hairline hover:border-strong text-body-sm text-ink-primary inline-flex items-center gap-1.5 transition-colors"
+          >
+            <RefreshCw className="w-3.5 h-3.5" />
+            <span>重试</span>
+          </button>
         </div>
       ) : !result ? null : tab === "songs" ? (
         <div className="space-y-4">
@@ -212,12 +232,12 @@ export function SearchPage({ query }: SearchPageProps) {
         </div>
       ) : tab === "artists" ? (
         result.artists.length === 0 ? (
-          <div className="py-16 text-center text-[13px] text-ink-muted">
+          <div className="py-16 text-center text-body-md text-ink-muted">
             未找到相关歌手
           </div>
         ) : (
           <div className="space-y-4">
-            <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-x-5 gap-y-8">
+            <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 2xl:grid-cols-7 gap-x-5 2xl:gap-x-6 gap-y-8">
               {result.artists.map((artist) => (
                 <button
                   key={artist.id}
@@ -234,10 +254,10 @@ export function SearchPage({ query }: SearchPageProps) {
                     />
                   </div>
                   <div className="min-w-0 space-y-0.5">
-                    <div className="text-[13px] font-medium text-ink-primary truncate group-hover:underline">
+                    <div className="text-body-md font-medium text-ink-primary truncate group-hover:underline">
                       {artist.name}
                     </div>
-                    <div className="text-[11.5px] text-ink-secondary truncate font-mono-num">
+                    <div className="text-label text-ink-secondary truncate font-mono-num">
                       {artist.albumSize > 0
                         ? `${artist.albumSize} 张专辑`
                         : "ARTIST"}
@@ -252,12 +272,12 @@ export function SearchPage({ query }: SearchPageProps) {
         )
       ) : tab === "playlists" ? (
         result.playlists.length === 0 ? (
-          <div className="py-16 text-center text-[13px] text-ink-muted">
+          <div className="py-16 text-center text-body-md text-ink-muted">
             未找到相关歌单
           </div>
         ) : (
           <div className="space-y-4">
-            <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-x-5 gap-y-8">
+            <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 2xl:grid-cols-7 gap-x-5 2xl:gap-x-6 gap-y-8">
               {result.playlists.map((pl) => (
                 <button
                   key={pl.id}
@@ -274,10 +294,10 @@ export function SearchPage({ query }: SearchPageProps) {
                     />
                   </div>
                   <div className="min-w-0 space-y-0.5">
-                    <div className="text-[13px] font-medium text-ink-primary truncate group-hover:underline">
+                    <div className="text-body-md font-medium text-ink-primary truncate group-hover:underline">
                       {pl.name}
                     </div>
-                    <div className="text-[11.5px] text-ink-secondary truncate">
+                    <div className="text-label text-ink-secondary truncate">
                       {pl.creatorName} ·{" "}
                       <span className="font-mono-num">{pl.trackCount}</span> 首
                     </div>
@@ -289,12 +309,12 @@ export function SearchPage({ query }: SearchPageProps) {
           </div>
         )
       ) : result.albums.length === 0 ? (
-        <div className="py-16 text-center text-[13px] text-ink-muted">
+        <div className="py-16 text-center text-body-md text-ink-muted">
           未找到相关专辑
         </div>
       ) : (
         <div className="space-y-4">
-          <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-x-5 gap-y-8">
+          <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 2xl:grid-cols-7 gap-x-5 2xl:gap-x-6 gap-y-8">
             {result.albums.map((alb) => (
               <button
                 key={alb.id}
@@ -311,10 +331,10 @@ export function SearchPage({ query }: SearchPageProps) {
                   />
                 </div>
                 <div className="min-w-0 space-y-0.5">
-                  <div className="text-[13px] font-medium text-ink-primary truncate group-hover:underline">
+                  <div className="text-body-md font-medium text-ink-primary truncate group-hover:underline">
                     {alb.name}
                   </div>
-                  <div className="text-[11.5px] text-ink-secondary truncate">
+                  <div className="text-label text-ink-secondary truncate">
                     {alb.artistName}
                     {alb.publishTime > 0 && (
                       <span className="font-mono-num">

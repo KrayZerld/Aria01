@@ -35,6 +35,31 @@ pub fn normalize_https(url: &str) -> String {
     }
 }
 
+/// Essential Netease authentication cookies persisted in OS keychain.
+/// Filtering out tracking/analytics cookies keeps Windows Credential Manager payloads
+/// safely below CRED_MAX_CREDENTIAL_BLOB_SIZE (2560 bytes UTF-16) and avoids dirty ASCII headers.
+pub const ESSENTIAL_AUTH_COOKIE_KEYS: &[&str] = &["MUSIC_U", "__csrf", "NMTID", "__remember_me"];
+
+pub fn is_valid_cookie_token(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .bytes()
+            .all(|b| (0x21..=0x7E).contains(&b) && b != b';')
+}
+
+pub fn filter_essential_cookies(raw: &HashMap<String, String>) -> HashMap<String, String> {
+    let mut filtered = HashMap::new();
+    for &key in ESSENTIAL_AUTH_COOKIE_KEYS {
+        if let Some(val) = raw.get(key) {
+            let trimmed = val.trim();
+            if is_valid_cookie_token(trimmed) {
+                filtered.insert(key.to_string(), trimmed.to_string());
+            }
+        }
+    }
+    filtered
+}
+
 pub fn parse_cookie_header(raw: &str) -> HashMap<String, String> {
     let mut map = HashMap::new();
     for segment in raw.split(';') {
@@ -51,10 +76,8 @@ pub fn parse_cookie_header(raw: &str) -> HashMap<String, String> {
 }
 
 pub fn format_cookie_map(map: &HashMap<String, String>, for_eapi: bool) -> String {
-    let mut pairs: Vec<(&str, &str)> = map
-        .iter()
-        .map(|(k, v)| (k.as_str(), v.as_str()))
-        .collect();
+    let mut pairs: Vec<(&str, &str)> = map.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    pairs.sort_by_key(|(k, _)| *k);
     if for_eapi {
         pairs.retain(|(k, _)| *k != "os" && *k != "appver");
         pairs.push(("os", "android"));
@@ -86,11 +109,21 @@ pub fn parse_resolved_audio_item(
     let direct_url = normalize_https(raw_url);
     let br_bps = item.get("br").and_then(|v| v.as_u64()).unwrap_or(128_000);
     let bitrate_kbps = (br_bps / 1000) as u32;
-    let format = item
+    let raw_format = item
         .get("type")
         .and_then(|v| v.as_str())
         .unwrap_or("mp3")
         .to_ascii_lowercase();
+    let sanitized_format: String = raw_format
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(16)
+        .collect();
+    let format = if sanitized_format.is_empty() {
+        "mp3".to_string()
+    } else {
+        sanitized_format
+    };
     let level_str = item
         .get("level")
         .and_then(|v| v.as_str())
@@ -288,11 +321,7 @@ pub fn parse_playlist_summary(
     Some(PlaylistSummary {
         id,
         name,
-        cover_url: normalize_https(
-            v.get("coverImgUrl")
-                .and_then(|x| x.as_str())
-                .unwrap_or(""),
-        ),
+        cover_url: normalize_https(v.get("coverImgUrl").and_then(|x| x.as_str()).unwrap_or("")),
         track_count: v.get("trackCount").and_then(|x| x.as_u64()).unwrap_or(0),
         creator_id,
         creator_name: v
@@ -300,7 +329,10 @@ pub fn parse_playlist_summary(
             .and_then(|x| x.as_str())
             .unwrap_or("")
             .to_string(),
-        subscribed: v.get("subscribed").and_then(|x| x.as_bool()).unwrap_or(false),
+        subscribed: v
+            .get("subscribed")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false),
         is_liked_playlist,
     })
 }
@@ -357,10 +389,12 @@ mod tests {
     fn ensure_api_ok_maps_auth_and_risk_control_codes() {
         assert!(ensure_api_ok(&json!({"code": 200}), "err").is_ok());
 
-        let auth_err = ensure_api_ok(&json!({"code": 301, "msg": "Need login"}), "err").unwrap_err();
+        let auth_err =
+            ensure_api_ok(&json!({"code": 301, "msg": "Need login"}), "err").unwrap_err();
         assert!(matches!(auth_err, NeteaseError::AuthRequired));
 
-        let risk_err = ensure_api_ok(&json!({"code": -460, "message": "Cheating"}), "err").unwrap_err();
+        let risk_err =
+            ensure_api_ok(&json!({"code": -460, "message": "Cheating"}), "err").unwrap_err();
         assert!(matches!(risk_err, NeteaseError::Api { code: -460, .. }));
 
         let missing_code = ensure_api_ok(&json!({"data": []}), "err").unwrap_err();
@@ -409,5 +443,30 @@ mod tests {
         assert_eq!(artist.avatar_url, "https://p1.music.126.net/artist.jpg");
         assert_eq!(artist.album_size, 42);
         assert_eq!(artist.music_size, 310);
+    }
+
+    #[test]
+    fn sanitizes_malformed_audio_format_for_valid_quality_key() {
+        let dirty = json!({
+            "id": 3001,
+            "url": "https://m8.music.126.net/song.flac",
+            "br": 999000,
+            "type": "flac/bad..!",
+            "level": "lossless"
+        });
+        let resolved_dirty = parse_resolved_audio_item(3001, &dirty).unwrap();
+        assert_eq!(resolved_dirty.metadata.format, "flacbad");
+        assert_eq!(resolved_dirty.metadata.quality_key, "lossless_flacbad_999k");
+
+        let empty_type = json!({
+            "id": 3002,
+            "url": "https://m8.music.126.net/song.mp3",
+            "br": 128000,
+            "type": "///",
+            "level": "standard"
+        });
+        let resolved_empty = parse_resolved_audio_item(3002, &empty_type).unwrap();
+        assert_eq!(resolved_empty.metadata.format, "mp3");
+        assert_eq!(resolved_empty.metadata.quality_key, "standard_mp3_128k");
     }
 }

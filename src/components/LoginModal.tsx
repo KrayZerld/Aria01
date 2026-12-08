@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ExternalLink, Globe, KeyRound, Loader2, X } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
+import { useAnimatedPresence } from "@/hooks/useAnimatedPresence";
 import { getErrorMessage, tauriApi } from "@/services/tauriApi";
 import { useAuthStore } from "@/stores/useAuthStore";
 
@@ -12,6 +13,7 @@ export function LoginModal() {
       setAuthenticated: s.setAuthenticated,
     }))
   );
+  const { shouldRender, visible } = useAnimatedPresence(loginModalOpen, 200);
   const [tab, setTab] = useState<"web" | "cookie">("web");
 
   const [webOpening, setWebOpening] = useState(false);
@@ -22,6 +24,7 @@ export function LoginModal() {
   const [webError, setWebError] = useState<string | null>(null);
   const pollTimerRef = useRef<number | null>(null);
   const flowIdRef = useRef<number>(0);
+  const wasOpenRef = useRef<boolean>(false);
 
   const [cookieInput, setCookieInput] = useState("");
   const [cookieError, setCookieError] = useState<string | null>(null);
@@ -33,7 +36,9 @@ export function LoginModal() {
       window.clearTimeout(pollTimerRef.current);
       pollTimerRef.current = null;
     }
+    setWebOpening(false);
     setWebPolling(false);
+    setCookieSubmitting(false);
     if (closeWindow) {
       void tauriApi.authWebLoginClose().catch(() => {});
     }
@@ -95,8 +100,12 @@ export function LoginModal() {
   }, [setAuthenticated, stopPolling]);
 
   useEffect(() => {
-    if (!loginModalOpen) {
+    if (loginModalOpen) {
+      wasOpenRef.current = true;
+    } else if (wasOpenRef.current) {
+      wasOpenRef.current = false;
       stopPolling(true);
+      setCookieSubmitting(false);
       setWebError(null);
       setCookieError(null);
       setWebStatus(
@@ -108,7 +117,7 @@ export function LoginModal() {
     };
   }, [loginModalOpen, stopPolling]);
 
-  if (!loginModalOpen) return null;
+  if (!shouldRender) return null;
 
   const handleClose = () => {
     stopPolling(true);
@@ -116,27 +125,40 @@ export function LoginModal() {
   };
 
   const handleImportCookie = async () => {
+    const myFlowId = ++flowIdRef.current;
     setCookieError(null);
     setCookieSubmitting(true);
     try {
       const { profile, persistWarning } =
         await tauriApi.authImportCookie(cookieInput);
+      if (flowIdRef.current !== myFlowId) return;
       setCookieInput("");
       await setAuthenticated(profile, persistWarning);
     } catch (err) {
+      if (flowIdRef.current !== myFlowId) return;
       setCookieError(getErrorMessage(err));
     } finally {
-      setCookieSubmitting(false);
+      if (flowIdRef.current === myFlowId) {
+        setCookieSubmitting(false);
+      }
     }
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75">
-      <div className="w-[412px] rounded-cover bg-surface border border-strong shadow-2xl overflow-hidden">
+    <div
+      className={`fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-[2px] transition-opacity duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] ${
+        visible ? "opacity-100" : "opacity-0 pointer-events-none"
+      }`}
+    >
+      <div
+        className={`w-[412px] rounded-cover bg-surface border border-strong shadow-2xl overflow-hidden transition-all duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] ${
+          visible ? "opacity-100 scale-100 translate-y-0" : "opacity-0 scale-[0.975] translate-y-2"
+        }`}
+      >
         {/* Header */}
         <div className="px-5 py-4 flex items-center justify-between border-b border-hairline select-none">
           <div>
-            <div className="font-mono-num text-[10px] tracking-[0.14em] uppercase text-ink-muted">
+            <div className="font-mono-num text-2xs tracking-[0.14em] uppercase text-ink-muted">
               AUTHENTICATION
             </div>
             <h2 className="mt-0.5 text-[15px] font-semibold text-ink-primary">
@@ -158,7 +180,7 @@ export function LoginModal() {
           <button
             type="button"
             onClick={() => setTab("web")}
-            className={`flex-1 h-8 rounded-control text-[12px] font-medium flex items-center justify-center gap-1.5 border transition-colors ${
+            className={`flex-1 h-8 rounded-control text-body-sm font-medium flex items-center justify-center gap-1.5 border transition-colors ${
               tab === "web"
                 ? "bg-elevated border-strong text-ink-primary"
                 : "border-hairline text-ink-secondary hover:text-ink-primary"
@@ -173,7 +195,7 @@ export function LoginModal() {
               stopPolling(true);
               setTab("cookie");
             }}
-            className={`flex-1 h-8 rounded-control text-[12px] font-medium flex items-center justify-center gap-1.5 border transition-colors ${
+            className={`flex-1 h-8 rounded-control text-body-sm font-medium flex items-center justify-center gap-1.5 border transition-colors ${
               tab === "cookie"
                 ? "bg-elevated border-strong text-ink-primary"
                 : "border-hairline text-ink-secondary hover:text-ink-primary"
@@ -189,7 +211,7 @@ export function LoginModal() {
           {tab === "web" ? (
             <div className="space-y-4">
               <div className="p-4 rounded-cover bg-canvas border border-hairline space-y-2.5">
-                <div className="flex items-center gap-2 font-mono-num text-[10px] tracking-[0.12em] uppercase text-ink-muted">
+                <div className="flex items-center gap-2 font-mono-num text-2xs tracking-[0.12em] uppercase text-ink-muted">
                   <span
                     className={`w-1.5 h-1.5 rounded-full ${
                       webPolling ? "bg-signal signal-pulse" : "bg-ink-muted"
@@ -201,11 +223,11 @@ export function LoginModal() {
                       : "OFFICIAL MUSIC.163.COM SESSION"}
                   </span>
                 </div>
-                <p className="text-[12.5px] text-ink-secondary leading-relaxed select-text">
+                <p className="text-body text-ink-secondary leading-relaxed select-text">
                   {webStatus}
                 </p>
                 {webError && (
-                  <p className="text-[12px] text-signal select-text">
+                  <p className="text-body-sm text-signal select-text">
                     {webError}
                   </p>
                 )}
@@ -215,7 +237,7 @@ export function LoginModal() {
                 type="button"
                 disabled={webOpening}
                 onClick={() => void handleOpenWebLogin()}
-                className="w-full h-9 rounded-control bg-ink-primary hover:opacity-90 disabled:opacity-45 text-ink-inverse text-[12.5px] font-semibold flex items-center justify-center gap-2 transition-opacity"
+                className="w-full h-9 rounded-control bg-ink-primary hover:opacity-90 disabled:opacity-45 text-ink-inverse text-body font-semibold flex items-center justify-center gap-2 transition-opacity"
               >
                 {webOpening || webPolling ? (
                   <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -231,7 +253,7 @@ export function LoginModal() {
                 </span>
               </button>
 
-              <p className="text-[11px] text-ink-muted text-center leading-relaxed">
+              <p className="text-caption text-ink-muted text-center leading-relaxed">
                 无痕隔离官方环境，自动规避第三方扫码风控；凭证仅存于系统原生密钥链
               </p>
             </div>
@@ -242,10 +264,10 @@ export function LoginModal() {
                 onChange={(e) => setCookieInput(e.target.value)}
                 rows={4}
                 placeholder="粘贴完整 Cookie 字符串（至少包含 MUSIC_U=...）"
-                className="w-full p-2.5 rounded-control bg-canvas border border-hairline focus:border-strong focus:outline-none text-[12px] font-mono-num text-ink-primary placeholder:text-ink-muted resize-none"
+                className="w-full p-2.5 rounded-control bg-canvas border border-hairline focus:border-strong focus:outline-none text-body-sm font-mono-num text-ink-primary placeholder:text-ink-muted resize-none"
               />
               {cookieError && (
-                <p className="text-[12px] text-signal select-text">
+                <p className="text-body-sm text-signal select-text">
                   {cookieError}
                 </p>
               )}
@@ -253,7 +275,7 @@ export function LoginModal() {
                 type="button"
                 disabled={cookieSubmitting || !cookieInput.trim()}
                 onClick={() => void handleImportCookie()}
-                className="w-full h-9 rounded-control bg-ink-primary hover:opacity-90 disabled:opacity-35 text-ink-inverse text-[12.5px] font-semibold flex items-center justify-center gap-2 transition-opacity"
+                className="w-full h-9 rounded-control bg-ink-primary hover:opacity-90 disabled:opacity-35 text-ink-inverse text-body font-semibold flex items-center justify-center gap-2 transition-opacity"
               >
                 {cookieSubmitting && (
                   <Loader2 className="w-3.5 h-3.5 animate-spin" />

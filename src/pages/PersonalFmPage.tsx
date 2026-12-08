@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Heart,
-  Loader2,
   LogIn,
   Pause,
   Play,
@@ -11,6 +10,7 @@ import {
 } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 import { CoverImage } from "@/components/CoverImage";
+import { PersonalFmSkeleton } from "@/components/PageSkeletons";
 import { getErrorMessage, tauriApi } from "@/services/tauriApi";
 import { useAuthStore } from "@/stores/useAuthStore";
 import { useNavStore } from "@/stores/useNavStore";
@@ -20,14 +20,16 @@ import type { Track } from "@/types/music";
 import { qualityDisplayName } from "@/utils/format";
 
 export function PersonalFmPage() {
-  const { profile, likedIds, openLoginModal, toggleLikeTrack } = useAuthStore(
-    useShallow((s) => ({
-      profile: s.profile,
-      likedIds: s.likedIds,
-      openLoginModal: s.openLoginModal,
-      toggleLikeTrack: s.toggleLikeTrack,
-    }))
-  );
+  const { initialized, profile, likedIds, openLoginModal, toggleLikeTrack } =
+    useAuthStore(
+      useShallow((s) => ({
+        initialized: s.initialized,
+        profile: s.profile,
+        likedIds: s.likedIds,
+        openLoginModal: s.openLoginModal,
+        toggleLikeTrack: s.toggleLikeTrack,
+      }))
+    );
   const {
     currentTrackId,
     isPlaying,
@@ -70,6 +72,11 @@ export function PersonalFmPage() {
   const loadBatch = useCallback(
     async (autoPlayFirst = false) => {
       const myReqId = ++reqIdRef.current;
+      if (!initialized) {
+        setLoading(true);
+        setError(null);
+        return;
+      }
       if (!profile) {
         setBatch([]);
         setLoading(false);
@@ -107,7 +114,7 @@ export function PersonalFmPage() {
         }
       }
     },
-    [startFmPlayback, profile]
+    [initialized, startFmPlayback, profile]
   );
 
   useEffect(() => {
@@ -132,25 +139,29 @@ export function PersonalFmPage() {
     }
   }, [batch, currentTrackId]);
 
+  if (!initialized && !usingLiveFmQueue) {
+    return <PersonalFmSkeleton />;
+  }
+
   if (!profile) {
     return (
-      <div className="min-h-[calc(100vh-196px)] flex items-center justify-center">
+      <div className="min-h-[var(--page-min-h)] flex items-center justify-center">
         <div className="w-full max-w-[440px] p-8 rounded-cover bg-surface border border-hairline space-y-4">
-          <div className="flex items-center gap-2 font-mono-num text-[10.5px] tracking-[0.14em] uppercase text-ink-muted">
+          <div className="flex items-center gap-2 font-mono-num text-micro tracking-[0.14em] uppercase text-ink-muted">
             <span className="w-1.5 h-1.5 rounded-full bg-signal" />
             <span>PERSONAL FM · CHANNEL 02</span>
           </div>
           <h2 className="text-[26px] font-semibold tracking-[-0.03em] text-ink-primary leading-tight">
             登录以开启「私人 FM」
           </h2>
-          <p className="text-[13px] text-ink-secondary leading-relaxed">
+          <p className="text-body-md text-ink-secondary leading-relaxed">
             连接你的网易云音乐账号后，系统将根据你的听歌口味为你持续推送专属漫游频率。
           </p>
           <div className="pt-2">
             <button
               type="button"
               onClick={openLoginModal}
-              className="h-9 px-5 rounded-control bg-ink-primary hover:opacity-90 text-ink-inverse text-[12.5px] font-semibold inline-flex items-center gap-2 transition-opacity"
+              className="h-9 px-5 rounded-control bg-ink-primary hover:opacity-90 text-ink-inverse text-body font-semibold inline-flex items-center gap-2 transition-opacity"
             >
               <LogIn className="w-3.5 h-3.5" />
               <span>立即登录</span>
@@ -162,24 +173,19 @@ export function PersonalFmPage() {
   }
 
   if (!usingLiveFmQueue && loading) {
-    return (
-      <div className="h-64 flex items-center justify-center text-ink-secondary gap-2 text-[13px]">
-        <Loader2 className="w-4 h-4 animate-spin text-ink-primary" />
-        <span>正在调谐私人 FM 频率...</span>
-      </div>
-    );
+    return <PersonalFmSkeleton />;
   }
 
   if (!usingLiveFmQueue && (error || batch.length === 0)) {
     return (
       <div className="py-20 text-center space-y-3">
-        <p className="text-[13px] text-ink-secondary">
+        <p className="text-body-md text-ink-secondary">
           {error ? `加载失败：${error}` : "暂无可漫游曲目"}
         </p>
         <button
           type="button"
           onClick={() => void loadBatch(false)}
-          className="h-8 px-4 rounded-control border border-hairline hover:border-strong text-[12px] text-ink-primary inline-flex items-center gap-1.5 transition-colors"
+          className="h-8 px-4 rounded-control border border-hairline hover:border-strong text-body-sm text-ink-primary inline-flex items-center gap-1.5 transition-colors"
         >
           <RefreshCw className="w-3.5 h-3.5" />
           <span>重试</span>
@@ -244,10 +250,10 @@ export function PersonalFmPage() {
   };
 
   return (
-    <div className="min-h-[calc(100vh-196px)] flex flex-col justify-between gap-10">
+    <div className="min-h-[var(--page-min-h)] flex flex-col justify-between gap-10">
       {/* Top Frequency Strip */}
       <div className="flex items-center justify-between border-b border-hairline pb-4">
-        <div className="flex items-center gap-2.5 font-mono-num text-[11px] tracking-[0.14em] uppercase text-ink-secondary">
+        <div className="flex items-center gap-2.5 font-mono-num text-caption tracking-[0.14em] uppercase text-ink-secondary">
           <span
             className={`w-1.5 h-1.5 rounded-full bg-signal ${
               isCurrentFm && isPlaying ? "signal-pulse" : ""
@@ -258,10 +264,10 @@ export function PersonalFmPage() {
       </div>
 
       {/* Asymmetric Golden Stage — centered max-width container with viewport-scaled strict 1:1 cover */}
-      <div className="w-full max-w-[1120px] mx-auto flex flex-col md:flex-row items-center justify-center gap-10 lg:gap-16 py-2">
+      <div className="w-full max-w-[1340px] mx-auto flex flex-col md:flex-row items-center justify-center gap-10 lg:gap-16 2xl:gap-20 py-2">
         <div
           className="flex flex-col items-start shrink-0"
-          style={{ width: "clamp(240px, min(32vw, 46vh), 460px)" }}
+          style={{ width: "clamp(240px, min(32vw, 50vh), 540px)" }}
         >
           <div
             key={activeTrack.id}
@@ -274,7 +280,7 @@ export function PersonalFmPage() {
               className="absolute inset-0 w-full h-full object-cover"
             />
           </div>
-          <div className="mt-3 h-4 w-full flex items-center justify-between font-mono-num text-[10.5px] leading-4 text-ink-muted">
+          <div className="mt-3 h-4 w-full flex items-center justify-between font-mono-num text-micro leading-4 text-ink-muted">
             <span>
               {usingLiveFmQueue
                 ? `LIVE STREAM · ${String(currentIndex + 1).padStart(2, "0")}`
@@ -284,9 +290,9 @@ export function PersonalFmPage() {
           </div>
         </div>
 
-        <div className="flex-1 w-full max-w-[540px] min-w-0">
+        <div className="flex-1 w-full max-w-[580px] min-w-0">
           {/* Fixed-height typography slot keeps control buttons anchored at exact coordinates across tracks */}
-          <div className="h-[168px] lg:h-[184px] flex flex-col justify-end overflow-hidden">
+          <div className="h-[168px] lg:h-[188px] 2xl:h-[208px] flex flex-col justify-end overflow-hidden">
             <div className="h-5 leading-5 mb-2 min-w-0">
               {activeTrack.album.name ? (
                 <button
@@ -296,18 +302,18 @@ export function PersonalFmPage() {
                       navigate({ page: "album", id: activeTrack.album.id });
                     }
                   }}
-                  className="text-[12.5px] leading-5 text-ink-secondary hover:text-ink-primary transition-colors block truncate max-w-full"
+                  className="text-body leading-5 text-ink-secondary hover:text-ink-primary transition-colors block truncate max-w-full"
                 >
                   {activeTrack.album.name}
                 </button>
               ) : null}
             </div>
-            <h1 className="text-[34px] lg:text-[42px] font-semibold tracking-[-0.03em] leading-[1.16] text-ink-primary line-clamp-2">
+            <h1 className="text-[34px] lg:text-[42px] 2xl:text-[48px] font-semibold tracking-[-0.03em] leading-[1.15] text-ink-primary line-clamp-2">
               {activeTrack.name}
             </h1>
             <div className="mt-2.5 h-6 leading-6 text-[15px] text-ink-secondary truncate">
               {activeTrack.artists.map((artist, idx) => (
-                <span key={`${artist.id}-${idx}`}>
+                <span key={artist.id > 0 ? artist.id : `${artist.name}-${idx}`}>
                   {idx > 0 && " / "}
                   <button
                     type="button"
@@ -330,7 +336,7 @@ export function PersonalFmPage() {
             <button
               type="button"
               onClick={handlePlayToggle}
-              className="h-10 w-[124px] shrink-0 rounded-control bg-ink-primary hover:opacity-90 text-ink-inverse text-[13px] font-semibold inline-flex items-center justify-center gap-2 transition-opacity"
+              className="h-10 w-[124px] shrink-0 rounded-control bg-ink-primary hover:opacity-90 text-ink-inverse text-body-md font-semibold inline-flex items-center justify-center gap-2 transition-opacity"
             >
               {isCurrentFm && isPlaying ? (
                 <>
@@ -348,7 +354,7 @@ export function PersonalFmPage() {
             <button
               type="button"
               onClick={() => void toggleLikeTrack(activeTrack.id)}
-              className={`h-10 w-[96px] shrink-0 rounded-control border text-[12.5px] inline-flex items-center justify-center gap-2 transition-colors ${
+              className={`h-10 w-[96px] shrink-0 rounded-control border text-body inline-flex items-center justify-center gap-2 transition-colors ${
                 isLiked
                   ? "border-signal/60 text-signal bg-signal-soft"
                   : "border-hairline hover:border-strong text-ink-primary"
@@ -361,8 +367,8 @@ export function PersonalFmPage() {
             <button
               type="button"
               onClick={handleTrash}
-              title="不喜欢并移出私人 FM"
-              className="h-10 w-[96px] shrink-0 rounded-control border border-hairline hover:border-signal/60 hover:text-signal text-[12.5px] text-ink-secondary inline-flex items-center justify-center gap-2 transition-colors"
+              data-tooltip="不喜欢并移出私人 FM"
+              className="h-10 w-[96px] shrink-0 rounded-control border border-hairline hover:border-signal/60 hover:text-signal text-body text-ink-secondary inline-flex items-center justify-center gap-2 transition-colors"
             >
               <ThumbsDown className="w-3.5 h-3.5 shrink-0" />
               <span>不喜欢</span>
@@ -371,7 +377,7 @@ export function PersonalFmPage() {
             <button
               type="button"
               onClick={handleNext}
-              className="h-10 w-[96px] shrink-0 rounded-control border border-hairline hover:border-strong text-[12.5px] text-ink-primary inline-flex items-center justify-center gap-2 transition-colors"
+              className="h-10 w-[96px] shrink-0 rounded-control border border-hairline hover:border-strong text-body text-ink-primary inline-flex items-center justify-center gap-2 transition-colors"
             >
               <span>下一首</span>
               <SkipForward className="w-3.5 h-3.5 fill-current shrink-0" />
@@ -381,8 +387,8 @@ export function PersonalFmPage() {
       </div>
 
       {/* Upcoming FM Strip — strictly single row of 4 upcoming tracks (excluding current) */}
-      <div className="border-t border-hairline pt-5">
-        <div className="font-mono-num text-[10px] tracking-[0.14em] uppercase text-ink-muted mb-3">
+      <div className="w-full max-w-[1340px] mx-auto border-t border-hairline pt-5">
+        <div className="font-mono-num text-2xs tracking-[0.14em] uppercase text-ink-muted mb-3">
           UPCOMING IN THIS FREQUENCY
         </div>
         <div className="grid grid-cols-4 gap-3 min-h-[54px]">
@@ -410,10 +416,10 @@ export function PersonalFmPage() {
                 />
               </div>
               <div className="min-w-0 flex-1">
-                <div className="text-[12px] font-medium text-ink-primary truncate">
+                <div className="text-body-sm font-medium text-ink-primary truncate">
                   {t.name}
                 </div>
-                <div className="text-[10.5px] text-ink-secondary truncate">
+                <div className="text-micro text-ink-secondary truncate">
                   {t.artists.map((a) => a.name).join(" / ")}
                 </div>
               </div>

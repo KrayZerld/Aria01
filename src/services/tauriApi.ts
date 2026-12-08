@@ -8,7 +8,11 @@ import type {
   BackendErrorCode,
   BackendErrorPayload,
   CacheStats,
+  HibernateSnapshot,
+  LivePlaybackState,
   LyricLine,
+  McpBridgeStatus,
+  McpCommandAck,
   PlaybackSnapshot,
   PlaylistDetail,
   PlaylistSummary,
@@ -17,6 +21,7 @@ import type {
   SearchResult,
   Track,
   UserProfile,
+  WakeupPayload,
   WebLoginCheckResult,
 } from "@/types/music";
 
@@ -85,12 +90,35 @@ function getAriaOrigin(): string {
   return detectIsWindows() ? "http://aria.localhost" : "aria://localhost";
 }
 
+const COVER_SIZE_BUCKETS = [96, 160, 240, 360, 480, 640, 900, 1200] as const;
+
+export function resolveCoverRequestSize(
+  logicalSize?: number,
+  dpr?: number
+): number | undefined {
+  if (!logicalSize || !Number.isFinite(logicalSize) || logicalSize <= 0) {
+    return undefined;
+  }
+  const rawDpr =
+    dpr ?? (typeof window !== "undefined" ? window.devicePixelRatio : 1);
+  const clampedDpr = Math.min(
+    2.5,
+    Math.max(1, Number.isFinite(rawDpr) ? rawDpr : 1)
+  );
+  const targetPx = Math.ceil(logicalSize * clampedDpr);
+  for (const bucket of COVER_SIZE_BUCKETS) {
+    if (bucket >= targetPx) return bucket;
+  }
+  return COVER_SIZE_BUCKETS[COVER_SIZE_BUCKETS.length - 1];
+}
+
 export function getCoverProxyUrl(rawUrl: string, size?: number): string {
   if (!rawUrl) return "";
   let target = rawUrl;
-  if (size && !target.includes("param=")) {
+  const resolvedSize = resolveCoverRequestSize(size);
+  if (resolvedSize && !target.includes("param=")) {
     const sep = target.includes("?") ? "&" : "?";
-    target = `${target}${sep}param=${size}y${size}`;
+    target = `${target}${sep}param=${resolvedSize}y${resolvedSize}`;
   }
   return `${getAriaOrigin()}/cover?url=${encodeURIComponent(target)}`;
 }
@@ -163,7 +191,7 @@ export const tauriApi = {
   neteaseLyric: (trackId: number) =>
     invokeTyped<LyricLine[]>("netease_lyric", { trackId }),
 
-  // Audio, Cache, Settings, Session & System Media
+  // Audio, Cache, Settings, Session & Hibernate Lifecycle
   audioResolve: (track: Track, quality?: QualityLevel) =>
     invokeTyped<ResolvedAudio>("audio_resolve", { track, quality }),
   cacheGetStats: () => invokeTyped<CacheStats>("cache_get_stats"),
@@ -175,13 +203,19 @@ export const tauriApi = {
   sessionLoad: () => invokeTyped<PlaybackSnapshot>("session_load"),
   sessionSave: (snapshot: PlaybackSnapshot) =>
     invokeTyped<void>("session_save", { snapshot }),
-  mediaSyncMetadata: (input: {
-    title: string;
-    artist: string;
-    album: string;
-    coverUrl?: string;
-    durationMs?: number;
-  }) => invokeTyped<void>("media_sync_metadata", { input }),
-  mediaSyncPlayback: (input: { playing: boolean; positionMs: number }) =>
-    invokeTyped<void>("media_sync_playback", { input }),
+  playbackReportState: (playing: boolean) =>
+    invokeTyped<void>("playback_report_state", { playing }),
+  sessionSaveHibernate: (snapshot: HibernateSnapshot) =>
+    invokeTyped<void>("session_save_hibernate", { snapshot }),
+  sessionConsumeWakeup: () =>
+    invokeTyped<WakeupPayload>("session_consume_wakeup"),
+  appMainReady: () => invokeTyped<void>("app_main_ready"),
+
+  // Local MCP Bridge
+  mcpGetStatus: () => invokeTyped<McpBridgeStatus>("mcp_get_status"),
+  mcpRotateToken: () => invokeTyped<McpBridgeStatus>("mcp_rotate_token"),
+  mcpSyncLiveState: (liveState: LivePlaybackState) =>
+    invokeTyped<void>("mcp_sync_live_state", { liveState }),
+  mcpCommandAck: (ack: McpCommandAck) =>
+    invokeTyped<void>("mcp_command_ack", { ack }),
 };

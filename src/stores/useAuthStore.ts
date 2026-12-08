@@ -10,13 +10,16 @@ interface AuthState {
   subscribedAlbums: AlbumSummary[];
   subscribedAlbumIds: Set<number>;
   albumsLoaded: boolean;
+  albumsAttempted: boolean;
   albumsLoading: boolean;
+  albumsError: string | null;
   likedIds: Set<number>;
   likedPlaylistId: number | null;
   loginModalOpen: boolean;
   openLoginModal: () => void;
   closeLoginModal: () => void;
-  bootstrap: () => Promise<void>;
+  hydrateCachedProfile: (profile: UserProfile) => void;
+  bootstrap: (forceRefresh?: boolean) => Promise<void>;
   refreshLibrary: (uid?: number) => Promise<void>;
   refreshSubscribedAlbums: () => Promise<void>;
   setAuthenticated: (
@@ -24,6 +27,7 @@ interface AuthState {
     persistWarning?: string | null
   ) => Promise<void>;
   logout: () => Promise<void>;
+  syncLikedTrackState: (trackId: number, liked: boolean) => void;
   toggleLikeTrack: (trackId: number) => Promise<void>;
   toggleSubscribePlaylist: (
     playlistId: number,
@@ -42,11 +46,15 @@ const notify = (msg: string) => {
 let bootstrapPromise: Promise<void> | null = null;
 let authSessionSeq = 0;
 const inFlightLikeIds = new Set<number>();
+const inFlightSubscribePlaylistIds = new Set<number>();
+const inFlightSubscribeAlbumIds = new Set<number>();
 
 export function resetAuthInternalsForTest(): void {
   bootstrapPromise = null;
   authSessionSeq = 0;
   inFlightLikeIds.clear();
+  inFlightSubscribePlaylistIds.clear();
+  inFlightSubscribeAlbumIds.clear();
 }
 
 export const useAuthStore = create<AuthState>((set, get) => ({
@@ -56,7 +64,9 @@ export const useAuthStore = create<AuthState>((set, get) => ({
   subscribedAlbums: [],
   subscribedAlbumIds: new Set<number>(),
   albumsLoaded: false,
+  albumsAttempted: false,
   albumsLoading: false,
+  albumsError: null,
   likedIds: new Set<number>(),
   likedPlaylistId: null,
   loginModalOpen: false,
@@ -64,26 +74,57 @@ export const useAuthStore = create<AuthState>((set, get) => ({
   openLoginModal: () => set({ loginModalOpen: true }),
   closeLoginModal: () => set({ loginModalOpen: false }),
 
-  bootstrap: async () => {
-    if (get().initialized) return;
+  hydrateCachedProfile: (profile) => {
+    const state = get();
+    if (!state.initialized && !state.profile) {
+      set({ profile, initialized: true });
+    }
+  },
+
+  bootstrap: async (forceRefresh = false) => {
+    if (!forceRefresh && get().initialized) return;
     if (bootstrapPromise) return bootstrapPromise;
 
-    bootstrapPromise = (async () => {
+    const mySeq = authSessionSeq;
+    let currentPromise: Promise<void> | null = null;
+    currentPromise = (async () => {
       try {
         const profile = await tauriApi.authGetAccount();
-        set({ profile, initialized: true });
+        if (authSessionSeq !== mySeq) return;
         if (profile) {
+          set({ profile, initialized: true });
           await get().refreshLibrary(profile.userId);
+        } else {
+          set({
+            profile: null,
+            initialized: true,
+            playlists: [],
+            subscribedAlbums: [],
+            subscribedAlbumIds: new Set<number>(),
+            albumsLoaded: false,
+            albumsAttempted: false,
+            albumsLoading: false,
+            albumsError: null,
+            likedIds: new Set<number>(),
+            likedPlaylistId: null,
+          });
         }
       } catch (err) {
         console.warn("Auth bootstrap failed:", err);
-        set({ profile: null, initialized: true });
+        if (authSessionSeq !== mySeq) return;
+        set((state) => ({
+          profile: state.profile,
+          initialized: true,
+        }));
       } finally {
-        bootstrapPromise = null;
+        if (bootstrapPromise === currentPromise) {
+          bootstrapPromise = null;
+        }
       }
     })();
 
-    return bootstrapPromise;
+    bootstrapPromise = currentPromise;
+    return currentPromise;
   },
 
   refreshLibrary: async (uid) => {
@@ -100,7 +141,6 @@ export const useAuthStore = create<AuthState>((set, get) => ({
           return null;
         }),
       ]);
-      // Drop stale library response if user logged out or switched accounts mid-flight
       if (authSessionSeq !== mySeq || get().profile?.userId !== targetUid) {
         return;
       }
@@ -115,6 +155,8 @@ export const useAuthStore = create<AuthState>((set, get) => ({
           ? new Set(albums.map((a) => a.id))
           : state.subscribedAlbumIds,
         albumsLoaded: albums !== null ? true : state.albumsLoaded,
+        albumsAttempted: albums !== null ? true : state.albumsAttempted,
+        albumsError: albums !== null ? null : state.albumsError,
         albumsLoading: false,
       }));
     } catch (err) {
@@ -130,7 +172,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     const targetUid = get().profile?.userId;
     if (!targetUid) return;
     const mySeq = authSessionSeq;
-    set({ albumsLoading: true });
+    set({ albumsLoading: true, albumsAttempted: true, albumsError: null });
     try {
       const albums = await tauriApi.neteaseUserAlbums();
       if (authSessionSeq !== mySeq || get().profile?.userId !== targetUid) {
@@ -140,21 +182,38 @@ export const useAuthStore = create<AuthState>((set, get) => ({
         subscribedAlbums: albums,
         subscribedAlbumIds: new Set(albums.map((a) => a.id)),
         albumsLoaded: true,
+        albumsAttempted: true,
         albumsLoading: false,
+        albumsError: null,
       });
     } catch (err) {
       if (authSessionSeq !== mySeq || get().profile?.userId !== targetUid) {
         return;
       }
-      set({ albumsLoading: false });
-      notify(`加载已收藏专辑失败：${getErrorMessage(err)}`);
+      const msg = getErrorMessage(err);
+      set({
+        albumsLoading: false,
+        albumsAttempted: true,
+        albumsError: msg,
+      });
+      notify(`加载已收藏专辑失败：${msg}`);
     }
   },
 
   setAuthenticated: async (profile, persistWarning) => {
     authSessionSeq += 1;
+    bootstrapPromise = null;
     inFlightLikeIds.clear();
-    set({ profile, loginModalOpen: false });
+    inFlightSubscribePlaylistIds.clear();
+    inFlightSubscribeAlbumIds.clear();
+    set({
+      initialized: true,
+      profile,
+      loginModalOpen: false,
+      albumsLoaded: false,
+      albumsAttempted: false,
+      albumsError: null,
+    });
     if (persistWarning) {
       notify(persistWarning);
     }
@@ -163,23 +222,40 @@ export const useAuthStore = create<AuthState>((set, get) => ({
 
   logout: async () => {
     authSessionSeq += 1;
+    bootstrapPromise = null;
     inFlightLikeIds.clear();
+    inFlightSubscribePlaylistIds.clear();
+    inFlightSubscribeAlbumIds.clear();
     try {
       await tauriApi.authLogout();
     } catch (err) {
       notify(`清除本地凭证失败：${getErrorMessage(err)}`);
     } finally {
       set({
+        initialized: true,
         profile: null,
         playlists: [],
         subscribedAlbums: [],
         subscribedAlbumIds: new Set<number>(),
         albumsLoaded: false,
+        albumsAttempted: false,
         albumsLoading: false,
+        albumsError: null,
         likedIds: new Set<number>(),
         likedPlaylistId: null,
       });
     }
+  },
+
+  syncLikedTrackState: (trackId, liked) => {
+    set((state) => {
+      const has = state.likedIds.has(trackId);
+      if (has === liked) return state;
+      const next = new Set(state.likedIds);
+      if (liked) next.add(trackId);
+      else next.delete(trackId);
+      return { likedIds: next };
+    });
   },
 
   toggleLikeTrack: async (trackId) => {
@@ -207,7 +283,6 @@ export const useAuthStore = create<AuthState>((set, get) => ({
       await tauriApi.neteaseLikeTrack(trackId, nextLiked, likedPlaylistId);
     } catch (err) {
       if (authSessionSeq !== mySeq) return;
-      // Revert only this trackId on top of the latest Set so concurrent likes aren't clobbered
       set((state) => {
         const reverted = new Set(state.likedIds);
         if (currentlyLiked) reverted.add(trackId);
@@ -226,15 +301,27 @@ export const useAuthStore = create<AuthState>((set, get) => ({
       set({ loginModalOpen: true });
       return currentlySubscribed;
     }
+    if (inFlightSubscribePlaylistIds.has(playlistId)) {
+      return currentlySubscribed;
+    }
 
+    const mySeq = authSessionSeq;
     const nextSubscribed = !currentlySubscribed;
+    inFlightSubscribePlaylistIds.add(playlistId);
     try {
       await tauriApi.neteaseSubscribePlaylist(playlistId, nextSubscribed);
+      if (authSessionSeq !== mySeq) return currentlySubscribed;
       await get().refreshLibrary(profile.userId);
-      return nextSubscribed;
+      return authSessionSeq === mySeq ? nextSubscribed : currentlySubscribed;
     } catch (err) {
-      notify(`${nextSubscribed ? "收藏歌单" : "取消收藏歌单"}失败：${getErrorMessage(err)}`);
+      if (authSessionSeq === mySeq) {
+        notify(
+          `${nextSubscribed ? "收藏歌单" : "取消收藏歌单"}失败：${getErrorMessage(err)}`
+        );
+      }
       return currentlySubscribed;
+    } finally {
+      inFlightSubscribePlaylistIds.delete(playlistId);
     }
   },
 
@@ -244,15 +331,27 @@ export const useAuthStore = create<AuthState>((set, get) => ({
       set({ loginModalOpen: true });
       return currentlySubscribed;
     }
+    if (inFlightSubscribeAlbumIds.has(albumId)) {
+      return currentlySubscribed;
+    }
 
+    const mySeq = authSessionSeq;
     const nextSubscribed = !currentlySubscribed;
+    inFlightSubscribeAlbumIds.add(albumId);
     try {
       await tauriApi.neteaseSubscribeAlbum(albumId, nextSubscribed);
+      if (authSessionSeq !== mySeq) return currentlySubscribed;
       await get().refreshSubscribedAlbums();
-      return nextSubscribed;
+      return authSessionSeq === mySeq ? nextSubscribed : currentlySubscribed;
     } catch (err) {
-      notify(`${nextSubscribed ? "收藏专辑" : "取消收藏专辑"}失败：${getErrorMessage(err)}`);
+      if (authSessionSeq === mySeq) {
+        notify(
+          `${nextSubscribed ? "收藏专辑" : "取消收藏专辑"}失败：${getErrorMessage(err)}`
+        );
+      }
       return currentlySubscribed;
+    } finally {
+      inFlightSubscribeAlbumIds.delete(albumId);
     }
   },
 }));

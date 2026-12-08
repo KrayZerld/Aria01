@@ -15,7 +15,7 @@ import { CoverImage } from "@/components/CoverImage";
 import { detectIsMacOS } from "@/services/tauriApi";
 import { useAuthStore } from "@/stores/useAuthStore";
 import { useNavStore } from "@/stores/useNavStore";
-import { usePlayerStore } from "@/stores/usePlayerStore";
+import { useOverlayStore } from "@/stores/useOverlayStore";
 import type { NavRoute } from "@/types/music";
 
 const PRIMARY_CHANNELS: {
@@ -48,7 +48,12 @@ export function Masthead() {
       openLoginModal: s.openLoginModal,
     }))
   );
-  const closeHero = usePlayerStore((s) => s.closeHero);
+  const { heroOpen, closeHero } = useOverlayStore(
+    useShallow((s) => ({
+      heroOpen: s.heroOpen,
+      closeHero: s.closeHero,
+    }))
+  );
 
   const [query, setQuery] = useState(
     current.page === "search" ? current.query : ""
@@ -236,7 +241,13 @@ export function Masthead() {
   };
 
   return (
-    <header className="relative z-40 h-[48px] shrink-0 flex items-center justify-between px-5 bg-surface border-b border-hairline select-none">
+    <header
+      className={`relative z-40 h-[var(--masthead-h)] shrink-0 flex items-center justify-between px-5 2xl:px-7 border-b select-none transition-colors duration-300 ${
+        heroOpen
+          ? "bg-darkroom border-white/[0.06]"
+          : "bg-surface border-hairline"
+      }`}
+    >
       {/* Left: Brand Index + History + 4 Editorial Channels (no drag-region wrapping interactive buttons) */}
       <div
         className="flex items-center gap-5 min-w-0 h-full shrink-0"
@@ -247,13 +258,15 @@ export function Masthead() {
           type="button"
           onClick={() => go({ page: "about" })}
           aria-label="关于 Aria01"
+          data-tooltip="关于 Aria01"
+          data-tooltip-side="bottom"
           className="relative h-full flex items-center gap-1.5 shrink-0 group"
         >
-          <span className="font-mono-num text-[12px] font-semibold tracking-[0.18em] text-ink-primary group-hover:opacity-85 transition-opacity">
+          <span className="font-mono-num text-body-sm font-semibold tracking-[0.18em] text-ink-primary group-hover:opacity-85 transition-opacity">
             ARIA
           </span>
-          <span className="font-mono-num text-[11px] text-ink-muted">/</span>
-          <span className="font-mono-num text-[12px] font-semibold tracking-[0.08em] text-signal">
+          <span className="font-mono-num text-caption text-ink-muted">/</span>
+          <span className="font-mono-num text-body-sm font-semibold tracking-[0.08em] text-signal">
             01
           </span>
           {current.page === "about" && (
@@ -268,6 +281,8 @@ export function Masthead() {
             onClick={handleNavBack}
             disabled={!canGoBack}
             aria-label="后退"
+            data-tooltip={canGoBack ? "后退" : undefined}
+            data-tooltip-side="bottom"
             className="w-6 h-6 flex items-center justify-center rounded-control text-ink-muted hover:text-ink-primary hover:bg-white/[0.05] disabled:opacity-25 disabled:hover:bg-transparent transition-colors"
           >
             <ChevronLeft className="w-3.5 h-3.5 stroke-[1.8]" />
@@ -277,6 +292,8 @@ export function Masthead() {
             onClick={handleNavForward}
             disabled={!canGoForward}
             aria-label="前进"
+            data-tooltip={canGoForward ? "前进" : undefined}
+            data-tooltip-side="bottom"
             className="w-6 h-6 flex items-center justify-center rounded-control text-ink-muted hover:text-ink-primary hover:bg-white/[0.05] disabled:opacity-25 disabled:hover:bg-transparent transition-colors"
           >
             <ChevronRight className="w-3.5 h-3.5 stroke-[1.8]" />
@@ -292,14 +309,14 @@ export function Masthead() {
                 key={ch.route.page}
                 type="button"
                 onClick={() => go(ch.route)}
-                className={`relative h-full px-2.5 flex items-center gap-1.5 font-mono-num text-[11px] tracking-[0.12em] uppercase whitespace-nowrap transition-colors ${
+                className={`relative h-full px-2.5 flex items-center gap-1.5 font-mono-num text-caption tracking-[0.12em] uppercase whitespace-nowrap transition-colors ${
                   active
                     ? "text-ink-primary font-semibold"
                     : "text-ink-secondary hover:text-ink-primary"
                 }`}
               >
                 <span
-                  className={`text-[10px] tracking-[0.06em] ${
+                  className={`text-2xs tracking-[0.06em] ${
                     active ? "text-ink-secondary" : "text-ink-muted"
                   }`}
                 >
@@ -325,7 +342,7 @@ export function Masthead() {
           <div
             className={`relative flex items-center h-[28px] rounded-control transition-all duration-200 ease-out overflow-hidden ${
               searchExpanded
-                ? "w-[232px] bg-elevated border border-strong"
+                ? "w-[180px] lg:w-[232px] bg-elevated border border-strong"
                 : "w-[30px] bg-transparent border border-transparent hover:bg-white/[0.05]"
             }`}
           >
@@ -333,6 +350,9 @@ export function Masthead() {
               type="button"
               onClick={handleExpandSearch}
               aria-label="搜索单曲、歌单或专辑"
+              data-tooltip="搜索"
+              data-tooltip-kbd={isMac ? "⌘K" : "Ctrl+K"}
+              data-tooltip-side="bottom"
               className="w-[30px] h-[28px] shrink-0 flex items-center justify-center text-ink-secondary hover:text-ink-primary transition-colors"
             >
               <Search className="w-3.5 h-3.5 stroke-[1.8]" />
@@ -346,7 +366,7 @@ export function Masthead() {
               onBlur={handleSearchBlur}
               placeholder="搜索单曲、歌单或专辑..."
               tabIndex={searchExpanded ? 0 : -1}
-              className={`h-full bg-transparent text-[12px] text-ink-primary placeholder:text-ink-muted focus:outline-none transition-opacity duration-150 ${
+              className={`h-full bg-transparent text-body-sm text-ink-primary placeholder:text-ink-muted focus:outline-none transition-opacity duration-150 ${
                 searchExpanded
                   ? "flex-1 pr-6 opacity-100"
                   : "w-0 opacity-0 pointer-events-none"
@@ -359,6 +379,8 @@ export function Masthead() {
                 onMouseDown={(e) => e.preventDefault()}
                 onClick={handleClearSearch}
                 aria-label="清空搜索"
+                data-tooltip="清空搜索"
+                data-tooltip-side="bottom"
                 className="absolute right-1.5 w-4 h-4 flex items-center justify-center rounded-control text-ink-muted hover:text-ink-primary transition-colors"
               >
                 <X className="w-3 h-3" />
@@ -372,6 +394,8 @@ export function Masthead() {
           type="button"
           onClick={handleAccountClick}
           aria-label={profile ? `${profile.nickname}（设置）` : "登录网易云音乐"}
+          data-tooltip={profile ? `${profile.nickname} · 设置` : "登录网易云音乐"}
+          data-tooltip-side="bottom"
           className={`w-[28px] h-[28px] rounded-cover border flex items-center justify-center overflow-hidden transition-colors ${
             current.page === "settings"
               ? "border-ink-primary"
@@ -397,6 +421,8 @@ export function Masthead() {
               type="button"
               onClick={handleMinimize}
               aria-label="最小化"
+              data-tooltip="最小化"
+              data-tooltip-side="bottom"
               className="w-7 h-7 flex items-center justify-center rounded-control text-ink-muted hover:text-ink-primary hover:bg-white/[0.05] transition-colors"
             >
               <Minus className="w-3.5 h-3.5 stroke-[1.75]" />
@@ -405,6 +431,8 @@ export function Masthead() {
               type="button"
               onClick={() => void handleToggleMaximize()}
               aria-label={maximized ? "还原" : "最大化"}
+              data-tooltip={maximized ? "还原窗口" : "最大化"}
+              data-tooltip-side="bottom"
               className="w-7 h-7 flex items-center justify-center rounded-control text-ink-muted hover:text-ink-primary hover:bg-white/[0.05] transition-colors"
             >
               {maximized ? (
@@ -417,6 +445,8 @@ export function Masthead() {
               type="button"
               onClick={handleClose}
               aria-label="关闭"
+              data-tooltip="关闭"
+              data-tooltip-side="bottom"
               className="w-7 h-7 flex items-center justify-center rounded-control text-ink-muted hover:text-white hover:bg-signal transition-colors"
             >
               <X className="w-3.5 h-3.5 stroke-[1.75]" />

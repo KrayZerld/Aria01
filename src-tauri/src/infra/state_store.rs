@@ -1,3 +1,4 @@
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::PathBuf;
@@ -28,6 +29,10 @@ pub struct AppSettings {
     pub audio_cache_limit_mb: u64,
     #[serde(default = "default_cover_cache_mb")]
     pub cover_cache_limit_mb: u64,
+    #[serde(default)]
+    pub mcp_bridge_enabled: bool,
+    #[serde(default = "default_ui_scale")]
+    pub ui_scale: f64,
 }
 
 fn default_minimize_to_tray() -> bool {
@@ -46,6 +51,23 @@ fn default_cover_cache_mb() -> u64 {
     200
 }
 
+fn default_ui_scale() -> f64 {
+    1.0
+}
+
+pub fn sanitize_ui_scale(scale: f64) -> f64 {
+    if !scale.is_finite() {
+        return 1.0;
+    }
+    if scale >= 1.15 {
+        1.2
+    } else if scale >= 1.05 {
+        1.1
+    } else {
+        1.0
+    }
+}
+
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
@@ -56,6 +78,8 @@ impl Default for AppSettings {
             eq_preset: default_eq_preset(),
             audio_cache_limit_mb: default_audio_cache_mb(),
             cover_cache_limit_mb: default_cover_cache_mb(),
+            mcp_bridge_enabled: false,
+            ui_scale: default_ui_scale(),
         }
     }
 }
@@ -70,6 +94,15 @@ pub struct WindowGeometry {
     pub maximized: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DjPickMeta {
+    pub reason: String,
+    pub picked_at: u64,
+    #[serde(default)]
+    pub source: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PlaybackSnapshot {
@@ -79,6 +112,8 @@ pub struct PlaybackSnapshot {
     pub muted: bool,
     pub play_mode: String,
     pub show_lyrics: bool,
+    #[serde(default)]
+    pub dj_picks: HashMap<String, DjPickMeta>,
 }
 
 impl Default for PlaybackSnapshot {
@@ -90,6 +125,7 @@ impl Default for PlaybackSnapshot {
             muted: false,
             play_mode: "sequence".to_string(),
             show_lyrics: true,
+            dj_picks: HashMap::new(),
         }
     }
 }
@@ -151,11 +187,9 @@ impl StateStore {
     }
 
     pub fn save_settings(&self, settings: AppSettings) -> Result<(), String> {
-        {
-            let mut guard = self.state.lock().map_err(|_| "state lock poisoned")?;
-            guard.settings = settings;
-        }
-        self.flush()
+        self.update_and_flush(|state| {
+            state.settings = settings;
+        })
     }
 
     pub fn get_window_geometry(&self) -> Option<WindowGeometry> {
@@ -163,10 +197,9 @@ impl StateStore {
     }
 
     pub fn save_window_geometry(&self, geom: WindowGeometry) {
-        if let Ok(mut guard) = self.state.lock() {
-            guard.window = Some(geom);
-        }
-        if let Err(err) = self.flush() {
+        if let Err(err) = self.update_and_flush(|state| {
+            state.window = Some(geom);
+        }) {
             tracing::warn!("Failed persisting window geometry: {err}");
         }
     }
@@ -179,21 +212,33 @@ impl StateStore {
     }
 
     pub fn save_playback_snapshot(&self, mut snapshot: PlaybackSnapshot) -> Result<(), String> {
+        sanitize_playback_snapshot(&mut snapshot);
         clamp_playback_snapshot(&mut snapshot, MAX_PERSISTED_QUEUE);
-        {
-            let mut guard = self.state.lock().map_err(|_| "state lock poisoned")?;
-            guard.playback = snapshot;
-        }
-        self.flush()
+        self.update_and_flush(|state| {
+            state.playback = snapshot;
+        })
     }
 
-    fn flush(&self) -> Result<(), String> {
-        // Serialize disk writes so concurrent flush() calls never clobber the temp file or out-of-order overwrite state
+    /// Atomically persists the mutated state to disk BEFORE committing it to memory,
+    /// so any disk/IO failure never leaves runtime memory diverged from persisted state.
+    fn update_and_flush<F>(&self, mutate: F) -> Result<(), String>
+    where
+        F: FnOnce(&mut PersistedState),
+    {
         let _io_guard = self.io_lock.lock().map_err(|_| "state io lock poisoned")?;
-        let json = {
+        let mut candidate = {
             let guard = self.state.lock().map_err(|_| "state lock poisoned")?;
-            serde_json::to_string_pretty(&*guard).map_err(|e| e.to_string())?
+            guard.clone()
         };
+        mutate(&mut candidate);
+        let json = serde_json::to_string_pretty(&candidate).map_err(|e| e.to_string())?;
+        self.write_json_atomic(&json)?;
+        let mut guard = self.state.lock().map_err(|_| "state lock poisoned")?;
+        *guard = candidate;
+        Ok(())
+    }
+
+    fn write_json_atomic(&self, json: &str) -> Result<(), String> {
         let seq = FLUSH_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp = self
             .path
@@ -214,11 +259,29 @@ impl StateStore {
     }
 }
 
+/// Normalizes volume and play_mode fields before persisting to disk.
+pub fn sanitize_playback_snapshot(snapshot: &mut PlaybackSnapshot) {
+    if !snapshot.volume.is_finite() {
+        snapshot.volume = 0.78;
+    } else {
+        snapshot.volume = snapshot.volume.clamp(0.0, 1.0);
+    }
+    snapshot.play_mode = match snapshot.play_mode.as_str() {
+        "sequence" | "loopOne" | "shuffle" => snapshot.play_mode.clone(),
+        _ => "sequence".to_string(),
+    };
+    for meta in snapshot.dj_picks.values_mut() {
+        meta.reason = meta.reason.trim().chars().take(200).collect();
+        meta.source = meta.source.trim().chars().take(40).collect();
+    }
+}
+
 /// Keeps at most `max_len` items in the persisted queue while preserving `current_index` within bounds.
 pub fn clamp_playback_snapshot(snapshot: &mut PlaybackSnapshot, max_len: usize) {
     let total = snapshot.queue.len();
     if total == 0 {
         snapshot.current_index = -1;
+        snapshot.dj_picks.clear();
         return;
     }
 
@@ -238,16 +301,18 @@ pub fn clamp_playback_snapshot(snapshot: &mut PlaybackSnapshot, max_len: usize) 
         };
         let end = start + max_len;
         snapshot.queue = snapshot.queue[start..end].to_vec();
-        snapshot.current_index = if snapshot.current_index >= 0
-            && (snapshot.current_index as usize) < total
-        {
-            (cur - start) as i32
-        } else {
-            -1
-        };
+        snapshot.current_index =
+            if snapshot.current_index >= 0 && (snapshot.current_index as usize) < total {
+                (cur - start) as i32
+            } else {
+                -1
+            };
     } else if snapshot.current_index < 0 || (snapshot.current_index as usize) >= total {
         snapshot.current_index = -1;
     }
+
+    let valid_ids: HashSet<String> = snapshot.queue.iter().map(|t| t.id.to_string()).collect();
+    snapshot.dj_picks.retain(|k, _| valid_ids.contains(k));
 }
 
 #[cfg(test)]
@@ -286,6 +351,40 @@ mod tests {
         assert_eq!(snap.queue.len(), 300);
         assert!(snap.current_index >= 0 && (snap.current_index as usize) < 300);
         assert_eq!(snap.queue[snap.current_index as usize].id, 380);
+    }
+
+    #[test]
+    fn clamp_prunes_stale_dj_picks_outside_queue() {
+        let mut dj_picks = HashMap::new();
+        dj_picks.insert(
+            "1".to_string(),
+            DjPickMeta {
+                reason: "  深夜氛围  ".into(),
+                picked_at: 1000,
+                source: "auto-dj".into(),
+            },
+        );
+        dj_picks.insert(
+            "999".to_string(),
+            DjPickMeta {
+                reason: "stale".into(),
+                picked_at: 1000,
+                source: "dj".into(),
+            },
+        );
+        let mut snap = PlaybackSnapshot {
+            queue: vec![make_track(1), make_track(2)],
+            current_index: 0,
+            dj_picks,
+            ..Default::default()
+        };
+
+        sanitize_playback_snapshot(&mut snap);
+        clamp_playback_snapshot(&mut snap, 300);
+
+        assert_eq!(snap.dj_picks.len(), 1);
+        assert_eq!(snap.dj_picks["1"].reason, "深夜氛围");
+        assert!(!snap.dj_picks.contains_key("999"));
     }
 
     #[test]
@@ -333,5 +432,81 @@ mod tests {
         assert!(parsed.minimize_to_tray);
         assert_eq!(parsed.eq_preset, "flat");
         assert_eq!(parsed.audio_cache_limit_mb, 2048);
+    }
+
+    #[test]
+    fn failed_disk_flush_never_pollutes_in_memory_state() {
+        let dir = std::env::temp_dir().join(format!(
+            "aria01_state_fail_{}_{}",
+            std::process::id(),
+            FLUSH_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let store = StateStore::load(dir.clone());
+        let initial = AppSettings {
+            audio_cache_limit_mb: 768,
+            skip_trial_tracks: false,
+            ..Default::default()
+        };
+        store.save_settings(initial.clone()).unwrap();
+
+        // Remove parent directory so creating temp file fails deterministically
+        fs::remove_dir_all(&dir).unwrap();
+
+        let bad_update = AppSettings {
+            audio_cache_limit_mb: 4096,
+            skip_trial_tracks: true,
+            ..Default::default()
+        };
+        assert!(store.save_settings(bad_update).is_err());
+
+        // In-memory state must remain untouched when persistence fails
+        let after = store.get_settings();
+        assert_eq!(after.audio_cache_limit_mb, 768);
+        assert!(!after.skip_trial_tracks);
+    }
+
+    #[test]
+    fn save_playback_snapshot_sanitizes_invalid_volume_and_play_mode() {
+        let dir = std::env::temp_dir().join(format!(
+            "aria01_state_sanitize_{}_{}",
+            std::process::id(),
+            FLUSH_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let store = StateStore::load(dir.clone());
+
+        store
+            .save_playback_snapshot(PlaybackSnapshot {
+                volume: f32::NAN,
+                play_mode: "invalid_mode".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let reloaded = StateStore::load(dir.clone()).get_playback_snapshot();
+        assert!((reloaded.volume - 0.78).abs() < f32::EPSILON);
+        assert_eq!(reloaded.play_mode, "sequence");
+
+        store
+            .save_playback_snapshot(PlaybackSnapshot {
+                volume: 2.5,
+                play_mode: "shuffle".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let clamped = store.get_playback_snapshot();
+        assert!((clamped.volume - 1.0).abs() < f32::EPSILON);
+        assert_eq!(clamped.play_mode, "shuffle");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sanitize_ui_scale_snaps_to_allowed_presets() {
+        assert_eq!(sanitize_ui_scale(f64::NAN), 1.0);
+        assert_eq!(sanitize_ui_scale(0.5), 1.0);
+        assert_eq!(sanitize_ui_scale(1.0), 1.0);
+        assert_eq!(sanitize_ui_scale(1.08), 1.1);
+        assert_eq!(sanitize_ui_scale(1.1), 1.1);
+        assert_eq!(sanitize_ui_scale(1.18), 1.2);
+        assert_eq!(sanitize_ui_scale(2.5), 1.2);
     }
 }

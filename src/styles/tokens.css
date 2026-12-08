@@ -2,6 +2,8 @@
   /* Obsidian Darkroom × Swiss Editorial Gallery */
   --bg-canvas: #09090b;
   --bg-canvas-rgb: 9 9 11;
+  --bg-darkroom: #070709;
+  --bg-darkroom-rgb: 7 7 9;
   --bg-surface: #111113;
   --bg-surface-rgb: 17 17 19;
   --bg-elevated: #17171a;
@@ -32,4 +34,9 @@
   /* Sharp Gallery Precision Radii */
   --radius-cover: 2px;
   --radius-control: 3px;
+
+  /* Architectural Shell Dimensions */
+  --masthead-h: 48px;
+  --console-h: 68px;
+  --page-min-h: calc(100vh - var(--masthead-h) - var(--console-h) - 80px);
 }

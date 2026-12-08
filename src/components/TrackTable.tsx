@@ -7,6 +7,7 @@ import { useNavStore } from "@/stores/useNavStore";
 import { usePlayerStore } from "@/stores/usePlayerStore";
 import type { QualityLevel, Track } from "@/types/music";
 import { formatDurationMs } from "@/utils/format";
+import { computeVirtualWindow } from "@/utils/virtualWindow";
 
 const ROW_HEIGHT = 56;
 const VIRTUALIZE_THRESHOLD = 80;
@@ -86,15 +87,19 @@ export function TrackTable({
       const scrollRect = scrollEl.getBoundingClientRect();
       const listRect = listEl.getBoundingClientRect();
       const visibleTop = Math.max(0, scrollRect.top - listRect.top);
-      const visibleBottom = visibleTop + scrollRect.height;
 
-      const start = Math.max(0, Math.floor(visibleTop / ROW_HEIGHT) - OVERSCAN);
-      const end = Math.min(
-        tracks.length,
-        Math.ceil(visibleBottom / ROW_HEIGHT) + OVERSCAN
-      );
+      const win = computeVirtualWindow({
+        itemCount: tracks.length,
+        rowHeight: ROW_HEIGHT,
+        overscan: OVERSCAN,
+        visibleTop,
+        viewportHeight: scrollRect.height,
+        threshold: VIRTUALIZE_THRESHOLD,
+      });
       setWindowRange((prev) =>
-        prev[0] === start && prev[1] === end ? prev : [start, end]
+        prev[0] === win.startIndex && prev[1] === win.endIndex
+          ? prev
+          : [win.startIndex, win.endIndex]
       );
     };
 
@@ -115,11 +120,11 @@ export function TrackTable({
       scrollEl.removeEventListener("scroll", scheduleCompute);
       window.removeEventListener("resize", scheduleCompute);
     };
-  }, [shouldVirtualize, tracks.length]);
+  }, [shouldVirtualize, tracks]);
 
   if (tracks.length === 0) {
     return (
-      <div className="py-16 text-center text-[13px] text-ink-muted">
+      <div className="py-16 text-center text-body-md text-ink-muted">
         {emptyText}
       </div>
     );
@@ -139,7 +144,7 @@ export function TrackTable({
   return (
     <div className="w-full">
       {/* Swiss Grid Sticky Header */}
-      <div className="sticky top-0 z-10 grid grid-cols-[44px_minmax(0,1.5fr)_minmax(0,1fr)_64px_136px] items-center h-9 px-3 bg-canvas/95 backdrop-blur-sm border-b border-hairline text-[11px] font-medium tracking-[0.06em] text-ink-muted select-none">
+      <div className="sticky top-0 z-10 grid grid-cols-[44px_minmax(0,1.5fr)_minmax(0,1fr)_64px_136px] xl:grid-cols-[48px_minmax(0,1.65fr)_minmax(0,1fr)_76px_152px] items-center h-9 px-3 bg-canvas/95 backdrop-blur-sm border-b border-hairline text-caption font-medium tracking-[0.06em] text-ink-muted select-none">
         <div className="text-center font-mono-num">#</div>
         <div className="pr-4">曲目</div>
         <div className="pr-4">专辑</div>
@@ -170,7 +175,7 @@ export function TrackTable({
             <div
               key={`${track.id}-${idx}`}
               onClick={handleRowClick}
-              className={`group relative grid grid-cols-[44px_minmax(0,1.5fr)_minmax(0,1fr)_64px_136px] items-center h-[56px] px-3 transition-colors ${
+              className={`group relative grid grid-cols-[44px_minmax(0,1.5fr)_minmax(0,1fr)_64px_136px] xl:grid-cols-[48px_minmax(0,1.65fr)_minmax(0,1fr)_76px_152px] items-center h-[56px] px-3 transition-colors ${
                 !track.playable
                   ? "opacity-35 cursor-not-allowed"
                   : isCurrent
@@ -200,13 +205,13 @@ export function TrackTable({
                   </>
                 ) : (
                   <>
-                    <span className="font-mono-num text-[11.5px] text-ink-muted group-hover:hidden">
+                    <span className="font-mono-num text-label text-ink-muted group-hover:hidden">
                       {String(idx + 1).padStart(2, "0")}
                     </span>
                     {track.playable ? (
                       <Play className="w-3.5 h-3.5 text-ink-primary fill-current hidden group-hover:block" />
                     ) : (
-                      <span className="font-mono-num text-[11.5px] text-ink-muted hidden group-hover:inline">
+                      <span className="font-mono-num text-label text-ink-muted hidden group-hover:inline">
                         --
                       </span>
                     )}
@@ -227,7 +232,7 @@ export function TrackTable({
                 <div className="min-w-0 flex-1">
                   <div className="flex items-center gap-1.5 min-w-0">
                     <span
-                      className={`text-[13.5px] truncate ${
+                      className={`text-title-sm truncate ${
                         isCurrent
                           ? "text-ink-primary font-medium"
                           : track.playable
@@ -243,9 +248,11 @@ export function TrackTable({
                       </span>
                     )}
                   </div>
-                  <div className="text-[12px] text-ink-secondary truncate leading-tight mt-0.5">
+                  <div className="text-body-sm text-ink-secondary truncate leading-tight mt-0.5">
                     {track.artists.map((artist, aIdx) => (
-                      <span key={`${artist.id}-${aIdx}`}>
+                      <span
+                        key={artist.id > 0 ? artist.id : `${artist.name}-${aIdx}`}
+                      >
                         {aIdx > 0 && " / "}
                         <button
                           type="button"
@@ -275,7 +282,7 @@ export function TrackTable({
                       navigate({ page: "album", id: track.album.id });
                     }
                   }}
-                  className="text-[12.5px] text-ink-secondary hover:text-ink-primary truncate max-w-full block text-left transition-colors"
+                  className="text-body text-ink-secondary hover:text-ink-primary truncate max-w-full block text-left transition-colors"
                 >
                   {track.album.name || "—"}
                 </button>
@@ -285,7 +292,7 @@ export function TrackTable({
               <div className="flex items-center justify-center select-none">
                 {spec.highRes ? (
                   <span
-                    className={`px-1.5 py-0.5 rounded-cover border font-mono-num text-[10px] leading-none tracking-[0.06em] transition-colors ${
+                    className={`px-1.5 py-0.5 rounded-cover border font-mono-num text-2xs leading-none tracking-[0.06em] transition-colors ${
                       isCurrent
                         ? "border-strong text-ink-primary"
                         : "border-hairline text-ink-muted group-hover:text-ink-secondary"
@@ -294,7 +301,7 @@ export function TrackTable({
                     {spec.label}
                   </span>
                 ) : (
-                  <span className="font-mono-num text-[10px] text-ink-muted/70">
+                  <span className="font-mono-num text-2xs text-ink-muted/70">
                     {spec.label}
                   </span>
                 )}
@@ -310,7 +317,7 @@ export function TrackTable({
                         e.stopPropagation();
                         insertNextInQueue(track);
                       }}
-                      title="下一首播放"
+                      data-tooltip="下一首播放"
                       aria-label="下一首播放"
                       className="text-ink-muted opacity-0 group-hover:opacity-100 hover:text-ink-primary transition-opacity"
                     >
@@ -322,7 +329,7 @@ export function TrackTable({
                         e.stopPropagation();
                         appendToQueue(track);
                       }}
-                      title="加入播放队列"
+                      data-tooltip="加入播放队列"
                       aria-label="加入播放队列"
                       className="text-ink-muted opacity-0 group-hover:opacity-100 hover:text-ink-primary transition-opacity"
                     >
@@ -336,6 +343,7 @@ export function TrackTable({
                     e.stopPropagation();
                     void toggleLikeTrack(track.id);
                   }}
+                  data-tooltip={isLiked ? "取消喜欢" : "喜欢"}
                   aria-label={isLiked ? "取消喜欢" : "喜欢"}
                   className={`transition-colors ${
                     isLiked
@@ -347,7 +355,7 @@ export function TrackTable({
                     className={`w-3.5 h-3.5 ${isLiked ? "fill-current" : ""}`}
                   />
                 </button>
-                <span className="font-mono-num text-[11.5px] text-ink-secondary w-[40px] text-right">
+                <span className="font-mono-num text-label text-ink-secondary w-[40px] text-right">
                   {formatDurationMs(track.durationMs)}
                 </span>
               </div>

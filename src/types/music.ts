@@ -69,6 +69,7 @@ export interface PlaylistDetail {
   trackCount: number;
   subscribed: boolean;
   tracks: Track[];
+  partial?: boolean;
 }
 
 export interface AlbumSummary {
@@ -153,6 +154,8 @@ export interface CacheStats {
   audioLimitMb: number;
 }
 
+export type UiScale = 1 | 1.1 | 1.2;
+
 export interface AppSettings {
   preferredQuality: QualityLevel;
   skipTrialTracks: boolean;
@@ -161,6 +164,52 @@ export interface AppSettings {
   eqPreset: EqPreset;
   audioCacheLimitMb: number;
   coverCacheLimitMb: number;
+  mcpBridgeEnabled: boolean;
+  uiScale: UiScale;
+}
+
+export interface DjPickMeta {
+  reason: string;
+  pickedAt: number;
+  source?: string;
+}
+
+export interface McpBridgeStatus {
+  enabled: boolean;
+  running: boolean;
+  port: number | null;
+  runtimeFile: string;
+}
+
+export interface LivePlaybackState {
+  isPlaying: boolean;
+  isFmMode: boolean;
+  playMode: PlayMode;
+  volume: number;
+  muted: boolean;
+  eqPreset: EqPreset;
+  currentIndex: number;
+  currentTimeSec: number;
+  durationSec: number;
+  currentTrack: Track | null;
+  queueLength: number;
+  upcomingTracks: Track[];
+  nextIsDjPick: boolean;
+  djPicks: Record<string, DjPickMeta>;
+  updatedAtMs: number;
+}
+
+export interface McpCommandEnvelope {
+  requestId: string;
+  command: string;
+  payload: Record<string, unknown>;
+}
+
+export interface McpCommandAck {
+  requestId: string;
+  ok: boolean;
+  data?: unknown;
+  error?: string;
 }
 
 export interface PlaybackSnapshot {
@@ -170,6 +219,22 @@ export interface PlaybackSnapshot {
   muted: boolean;
   playMode: PlayMode;
   showLyrics: boolean;
+  djPicks?: Record<string, DjPickMeta>;
+}
+
+export interface HibernateSnapshot {
+  currentTimeSec: number;
+  isFmMode: boolean;
+  heroOpen: boolean;
+  queueOpen: boolean;
+  navHistory: NavRoute[];
+  navIndex: number;
+}
+
+export interface WakeupPayload {
+  hibernateSnapshot: HibernateSnapshot | null;
+  pendingMediaAction: string | null;
+  cachedProfile: UserProfile | null;
 }
 
 export type NavRoute =

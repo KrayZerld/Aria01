@@ -36,7 +36,10 @@ impl AppError {
 
     pub fn storage(context: &str, detail: impl std::fmt::Display) -> Self {
         warn!("{context}: {detail}");
-        Self::new(ErrorCode::Storage, format!("{context}失败，请检查本地存储权限"))
+        Self::new(
+            ErrorCode::Storage,
+            format!("{context}失败，请检查本地存储权限"),
+        )
     }
 
     pub fn internal(context: &str, detail: impl std::fmt::Display) -> Self {

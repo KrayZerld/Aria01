@@ -2,7 +2,13 @@ import { create } from "zustand";
 import { audioEngine } from "@/services/audioEngine";
 import { getErrorMessage, tauriApi } from "@/services/tauriApi";
 import { useToastStore } from "@/stores/useToastStore";
-import type { AppSettings, CacheStats, EqPreset } from "@/types/music";
+import type {
+  AppSettings,
+  CacheStats,
+  EqPreset,
+  McpBridgeStatus,
+  UiScale,
+} from "@/types/music";
 
 const defaultSettings: AppSettings = {
   preferredQuality: "lossless",
@@ -12,6 +18,8 @@ const defaultSettings: AppSettings = {
   eqPreset: "flat",
   audioCacheLimitMb: 1024,
   coverCacheLimitMb: 200,
+  mcpBridgeEnabled: false,
+  uiScale: 1,
 };
 
 function normalizeEqPreset(val: string | undefined): EqPreset {
@@ -21,13 +29,23 @@ function normalizeEqPreset(val: string | undefined): EqPreset {
   return "flat";
 }
 
+function normalizeUiScale(val: number | undefined): UiScale {
+  if (typeof val !== "number" || !Number.isFinite(val)) return 1;
+  if (val >= 1.15) return 1.2;
+  if (val >= 1.05) return 1.1;
+  return 1;
+}
+
 interface SettingsState {
   settings: AppSettings;
   cacheStats: CacheStats | null;
+  mcpStatus: McpBridgeStatus | null;
   loading: boolean;
   loadSettings: () => Promise<void>;
   updateSettings: (patch: Partial<AppSettings>) => Promise<void>;
   refreshCacheStats: () => Promise<void>;
+  refreshMcpStatus: () => Promise<void>;
+  rotateMcpToken: () => Promise<void>;
   clearCache: (target: "all" | "covers" | "audio") => Promise<void>;
 }
 
@@ -40,6 +58,7 @@ let settingsSaveSeq = 0;
 export const useSettingsStore = create<SettingsState>((set, get) => ({
   settings: defaultSettings,
   cacheStats: null,
+  mcpStatus: null,
   loading: false,
 
   loadSettings: async () => {
@@ -51,6 +70,7 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
         ...defaultSettings,
         ...raw,
         eqPreset: normalizeEqPreset(raw.eqPreset),
+        uiScale: normalizeUiScale(raw.uiScale),
       };
       audioEngine.setEqPreset(settings.eqPreset);
       set({ settings });
@@ -65,6 +85,7 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
       ...get().settings,
       ...patch,
       eqPreset: normalizeEqPreset(patch.eqPreset ?? get().settings.eqPreset),
+      uiScale: normalizeUiScale(patch.uiScale ?? get().settings.uiScale),
     };
     audioEngine.setEqPreset(merged.eqPreset);
     set({ settings: merged });
@@ -76,10 +97,11 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
         ...defaultSettings,
         ...rawSaved,
         eqPreset: normalizeEqPreset(rawSaved.eqPreset),
+        uiScale: normalizeUiScale(rawSaved.uiScale),
       };
       audioEngine.setEqPreset(saved.eqPreset);
       set({ settings: saved });
-      await get().refreshCacheStats();
+      await Promise.all([get().refreshCacheStats(), get().refreshMcpStatus()]);
     } catch (err) {
       if (settingsSaveSeq !== mySeq) return;
       notify(`保存设置失败：${getErrorMessage(err)}`);
@@ -94,6 +116,26 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
       set({ cacheStats });
     } catch (err) {
       console.warn("Failed reading cache stats:", err);
+    }
+  },
+
+  refreshMcpStatus: async () => {
+    try {
+      if (typeof tauriApi.mcpGetStatus !== "function") return;
+      const mcpStatus = await tauriApi.mcpGetStatus();
+      set({ mcpStatus });
+    } catch (err) {
+      console.warn("Failed reading MCP bridge status:", err);
+    }
+  },
+
+  rotateMcpToken: async () => {
+    try {
+      const mcpStatus = await tauriApi.mcpRotateToken();
+      set({ mcpStatus });
+      notify("已重置本地 MCP 访问令牌");
+    } catch (err) {
+      notify(`重置令牌失败：${getErrorMessage(err)}`);
     }
   },
 

@@ -1,9 +1,11 @@
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
+import { X } from "lucide-react";
 import { ConsoleBar } from "@/components/ConsoleBar";
 import { HeroPlayerOverlay } from "@/components/HeroPlayerOverlay";
 import { LoginModal } from "@/components/LoginModal";
 import { Masthead } from "@/components/Masthead";
 import { QueueDrawer } from "@/components/QueueDrawer";
+import { TooltipLayer } from "@/components/TooltipLayer";
 import { AboutPage } from "@/pages/AboutPage";
 import { ArchiveLibraryPage } from "@/pages/ArchiveLibraryPage";
 import { ArtistPage } from "@/pages/ArtistPage";
@@ -12,9 +14,18 @@ import { DailyIssuePage } from "@/pages/DailyIssuePage";
 import { PersonalFmPage } from "@/pages/PersonalFmPage";
 import { SearchPage } from "@/pages/SearchPage";
 import { SettingsPage } from "@/pages/SettingsPage";
+import { audioEngine } from "@/services/audioEngine";
+import { tauriApi } from "@/services/tauriApi";
 import { useAuthStore } from "@/stores/useAuthStore";
 import { useNavStore } from "@/stores/useNavStore";
-import { flushSessionPersist, usePlayerStore } from "@/stores/usePlayerStore";
+import { useOverlayStore } from "@/stores/useOverlayStore";
+import { usePlaybackProgressStore } from "@/stores/usePlaybackProgressStore";
+import {
+  flushSessionPersist,
+  persistHibernateSnapshot,
+  usePlayerStore,
+} from "@/stores/usePlayerStore";
+import { bindTauriMcpBridgeListener } from "@/stores/player/mcpBridge";
 import { useSettingsStore } from "@/stores/useSettingsStore";
 import { useToastStore } from "@/stores/useToastStore";
 
@@ -28,22 +39,54 @@ export default function App() {
   );
   const toastMessage = useToastStore((s) => s.toastMessage);
   const dismissToast = useToastStore((s) => s.dismissToast);
+  const mainScrollRef = useRef<HTMLElement | null>(null);
 
+  // Ordered startup lifecycle (React StrictMode safe):
+  // Await media-control & MCP bridge listener registration BEFORE calling `appMainReady` so flushed
+  // tray media actions or wakeup MCP commands are never emitted before listeners are attached.
   useEffect(() => {
-    void (async () => {
-      await loadSettings();
-      await Promise.all([bootstrapAuth(), initPlayer()]);
-    })();
-  }, [bootstrapAuth, initPlayer, loadSettings]);
+    let cancelled = false;
+    const binding = bindMediaControlListener();
+    const mcpBinding = bindTauriMcpBridgeListener();
 
-  // Flush any pending debounced session snapshot before unload, hide, or window blur
+    void (async () => {
+      await Promise.all([binding.ready, mcpBinding.ready, loadSettings()]);
+      if (cancelled) return;
+      await initPlayer();
+      if (cancelled) return;
+      void tauriApi.appMainReady().catch((err) => {
+        console.warn("Failed notifying backend main window ready:", err);
+      });
+      void bootstrapAuth(true);
+    })();
+
+    return () => {
+      cancelled = true;
+      binding.dispose();
+      mcpBinding.dispose();
+    };
+  }, [bindMediaControlListener, bootstrapAuth, initPlayer, loadSettings]);
+
+  // Reset main scroll position whenever navigating to a new route
+  useEffect(() => {
+    if (mainScrollRef.current) {
+      mainScrollRef.current.scrollTop = 0;
+    }
+  }, [current]);
+
+  // Flush persisted session & in-memory hibernate snapshot before unload, hide, or window blur
   useEffect(() => {
     const onFlush = () => {
       flushSessionPersist();
+      persistHibernateSnapshot();
     };
     const onVisibilityChange = () => {
       if (document.visibilityState === "hidden") {
         flushSessionPersist();
+        persistHibernateSnapshot();
+        if (!usePlayerStore.getState().isPlaying) {
+          audioEngine.clearPreload();
+        }
       }
     };
     window.addEventListener("beforeunload", onFlush);
@@ -56,16 +99,12 @@ export default function App() {
     };
   }, []);
 
-  // Properly bind & clean up Tauri system media control listener (React StrictMode safe)
-  useEffect(() => {
-    return bindMediaControlListener();
-  }, [bindMediaControlListener]);
-
   // Curated minimal keyboard shortcuts:
   // Space (Play/Pause), Escape (Close Overlays), Ctrl/Cmd+K (Focus Search),
   // Left/Right (±5s Seek), Up/Down (±5% Volume), Ctrl/Cmd+Left/Right (Prev/Next Track)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return;
       const mod = e.ctrlKey || e.metaKey;
 
       if (mod && !e.altKey && e.key.toLowerCase() === "k") {
@@ -90,17 +129,26 @@ export default function App() {
 
       const auth = useAuthStore.getState();
       const player = usePlayerStore.getState();
+      const progress = usePlaybackProgressStore.getState();
+      const overlay = useOverlayStore.getState();
+      const isInteractiveFormWidget = Boolean(
+        target?.closest(
+          '[role="switch"], [role="listbox"], [role="option"], [aria-haspopup="listbox"]'
+        )
+      );
+
       if (e.code === "Space" && !mod && !e.altKey) {
-        if (auth.loginModalOpen) return;
+        if (auth.loginModalOpen || isInteractiveFormWidget) return;
         e.preventDefault();
         void player.togglePlay();
       } else if (e.key === "Escape") {
+        if (isInteractiveFormWidget) return;
         if (auth.loginModalOpen) {
           auth.closeLoginModal();
-        } else if (player.heroOpen) {
-          player.closeHero();
-        } else if (player.queueOpen) {
-          player.closeQueue();
+        } else if (overlay.queueOpen) {
+          overlay.closeQueue();
+        } else if (overlay.heroOpen) {
+          overlay.closeHero();
         }
       } else if (mod && !e.altKey && e.key === "ArrowLeft") {
         if (auth.loginModalOpen || !player.currentTrack) return;
@@ -113,19 +161,29 @@ export default function App() {
       } else if (!mod && !e.altKey && !e.shiftKey && e.key === "ArrowLeft") {
         if (auth.loginModalOpen || !player.currentTrack) return;
         e.preventDefault();
-        player.seek(Math.max(0, player.currentTimeSec - 5));
+        player.seek(Math.max(0, progress.currentTimeSec - 5));
       } else if (!mod && !e.altKey && !e.shiftKey && e.key === "ArrowRight") {
-        if (auth.loginModalOpen || !player.currentTrack || player.durationSec <= 0) return;
+        if (
+          auth.loginModalOpen ||
+          !player.currentTrack ||
+          progress.durationSec <= 0
+        ) {
+          return;
+        }
         e.preventDefault();
-        player.seek(Math.min(player.durationSec, player.currentTimeSec + 5));
+        player.seek(Math.min(progress.durationSec, progress.currentTimeSec + 5));
       } else if (!mod && !e.altKey && !e.shiftKey && e.key === "ArrowUp") {
-        if (auth.loginModalOpen) return;
+        if (auth.loginModalOpen || isInteractiveFormWidget) return;
         e.preventDefault();
-        player.setVolume(Math.min(1, Math.round((player.volume + 0.05) * 100) / 100));
+        player.setVolume(
+          Math.min(1, Math.round((player.volume + 0.05) * 100) / 100)
+        );
       } else if (!mod && !e.altKey && !e.shiftKey && e.key === "ArrowDown") {
-        if (auth.loginModalOpen) return;
+        if (auth.loginModalOpen || isInteractiveFormWidget) return;
         e.preventDefault();
-        player.setVolume(Math.max(0, Math.round((player.volume - 0.05) * 100) / 100));
+        player.setVolume(
+          Math.max(0, Math.round((player.volume - 0.05) * 100) / 100)
+        );
       }
     };
 
@@ -157,14 +215,27 @@ export default function App() {
     }
   };
 
+  const routeKey =
+    "id" in current
+      ? `${current.page}-${current.id}`
+      : current.page === "search"
+        ? `search-${current.query}`
+        : current.page;
+
   return (
-    <div className="h-screen w-screen flex flex-col bg-canvas text-ink-primary overflow-hidden">
+    <div className="h-screen w-screen flex flex-col bg-canvas text-ink-primary overflow-hidden ring-1 ring-inset ring-white/[0.08]">
       {/* Layer 1: 48px Editorial Masthead (Zero Left Sidebar) */}
       <Masthead />
 
-      {/* Layer 2: 100% Full-Width Unobstructed Canvas */}
-      <main className="flex-1 min-h-0 overflow-y-auto bg-canvas">
-        <div className="w-full px-6 sm:px-10 py-8 sm:py-10">
+      {/* Layer 2: Unobstructed Canvas with 4K Swiss Gallery Reading Measure */}
+      <main
+        ref={mainScrollRef}
+        className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden bg-canvas"
+      >
+        <div
+          key={routeKey}
+          className="page-enter w-full max-w-[1680px] mx-auto px-6 sm:px-10 2xl:px-14 py-8 sm:py-10"
+        >
           {renderMainView()}
         </div>
       </main>
@@ -178,19 +249,30 @@ export default function App() {
       {/* Layer 3: 68px Architectural Full-Width Console Bar */}
       <ConsoleBar />
 
-      {/* Minimal Toast Notification */}
+      {/* Minimal Selectable Toast Notification (selectable text + dedicated dismiss button) */}
       {toastMessage && (
-        <button
-          type="button"
-          onClick={dismissToast}
-          className="fixed top-[60px] left-1/2 -translate-x-1/2 z-50 px-3.5 py-1.5 rounded-control bg-elevated border border-strong text-[12px] text-ink-primary shadow-xl select-text"
+        <div
+          role="status"
+          aria-live="polite"
+          className="toast-enter fixed top-[60px] left-1/2 -translate-x-1/2 z-50 max-w-[min(560px,90vw)] pl-3.5 pr-2 py-1.5 rounded-control bg-elevated/95 backdrop-blur-md border border-strong text-body-sm text-ink-primary shadow-xl flex items-center gap-2.5"
         >
-          {toastMessage}
-        </button>
+          <span className="select-text break-words">{toastMessage}</span>
+          <button
+            type="button"
+            onClick={dismissToast}
+            aria-label="关闭提示"
+            className="w-5 h-5 shrink-0 flex items-center justify-center rounded-control text-ink-muted hover:text-ink-primary hover:bg-white/[0.06] transition-colors"
+          >
+            <X className="w-3 h-3" />
+          </button>
+        </div>
       )}
 
       {/* Login Modal */}
       <LoginModal />
+
+      {/* Global Zero-Wrapper Darkroom Tooltip Layer */}
+      <TooltipLayer />
     </div>
   );
 }

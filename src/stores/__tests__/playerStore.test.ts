@@ -11,11 +11,13 @@ const hoisted = vi.hoisted(() => {
       .mockResolvedValue(undefined),
     play: vi.fn<() => Promise<void>>().mockResolvedValue(undefined),
     pause: vi.fn(),
+    stop: vi.fn(),
     seek: vi.fn(),
     setVolume: vi.fn(),
     setMuted: vi.fn(),
     setEqPreset: vi.fn(),
     preload: vi.fn(),
+    clearPreload: vi.fn(),
     getCurrentTime: vi.fn(() => 0),
     getDuration: vi.fn(() => 0),
     setCallbacks: vi.fn((cbs: AudioEngineCallbacks) => {
@@ -32,8 +34,11 @@ const hoisted = vi.hoisted(() => {
     neteaseFmTrash: vi.fn().mockResolvedValue(undefined),
     neteaseScrobble: vi.fn().mockResolvedValue(undefined),
     audioResolve: vi.fn(),
-    mediaSyncMetadata: vi.fn().mockResolvedValue(undefined),
-    mediaSyncPlayback: vi.fn().mockResolvedValue(undefined),
+    playbackReportState: vi.fn().mockResolvedValue(undefined),
+    sessionSaveHibernate: vi.fn().mockResolvedValue(undefined),
+    sessionConsumeWakeup: vi
+      .fn()
+      .mockResolvedValue({ hibernateSnapshot: null, pendingMediaAction: null }),
   };
 
   return {
@@ -58,11 +63,18 @@ vi.mock("@/services/tauriApi", () => ({
     bust !== undefined
       ? `http://aria.localhost/audio/${id}/${key}?r=${bust}`
       : `http://aria.localhost/audio/${id}/${key}`,
+  getCoverProxyUrl: (url: string, size?: number) =>
+    url ? `http://aria.localhost/cover?url=${encodeURIComponent(url)}&size=${size ?? 0}` : "",
   getErrorMessage: (err: unknown) => (err instanceof Error ? err.message : String(err)),
 }));
 
+import { useAuthStore } from "@/stores/useAuthStore";
+import { useNavStore } from "@/stores/useNavStore";
+import { useOverlayStore } from "@/stores/useOverlayStore";
+import { usePlaybackProgressStore } from "@/stores/usePlaybackProgressStore";
 import {
   resetPlayerInternalsForTest,
+  setShuffleRngForTest,
   usePlayerStore,
 } from "@/stores/usePlayerStore";
 import { useToastStore } from "@/stores/useToastStore";
@@ -101,6 +113,19 @@ describe("usePlayerStore resilience & lifecycle", () => {
     vi.clearAllMocks();
     resetPlayerInternalsForTest();
     useToastStore.setState({ toastMessage: null });
+    useAuthStore.setState({ initialized: false, profile: null });
+    useNavStore.setState({
+      history: [{ page: "daily" }],
+      index: 0,
+      current: { page: "daily" },
+      canGoBack: false,
+      canGoForward: false,
+    });
+    hoisted.mockTauriApi.sessionConsumeWakeup.mockResolvedValue({
+      hibernateSnapshot: null,
+      pendingMediaAction: null,
+      cachedProfile: null,
+    });
     usePlayerStore.setState({
       queue: [],
       queueKeys: [],
@@ -110,11 +135,8 @@ describe("usePlayerStore resilience & lifecycle", () => {
       isFmMode: false,
       isPlaying: false,
       isLoadingTrack: false,
-      currentTimeSec: 0,
-      durationSec: 0,
       playMode: "sequence",
       lyrics: [],
-      activeLyricIndex: -1,
     });
     hoisted.mockTauriApi.sessionLoad.mockResolvedValue({
       queue: [],
@@ -141,19 +163,18 @@ describe("usePlayerStore resilience & lifecycle", () => {
       .mockResolvedValueOnce(unlistenSecond);
 
     // Simulate StrictMode: mount -> immediate unmount -> remount
-    const cleanupFirst = usePlayerStore.getState().bindMediaControlListener();
-    cleanupFirst();
-    const cleanupSecond = usePlayerStore.getState().bindMediaControlListener();
+    const firstBinding = usePlayerStore.getState().bindMediaControlListener();
+    firstBinding.dispose();
+    const secondBinding = usePlayerStore.getState().bindMediaControlListener();
 
     // First listen resolves AFTER unmount -> must immediately invoke unlistenFirst()
     resolveFirst(unlistenFirst);
-    await Promise.resolve();
-    await Promise.resolve();
+    await Promise.all([firstBinding.ready, secondBinding.ready]);
 
     expect(unlistenFirst).toHaveBeenCalledTimes(1);
     expect(unlistenSecond).not.toHaveBeenCalled();
 
-    cleanupSecond();
+    secondBinding.dispose();
     expect(unlistenSecond).toHaveBeenCalledTimes(1);
   });
 
@@ -284,10 +305,11 @@ describe("usePlayerStore resilience & lifecycle", () => {
     await usePlayerStore.getState().playNext(true);
     expect(usePlayerStore.getState().currentTrack?.id).toBe(201);
 
-    // Trashing current FM track calls neteaseFmTrash and skips to 202
+    // Trashing current FM track calls neteaseFmTrash, removes 201 from queue, and skips to 202
     await usePlayerStore.getState().trashCurrentFmTrack();
     expect(hoisted.mockTauriApi.neteaseFmTrash).toHaveBeenCalledWith(201);
     expect(usePlayerStore.getState().currentTrack?.id).toBe(202);
+    expect(usePlayerStore.getState().queue.map((t) => t.id)).not.toContain(201);
   });
 
   it("recovers expired stream URL once at current playback position without skipping", async () => {
@@ -349,11 +371,11 @@ describe("usePlayerStore resilience & lifecycle", () => {
     const grayTrack = { ...makeTrack(2), playable: false };
 
     await usePlayerStore.getState().playTrackFromList([playableTrack, grayTrack], 0);
-    hoisted.mockAudioEngine.pause.mockClear();
+    hoisted.mockAudioEngine.stop.mockClear();
 
     usePlayerStore.getState().removeFromQueue(0);
 
-    expect(hoisted.mockAudioEngine.pause).toHaveBeenCalledTimes(1);
+    expect(hoisted.mockAudioEngine.stop).toHaveBeenCalledTimes(1);
     expect(usePlayerStore.getState().currentTrack).toBeNull();
     expect(usePlayerStore.getState().currentIndex).toBe(-1);
     expect(usePlayerStore.getState().isPlaying).toBe(false);
@@ -381,13 +403,14 @@ describe("usePlayerStore resilience & lifecycle", () => {
   });
 
   it("clamps negative or out-of-bounds seek values safely", () => {
-    usePlayerStore.setState({ durationSec: 120, lyrics: [] });
+    usePlayerStore.setState({ lyrics: [] });
+    usePlaybackProgressStore.getState().setProgress({ durationSec: 120 });
     usePlayerStore.getState().seek(-15);
-    expect(usePlayerStore.getState().currentTimeSec).toBe(0);
+    expect(usePlaybackProgressStore.getState().currentTimeSec).toBe(0);
     expect(hoisted.mockAudioEngine.seek).toHaveBeenLastCalledWith(0);
 
     usePlayerStore.getState().seek(500);
-    expect(usePlayerStore.getState().currentTimeSec).toBe(120);
+    expect(usePlaybackProgressStore.getState().currentTimeSec).toBe(120);
     expect(hoisted.mockAudioEngine.seek).toHaveBeenLastCalledWith(120);
   });
 
@@ -401,7 +424,8 @@ describe("usePlayerStore resilience & lifecycle", () => {
       .playTrackFromList([makeTrack(1), makeTrack(2)], 0);
 
     // Pause track 1 so togglePlay() attempts to resume it
-    usePlayerStore.setState({ isPlaying: false, currentTimeSec: 20 });
+    usePlayerStore.setState({ isPlaying: false });
+    usePlaybackProgressStore.getState().setProgress({ currentTimeSec: 20 });
 
     let rejectOldPlay!: (err: Error) => void;
     hoisted.mockAudioEngine.play.mockImplementationOnce(
@@ -488,5 +512,381 @@ describe("usePlayerStore resilience & lifecycle", () => {
     expect(st.queue.length).toBeLessThan(40);
     expect(st.currentTrack?.id).toBe(201);
     expect(st.queue[st.currentIndex]?.id).toBe(201);
+  });
+
+  it("restores hibernate snapshot (position, FM mode, overlays, nav history) and resumes from saved position on togglePlay", async () => {
+    const t1 = makeTrack(11);
+    const t2 = makeTrack(12);
+    hoisted.mockTauriApi.sessionLoad.mockResolvedValueOnce({
+      queue: [t1, t2],
+      currentIndex: 1,
+      volume: 0.65,
+      muted: false,
+      playMode: "sequence",
+      showLyrics: true,
+    });
+    hoisted.mockTauriApi.sessionConsumeWakeup.mockResolvedValueOnce({
+      hibernateSnapshot: {
+        currentTimeSec: 84.5,
+        isFmMode: true,
+        heroOpen: true,
+        queueOpen: false,
+        navHistory: [{ page: "daily" }, { page: "fm" }],
+        navIndex: 1,
+      },
+      pendingMediaAction: null,
+      cachedProfile: {
+        userId: 777,
+        nickname: "Captain",
+        avatarUrl: "",
+        vipType: 11,
+      },
+    });
+    hoisted.mockTauriApi.audioResolve.mockResolvedValueOnce(makeResolved(12));
+
+    await usePlayerStore.getState().initPlayer();
+
+    const restored = usePlayerStore.getState();
+    expect(restored.currentTrack?.id).toBe(12);
+    expect(usePlaybackProgressStore.getState().currentTimeSec).toBeCloseTo(84.5);
+    expect(restored.isFmMode).toBe(true);
+    expect(useOverlayStore.getState().heroOpen).toBe(true);
+    expect(useNavStore.getState().current).toEqual({ page: "fm" });
+    expect(useNavStore.getState().canGoBack).toBe(true);
+    expect(useAuthStore.getState().initialized).toBe(true);
+    expect(useAuthStore.getState().profile?.userId).toBe(777);
+
+    // Resuming playback after hibernate wakeup must start at 84.5s instead of resetting to 0
+    await usePlayerStore.getState().togglePlay();
+    expect(hoisted.mockAudioEngine.load).toHaveBeenCalledWith(
+      "http://aria.localhost/audio/12/lossless_flac",
+      true,
+      84.5
+    );
+  });
+
+  it("executes pendingMediaAction from silent tray wakeup after restoring session", async () => {
+    const t1 = makeTrack(21);
+    const t2 = makeTrack(22);
+    hoisted.mockTauriApi.sessionLoad.mockResolvedValueOnce({
+      queue: [t1, t2],
+      currentIndex: 0,
+      volume: 0.78,
+      muted: false,
+      playMode: "sequence",
+      showLyrics: true,
+    });
+    hoisted.mockTauriApi.sessionConsumeWakeup.mockResolvedValueOnce({
+      hibernateSnapshot: {
+        currentTimeSec: 30,
+        isFmMode: false,
+        heroOpen: false,
+        queueOpen: false,
+        navHistory: [{ page: "library" }],
+        navIndex: 0,
+      },
+      pendingMediaAction: "next",
+      cachedProfile: null,
+    });
+    hoisted.mockTauriApi.audioResolve.mockResolvedValueOnce(makeResolved(22));
+
+    await usePlayerStore.getState().initPlayer();
+    // Flush microtasks for triggered playNext -> playIndex
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(usePlayerStore.getState().currentTrack?.id).toBe(22);
+    expect(hoisted.mockAudioEngine.load).toHaveBeenCalledWith(
+      "http://aria.localhost/audio/22/lossless_flac",
+      true,
+      undefined
+    );
+  });
+
+  it("reports playback state transitions to Rust hibernate controller", async () => {
+    await usePlayerStore.getState().initPlayer();
+    const callbacks = hoisted.getCallbacks();
+    expect(callbacks).not.toBeNull();
+
+    callbacks!.onStateChange(true);
+    expect(hoisted.mockTauriApi.playbackReportState).toHaveBeenCalledWith(true);
+
+    callbacks!.onStateChange(false);
+    expect(hoisted.mockTauriApi.playbackReportState).toHaveBeenCalledWith(false);
+    expect(hoisted.mockTauriApi.sessionSaveHibernate).toHaveBeenCalled();
+  });
+
+  it("shares in-flight initPlayer() Promise under StrictMode so appMainReady never races ahead", async () => {
+    let resolveSession!: (val: unknown) => void;
+    hoisted.mockTauriApi.sessionLoad.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveSession = resolve;
+        })
+    );
+
+    let secondFinished = false;
+    const p1 = usePlayerStore.getState().initPlayer();
+    const p2 = usePlayerStore.getState().initPlayer().then(() => {
+      secondFinished = true;
+    });
+
+    await Promise.resolve();
+    await Promise.resolve();
+    // Second StrictMode caller must still be awaiting the in-flight init, not resolving early
+    expect(secondFinished).toBe(false);
+    expect(hoisted.mockTauriApi.sessionLoad).toHaveBeenCalledTimes(1);
+
+    resolveSession({
+      queue: [makeTrack(301)],
+      currentIndex: 0,
+      volume: 0.78,
+      muted: false,
+      playMode: "sequence",
+      showLyrics: true,
+    });
+    await Promise.all([p1, p2]);
+    expect(secondFinished).toBe(true);
+    expect(usePlayerStore.getState().currentTrack?.id).toBe(301);
+  });
+
+  it("restarts and resolves stream when playPrev() runs on hibernated track with currentTimeSec > 4", async () => {
+    const t1 = makeTrack(401);
+    hoisted.mockTauriApi.sessionLoad.mockResolvedValueOnce({
+      queue: [t1],
+      currentIndex: 0,
+      volume: 0.78,
+      muted: false,
+      playMode: "sequence",
+      showLyrics: true,
+    });
+    hoisted.mockTauriApi.sessionConsumeWakeup.mockResolvedValueOnce({
+      hibernateSnapshot: {
+        currentTimeSec: 65,
+        isFmMode: false,
+        heroOpen: false,
+        queueOpen: false,
+        navHistory: [{ page: "daily" }],
+        navIndex: 0,
+      },
+      pendingMediaAction: "previous",
+      cachedProfile: null,
+    });
+    hoisted.mockTauriApi.audioResolve.mockResolvedValueOnce(makeResolved(401));
+
+    await usePlayerStore.getState().initPlayer();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(hoisted.mockTauriApi.audioResolve).toHaveBeenCalledTimes(1);
+    expect(hoisted.mockAudioEngine.load).toHaveBeenCalledWith(
+      "http://aria.localhost/audio/401/lossless_flac",
+      true,
+      undefined
+    );
+    expect(usePlaybackProgressStore.getState().currentTimeSec).toBe(0);
+  });
+
+  it("uses deterministic Fisher-Yates shuffle so preload matches next track, never repeats within a round, and backtracks on playPrev", async () => {
+    hoisted.mockTauriApi.audioResolve.mockImplementation(async (t: Track) =>
+      makeResolved(t.id)
+    );
+    setShuffleRngForTest(() => 0.35);
+
+    const tracks = [makeTrack(1), makeTrack(2), makeTrack(3), makeTrack(4)];
+    await usePlayerStore.getState().initPlayer();
+    await usePlayerStore.getState().playTrackFromList(tracks, 0);
+
+    // Switch to shuffle mode (sequence -> loopOne -> shuffle)
+    usePlayerStore.getState().cyclePlayMode();
+    usePlayerStore.getState().cyclePlayMode();
+    expect(usePlayerStore.getState().playMode).toBe("shuffle");
+    expect(hoisted.mockAudioEngine.clearPreload).toHaveBeenCalled();
+
+    hoisted.mockTauriApi.audioResolve.mockClear();
+    hoisted.mockAudioEngine.preload.mockClear();
+
+    // Trigger preload near track end (<15s remaining)
+    const cbs = hoisted.getCallbacks()!;
+    cbs.onStateChange(true);
+    cbs.onTimeUpdate(190, 200);
+    await new Promise((r) => setTimeout(r, 0));
+
+    expect(hoisted.mockAudioEngine.preload).toHaveBeenCalledTimes(1);
+    const preloadedUrl = hoisted.mockAudioEngine.preload.mock.calls[0][0] as string;
+
+    // Advancing must play the EXACT track that was preloaded
+    await usePlayerStore.getState().playNext(true);
+    const secondId = usePlayerStore.getState().currentTrack?.id;
+    expect(preloadedUrl).toContain(`/audio/${secondId}/`);
+
+    // Backtracking with playPrev (at <4s) must return to the first track (id=1)
+    usePlaybackProgressStore.getState().setProgress({ currentTimeSec: 1 });
+    await usePlayerStore.getState().playPrev();
+    expect(usePlayerStore.getState().currentTrack?.id).toBe(1);
+
+    // Complete the full round of 4 tracks without duplicates
+    const visited = [1];
+    for (let i = 0; i < 3; i++) {
+      await usePlayerStore.getState().playNext(true);
+      visited.push(usePlayerStore.getState().currentTrack!.id);
+    }
+    expect(new Set(visited).size).toBe(4);
+  });
+
+  it("resets scrobble tracker and nonce across loopOne auto-replays so subsequent rounds scrobble", async () => {
+    hoisted.mockTauriApi.audioResolve.mockImplementation(async (t: Track) =>
+      makeResolved(t.id)
+    );
+    await usePlayerStore.getState().initPlayer();
+    usePlayerStore.setState({ playMode: "loopOne" });
+    await usePlayerStore.getState().playTrackFromList([makeTrack(90)], 0);
+
+    const cbs = hoisted.getCallbacks()!;
+    cbs.onStateChange(true);
+
+    // Round 1: listen 32s and finish -> scrobbles once
+    for (let s = 1; s <= 32; s++) {
+      cbs.onTimeUpdate(s, 200);
+    }
+    cbs.onEnded();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(hoisted.mockTauriApi.neteaseScrobble).toHaveBeenCalledTimes(1);
+
+    // Round 2 (auto-replayed in loopOne): listen 31s and finish -> must scrobble a second time
+    for (let s = 1; s <= 31; s++) {
+      cbs.onTimeUpdate(s, 200);
+    }
+    cbs.onEnded();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(hoisted.mockTauriApi.neteaseScrobble).toHaveBeenCalledTimes(2);
+  });
+
+  it("stops previous track before audioResolve and never skips on resolve failure in loopOne mode", async () => {
+    hoisted.mockTauriApi.audioResolve
+      .mockResolvedValueOnce(makeResolved(1))
+      .mockRejectedValueOnce(new Error("网络请求超时"));
+
+    await usePlayerStore.getState().initPlayer();
+    usePlayerStore.setState({ playMode: "loopOne" });
+    await usePlayerStore
+      .getState()
+      .playTrackFromList([makeTrack(1), makeTrack(2)], 0);
+
+    hoisted.mockAudioEngine.stop.mockClear();
+    hoisted.mockTauriApi.audioResolve.mockClear();
+
+    await usePlayerStore.getState().playIndex(1, true);
+
+    expect(hoisted.mockAudioEngine.stop).toHaveBeenCalledTimes(1);
+    expect(hoisted.mockTauriApi.audioResolve).toHaveBeenCalledTimes(1);
+    expect(usePlayerStore.getState().currentTrack?.id).toBe(2);
+    expect(usePlayerStore.getState().isPlaying).toBe(false);
+  });
+
+  it("caps useNavStore history to 100 entries on long navigation sessions", () => {
+    for (let i = 1; i <= 125; i++) {
+      useNavStore.getState().navigate({ page: "playlist", id: i });
+    }
+    const nav = useNavStore.getState();
+    expect(nav.history).toHaveLength(100);
+    expect(nav.index).toBe(99);
+    expect(nav.current).toEqual({ page: "playlist", id: 125 });
+  });
+
+  it("insertNextInQueue plays inserted track immediately next in shuffle mode (LIFO) and ignores NaN volume", async () => {
+    setShuffleRngForTest(() => 0.99);
+    hoisted.mockTauriApi.audioResolve.mockImplementation(async (t: Track) =>
+      makeResolved(t.id)
+    );
+    await usePlayerStore.getState().initPlayer();
+    usePlayerStore.setState({ playMode: "shuffle", volume: 0.6 });
+
+    const baseTracks = [makeTrack(1), makeTrack(2), makeTrack(3), makeTrack(4)];
+    await usePlayerStore.getState().playTrackFromList(baseTracks, 0);
+    expect(usePlayerStore.getState().currentTrack?.id).toBe(1);
+
+    // Consecutive "Play Next" inserts in shuffle mode follow LIFO immediately after current track
+    usePlayerStore.getState().insertNextInQueue(makeTrack(101));
+    usePlayerStore.getState().insertNextInQueue(makeTrack(102));
+
+    await usePlayerStore.getState().playNext(false);
+    expect(usePlayerStore.getState().currentTrack?.id).toBe(102);
+
+    await usePlayerStore.getState().playNext(false);
+    expect(usePlayerStore.getState().currentTrack?.id).toBe(101);
+
+    // NaN volume must be ignored cleanly
+    usePlayerStore.getState().setVolume(Number.NaN);
+    expect(usePlayerStore.getState().volume).toBe(0.6);
+  });
+
+  it("insertNextFromDj breaks loopOne into sequence, records djPicks, and prevents auto-DJ stacking", async () => {
+    hoisted.mockTauriApi.audioResolve.mockImplementation(async (t: Track) =>
+      makeResolved(t.id)
+    );
+    usePlayerStore.setState({
+      queue: [makeTrack(1), makeTrack(2)],
+      queueKeys: ["q-1", "q-2"],
+      currentIndex: 0,
+      currentTrack: makeTrack(1),
+      isPlaying: true,
+      playMode: "loopOne",
+      djPicks: {},
+    });
+
+    const first = await usePlayerStore.getState().insertNextFromDj(
+      makeTrack(301),
+      { reason: "深夜写代码配乐", pickedAt: 1000, source: "auto-dj" },
+      { wakeAndPlay: true, breakLoopOne: true, isAutoDj: true }
+    );
+
+    expect(first.inserted).toBe(true);
+    expect(first.brokeLoopOne).toBe(true);
+    expect(first.wokeAndPlayed).toBe(false);
+    expect(usePlayerStore.getState().playMode).toBe("sequence");
+    expect(usePlayerStore.getState().queue[1]?.id).toBe(301);
+    expect(usePlayerStore.getState().djPicks["301"]?.reason).toBe(
+      "深夜写代码配乐"
+    );
+
+    // Next track is already an unplayed DJ pick -> auto-DJ must skip without stacking
+    const second = await usePlayerStore.getState().insertNextFromDj(
+      makeTrack(302),
+      { reason: "不应该堆叠", pickedAt: 2000, source: "auto-dj" },
+      { wakeAndPlay: true, breakLoopOne: true, isAutoDj: true }
+    );
+    expect(second.inserted).toBe(false);
+    expect(second.skipped).toBe(true);
+    expect(second.skipReason).toBe("next_already_dj_pick");
+    expect(usePlayerStore.getState().queue[1]?.id).toBe(301);
+  });
+
+  it("insertNextFromDj wakes and starts playing immediately when paused", async () => {
+    hoisted.mockTauriApi.audioResolve.mockImplementation(async (t: Track) =>
+      makeResolved(t.id)
+    );
+    usePlayerStore.setState({
+      queue: [makeTrack(10)],
+      queueKeys: ["q-10"],
+      currentIndex: 0,
+      currentTrack: makeTrack(10),
+      isPlaying: false,
+      playMode: "sequence",
+      djPicks: {},
+    });
+
+    const res = await usePlayerStore.getState().insertNextFromDj(
+      makeTrack(401),
+      { reason: "换个节奏提提神", pickedAt: 3000, source: "auto-dj" },
+      { wakeAndPlay: true, breakLoopOne: true, isAutoDj: true }
+    );
+
+    expect(res.inserted).toBe(true);
+    expect(res.wokeAndPlayed).toBe(true);
+    expect(usePlayerStore.getState().currentTrack?.id).toBe(401);
+    expect(usePlayerStore.getState().djPicks["401"]?.reason).toBe(
+      "换个节奏提提神"
+    );
   });
 });
