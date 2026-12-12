@@ -60,6 +60,7 @@ const config: Config = {
       borderRadius: {
         cover: "var(--radius-cover)",
         control: "var(--radius-control)",
+        modal: "var(--radius-modal)",
       },
       fontSize: {
         "2xs": ["10.5px", { lineHeight: "1.4" }],

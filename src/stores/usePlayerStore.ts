@@ -5,6 +5,7 @@ import {
   getErrorMessage,
   tauriApi,
 } from "@/services/tauriApi";
+import { useAuthStore } from "@/stores/useAuthStore";
 import { useNavStore } from "@/stores/useNavStore";
 import { useOverlayStore } from "@/stores/useOverlayStore";
 import { usePlaybackProgressStore } from "@/stores/usePlaybackProgressStore";
@@ -29,6 +30,7 @@ import {
   createQueueKeys,
   createSingleQueueKey,
   mergeAndTrimFmQueue,
+  uniqueFmTracks,
 } from "@/stores/player/queueActions";
 import { createQueueMutators } from "@/stores/player/queueMutations";
 import { ScrobbleTracker } from "@/stores/player/scrobble";
@@ -122,7 +124,36 @@ const preloader = new PreloadController();
 let requestNonce = 0;
 let consecutiveErrorCount = 0;
 let initPlayerPromise: Promise<void> | null = null;
-let fmRefillPromise: Promise<boolean> | null = null;
+const FM_RETRY_DELAY_MS = 10_000;
+function createFmSession(dismissed = new Set<number>()) {
+  return {
+    pending: null as Promise<boolean> | null,
+    retryAt: 0,
+    dismissed,
+  };
+}
+let fmSession = createFmSession();
+// A new queue gets its own requests, but previews and playback share account-local exclusions.
+const unsubscribeFmAccount = useAuthStore.subscribe((state, previous) => {
+  if (state.profile?.userId !== previous.profile?.userId) {
+    fmSession = createFmSession();
+  }
+});
+import.meta.hot?.dispose(unsubscribeFmAccount);
+
+export function filterFmRecommendations(tracks: Track[]): Track[] {
+  return uniqueFmTracks(tracks, fmSession.dismissed);
+}
+
+export function dismissFmTrack(track: Track): void {
+  fmSession.dismissed.add(track.id);
+  const showToast = useToastStore.getState().showToast;
+  void tauriApi.neteaseFmTrash(track.id).catch((err) => {
+    showToast(`FM 移出反馈失败：${getErrorMessage(err)}`);
+  });
+  showToast(`已移出不喜欢：${track.name}`);
+}
+
 let resolvedAtMs = 0;
 let recoveredNonce = -1;
 
@@ -142,7 +173,7 @@ export function resetPlayerInternalsForTest(): void {
   requestNonce = 0;
   consecutiveErrorCount = 0;
   initPlayerPromise = null;
-  fmRefillPromise = null;
+  fmSession = createFmSession();
   resolvedAtMs = 0;
   recoveredNonce = -1;
 }
@@ -242,41 +273,45 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
     });
   };
 
-  const refillFmQueueIfNeeded = (): Promise<boolean> => {
+  const refillFmQueueIfNeeded = (manual = false): Promise<boolean> => {
     const state = get();
     if (!state.isFmMode) return Promise.resolve(false);
-    if (fmRefillPromise) return fmRefillPromise;
+    const session = fmSession;
+    if (session.pending) return session.pending;
+    if (!manual && Date.now() < session.retryAt) return Promise.resolve(false);
 
-    let currentPromise: Promise<boolean> | null = null;
-    currentPromise = (async () => {
+    session.pending = (async () => {
       try {
         const batch = await tauriApi.neteasePersonalFm();
         const latest = get();
-        if (!latest.isFmMode) return false;
+        if (session !== fmSession || !latest.isFmMode) return false;
 
         const merged = mergeAndTrimFmQueue(
           latest.queue,
           latest.queueKeys,
           latest.currentIndex,
-          batch
+          batch,
+          session.dismissed
         );
-        if (!merged) return false;
+        if (!merged) {
+          session.retryAt = Date.now() + FM_RETRY_DELAY_MS;
+          return false;
+        }
 
+        session.retryAt = 0;
         set(merged);
         persistSession(true);
         return true;
       } catch (err) {
+        if (session !== fmSession || !get().isFmMode) return false;
+        session.retryAt = Date.now() + FM_RETRY_DELAY_MS;
         console.warn("Personal FM auto-refill failed:", err);
         return false;
-      } finally {
-        if (fmRefillPromise === currentPromise) {
-          fmRefillPromise = null;
-        }
       }
-    })();
-
-    fmRefillPromise = currentPromise;
-    return currentPromise;
+    })().finally(() => {
+      session.pending = null;
+    });
+    return session.pending;
   };
 
   const preloadNextTrackIfNeeded = () => {
@@ -537,20 +572,19 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
 
     startFmPlayback: async (tracks, index = 0) => {
       if (tracks.length === 0) return;
-      const targetIdx =
-        index >= 0 && index < tracks.length && tracks[index].playable
-          ? index
-          : tracks.findIndex((t) => t.playable);
-      if (targetIdx < 0) {
+      const queue = filterFmRecommendations(tracks);
+      if (queue.length === 0) {
         showToast("当前 FM 批次暂无可播放曲目");
         return;
       }
       consecutiveErrorCount = 0;
       preloader.clear();
       shuffleDeck.reset();
+      fmSession = createFmSession(fmSession.dismissed);
+      const targetIdx = Math.max(0, queue.findIndex((t) => t.id === tracks[index]?.id));
       set({
-        queue: tracks,
-        queueKeys: createQueueKeys(tracks),
+        queue,
+        queueKeys: createQueueKeys(queue),
         isFmMode: true,
         playMode: "sequence",
       });
@@ -560,32 +594,22 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
     trashCurrentFmTrack: async () => {
       const state = get();
       const track = state.currentTrack;
-      if (!track) return;
+      const key = state.queueKeys[state.currentIndex];
+      if (!state.isFmMode || !track || !key) return;
 
-      const myNonce = requestNonce;
-      void tauriApi.neteaseFmTrash(track.id).catch((err) => {
-        showToast(`FM 移出反馈失败：${getErrorMessage(err)}`);
-      });
-      showToast(`已移出不喜欢：${track.name}`);
+      const session = fmSession;
+      dismissFmTrack(track);
 
-      if (
-        state.isFmMode &&
-        state.currentIndex >= 0 &&
-        state.queue.length - 1 - state.currentIndex < FM_MIN_UPCOMING_COUNT
-      ) {
-        await refillFmQueueIfNeeded();
-        if (requestNonce !== myNonce) return;
+      if (state.queue.length - 1 - state.currentIndex < FM_MIN_UPCOMING_COUNT) {
+        await refillFmQueueIfNeeded(true);
       }
 
       const latest = get();
-      const removeIdx =
-        latest.currentIndex >= 0 &&
-        latest.queue[latest.currentIndex]?.id === track.id
-          ? latest.currentIndex
-          : latest.queue.findIndex((t) => t.id === track.id);
-
-      if (removeIdx < 0) {
-        await get().playNext(false);
+      if (session !== fmSession || !latest.isFmMode) return;
+      const removeIdx = latest.queueKeys.indexOf(key);
+      if (removeIdx < 0) return;
+      if (removeIdx !== latest.currentIndex) {
+        queueMutators.removeFromQueue(removeIdx);
         return;
       }
 
@@ -779,18 +803,14 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
         consecutiveErrorCount = 0;
       }
 
-      if (state.isFmMode && state.currentIndex >= state.queue.length - 1) {
+      if (
+        state.isFmMode &&
+        !(fromAutoEnd && state.playMode === "loopOne") &&
+        state.currentIndex >= state.queue.length - 1
+      ) {
         const myNonce = requestNonce;
-        const refilled = await refillFmQueueIfNeeded();
+        await refillFmQueueIfNeeded(!fromAutoEnd);
         if (requestNonce !== myNonce) return;
-        if (refilled) {
-          const updated = get();
-          const nextFmIdx = updated.currentIndex + 1;
-          if (nextFmIdx < updated.queue.length) {
-            await get().playIndex(nextFmIdx, true, 0);
-            return;
-          }
-        }
       }
 
       const latest = get();

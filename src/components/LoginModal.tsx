@@ -151,7 +151,7 @@ export function LoginModal() {
       }`}
     >
       <div
-        className={`w-[412px] rounded-cover bg-surface border border-strong shadow-2xl overflow-hidden transition-all duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] ${
+        className={`w-[412px] rounded-modal bg-surface border border-strong shadow-[0_14px_32px_-12px_rgba(0,0,0,0.58)] overflow-hidden transition-all duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] ${
           visible ? "opacity-100 scale-100 translate-y-0" : "opacity-0 scale-[0.975] translate-y-2"
         }`}
       >

@@ -249,13 +249,14 @@ export default function App() {
       {/* Layer 3: 68px Architectural Full-Width Console Bar */}
       <ConsoleBar />
 
-      {/* Minimal Selectable Toast Notification (selectable text + dedicated dismiss button) */}
+      {/* Minimal Selectable Toast Notification (bottom-right above 68px ConsoleBar) */}
       {toastMessage && (
         <div
           role="status"
           aria-live="polite"
-          className="toast-enter fixed top-[60px] left-1/2 -translate-x-1/2 z-50 max-w-[min(560px,90vw)] pl-3.5 pr-2 py-1.5 rounded-control bg-elevated/95 backdrop-blur-md border border-strong text-body-sm text-ink-primary shadow-xl flex items-center gap-2.5"
+          className="toast-enter fixed bottom-[80px] right-4 z-50 max-w-[min(440px,90vw)] pl-3 pr-2 py-2 rounded-cover bg-elevated/95 backdrop-blur-md border border-strong text-body-sm text-ink-primary shadow-[0_10px_24px_-8px_rgba(0,0,0,0.52)] flex items-center gap-2.5"
         >
+          <span className="w-1.5 h-1.5 rounded-full bg-signal shrink-0" />
           <span className="select-text break-words">{toastMessage}</span>
           <button
             type="button"

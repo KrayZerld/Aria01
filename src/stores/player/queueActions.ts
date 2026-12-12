@@ -15,19 +15,28 @@ export function createSingleQueueKey(track: Track): string {
   return `q-${queueKeyCounter++}-${track.id}`;
 }
 
+export function uniqueFmTracks(batch: Track[], excluded?: ReadonlySet<number>): Track[] {
+  const seen = new Set<number>();
+  return batch.filter((track) => {
+    if (!track.playable || excluded?.has(track.id) || seen.has(track.id)) return false;
+    seen.add(track.id);
+    return true;
+  });
+}
+
 export function mergeAndTrimFmQueue(
   currentQueue: Track[],
   currentKeys: string[],
   currentIndex: number,
-  batch: Track[]
+  batch: Track[],
+  dismissed?: ReadonlySet<number>
 ): {
   queue: Track[];
   queueKeys: string[];
   currentIndex: number;
 } | null {
   const existingIds = new Set(currentQueue.map((t) => t.id));
-  const fresh = batch.filter((t) => t.playable && !existingIds.has(t.id));
-  const additions = fresh.length > 0 ? fresh : batch.filter((t) => t.playable);
+  const additions = uniqueFmTracks(batch, dismissed).filter((t) => !existingIds.has(t.id));
   if (additions.length === 0) return null;
 
   let mergedQueue = [...currentQueue, ...additions];

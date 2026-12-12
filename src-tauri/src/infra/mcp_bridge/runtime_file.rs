@@ -96,7 +96,7 @@ mod tests {
             port: 55123,
             token: generate_token(),
             pid: std::process::id(),
-            version: "0.2.2".into(),
+            version: env!("CARGO_PKG_VERSION").into(),
             started_at: 1_700_000_000_000,
         };
         write_runtime_info_atomic(&path, &info).expect("write runtime info");

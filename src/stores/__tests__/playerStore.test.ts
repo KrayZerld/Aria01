@@ -73,6 +73,8 @@ import { useNavStore } from "@/stores/useNavStore";
 import { useOverlayStore } from "@/stores/useOverlayStore";
 import { usePlaybackProgressStore } from "@/stores/usePlaybackProgressStore";
 import {
+  dismissFmTrack,
+  filterFmRecommendations,
   resetPlayerInternalsForTest,
   setShuffleRngForTest,
   usePlayerStore,
@@ -276,6 +278,186 @@ describe("usePlayerStore resilience & lifecycle", () => {
     ]);
     expect(usePlayerStore.getState().currentIndex).toBe(2);
     expect(usePlayerStore.getState().currentTrack?.id).toBe(2);
+  });
+
+  it("discards a late refill after leaving and restarting FM", async () => {
+    const api = hoisted.mockTauriApi;
+    api.audioResolve.mockImplementation(async (t: Track) => makeResolved(t.id));
+    let finishOld!: (tracks: Track[]) => void;
+    const oldBatch = new Promise<Track[]>((resolve) => {
+      finishOld = resolve;
+    });
+    api.neteasePersonalFm.mockReturnValueOnce(oldBatch).mockResolvedValueOnce([makeTrack(4)]);
+    const player = usePlayerStore.getState();
+    await player.startFmPlayback([makeTrack(1)]);
+    await player.playTrackFromList([makeTrack(2)], 0);
+    await player.startFmPlayback([makeTrack(3)]);
+    finishOld([makeTrack(5)]);
+    await oldBatch;
+    expect(api.neteasePersonalFm).toHaveBeenCalledTimes(2);
+    expect(usePlayerStore.getState().queue.map((t) => t.id)).toEqual([3, 4]);
+  });
+
+  it("backs off empty FM refills during time updates and retries after 10 seconds", async () => {
+    const api = hoisted.mockTauriApi;
+    api.audioResolve.mockImplementation(async (t: Track) => makeResolved(t.id));
+    api.neteasePersonalFm.mockResolvedValueOnce([]).mockResolvedValueOnce([makeTrack(2)]);
+    const player = usePlayerStore.getState();
+    await player.initPlayer();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(100_000);
+    try {
+      await player.startFmPlayback([makeTrack(1)]);
+      const callbacks = hoisted.getCallbacks()!;
+      clock.mockReturnValue(109_999);
+      callbacks.onTimeUpdate(190, 200);
+      expect(api.neteasePersonalFm).toHaveBeenCalledTimes(1);
+      clock.mockReturnValue(110_000);
+      callbacks.onTimeUpdate(191, 200);
+      expect(api.neteasePersonalFm).toHaveBeenCalledTimes(2);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it("allows manual next during FM error backoff", async () => {
+    const api = hoisted.mockTauriApi;
+    api.audioResolve.mockImplementation(async (t: Track) => makeResolved(t.id));
+    api.neteasePersonalFm.mockRejectedValueOnce(new Error("offline")).mockResolvedValueOnce([makeTrack(2)]);
+    const player = usePlayerStore.getState();
+    await player.initPlayer();
+    await player.startFmPlayback([makeTrack(1)]);
+    hoisted.getCallbacks()!.onTimeUpdate(190, 200);
+    expect(api.neteasePersonalFm).toHaveBeenCalledTimes(1);
+    await player.playNext(false);
+    expect(usePlayerStore.getState().currentTrack?.id).toBe(2);
+  });
+
+  it("repeats the FM tail on auto-end but lets manual next fetch another track", async () => {
+    const api = hoisted.mockTauriApi;
+    api.audioResolve.mockImplementation(async (t: Track) => makeResolved(t.id));
+    api.neteasePersonalFm.mockResolvedValueOnce([makeTrack(2)]);
+    const track = makeTrack(1);
+    usePlayerStore.setState({
+      queue: [track],
+      queueKeys: ["q-1"],
+      currentIndex: 0,
+      currentTrack: track,
+      resolvedAudio: makeResolved(1),
+      isFmMode: true,
+      playMode: "loopOne",
+    });
+    await usePlayerStore.getState().playNext(true);
+    expect(api.neteasePersonalFm).not.toHaveBeenCalled();
+    expect(hoisted.mockAudioEngine.seek).toHaveBeenCalledWith(0);
+    expect(usePlayerStore.getState().currentTrack?.id).toBe(1);
+    await usePlayerStore.getState().playNext(false);
+    expect(usePlayerStore.getState().currentTrack?.id).toBe(2);
+  });
+
+  it("deduplicates the initial FM selection and new recommendations in order", async () => {
+    const api = hoisted.mockTauriApi;
+    api.audioResolve.mockImplementation(async (t: Track) => makeResolved(t.id));
+    api.neteasePersonalFm.mockResolvedValueOnce([makeTrack(2), makeTrack(3), makeTrack(3)]);
+    await usePlayerStore.getState().startFmPlayback([makeTrack(1), makeTrack(1), makeTrack(2)], 2);
+    const state = usePlayerStore.getState();
+    expect(state.queue.map((t) => t.id)).toEqual([1, 2, 3]);
+    expect(state.currentIndex).toBe(1);
+    expect(state.currentTrack?.id).toBe(2);
+    expect(state.queueKeys).toHaveLength(3);
+  });
+
+  it("backs off fully duplicate FM batches without appending them", async () => {
+    const api = hoisted.mockTauriApi;
+    api.audioResolve.mockImplementation(async (t: Track) => makeResolved(t.id));
+    api.neteasePersonalFm.mockResolvedValueOnce([makeTrack(1), makeTrack(1)]);
+    const player = usePlayerStore.getState();
+    await player.initPlayer();
+    await player.startFmPlayback([makeTrack(1)]);
+    hoisted.getCallbacks()!.onTimeUpdate(190, 200);
+    expect(api.neteasePersonalFm).toHaveBeenCalledTimes(1);
+    expect(usePlayerStore.getState().queue).toHaveLength(1);
+  });
+
+  it("removes the original FM entry without restarting the track selected during refill", async () => {
+    const api = hoisted.mockTauriApi;
+    api.audioResolve.mockImplementation(async (t: Track) => makeResolved(t.id));
+    let finish!: (tracks: Track[]) => void;
+    api.neteasePersonalFm.mockReturnValueOnce(
+      new Promise<Track[]>((resolve) => { finish = resolve; })
+    );
+    const player = usePlayerStore.getState();
+    await player.startFmPlayback([makeTrack(1), makeTrack(2)]);
+    const nextKey = usePlayerStore.getState().queueKeys[1];
+    const removal = player.trashCurrentFmTrack();
+    await player.playNext(false);
+    player.seek(37);
+    finish([makeTrack(1), makeTrack(3)]);
+    await removal;
+    const state = usePlayerStore.getState();
+    expect(state.queue.map((t) => t.id)).toEqual([2, 3]);
+    expect(state.currentTrack?.id).toBe(2);
+    expect(state.currentIndex).toBe(0);
+    expect(state.queueKeys[0]).toBe(nextKey);
+    expect(usePlaybackProgressStore.getState().currentTimeSec).toBe(37);
+    expect(hoisted.mockAudioEngine.load).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not remove the same song from a replacement playlist", async () => {
+    const api = hoisted.mockTauriApi;
+    api.audioResolve.mockImplementation(async (t: Track) => makeResolved(t.id));
+    let finish!: (tracks: Track[]) => void;
+    api.neteasePersonalFm.mockReturnValueOnce(
+      new Promise<Track[]>((resolve) => { finish = resolve; })
+    );
+    const player = usePlayerStore.getState();
+    await player.startFmPlayback([makeTrack(1)]);
+    const removal = player.trashCurrentFmTrack();
+    await player.playTrackFromList([makeTrack(1), makeTrack(2)], 0);
+    finish([makeTrack(3)]);
+    await removal;
+    const state = usePlayerStore.getState();
+    expect(state.isFmMode).toBe(false);
+    expect(state.queue.map((t) => t.id)).toEqual([1, 2]);
+    expect(state.currentTrack?.id).toBe(1);
+  });
+
+  it("carries preview dismissals into the initial FM queue and later refills", async () => {
+    const api = hoisted.mockTauriApi;
+    api.audioResolve.mockImplementation(async (t: Track) => makeResolved(t.id));
+    api.neteasePersonalFm.mockResolvedValueOnce([makeTrack(1), makeTrack(3)]);
+    dismissFmTrack(makeTrack(1));
+    expect(filterFmRecommendations([makeTrack(1)])).toEqual([]);
+    const batch = [makeTrack(1), makeTrack(2)];
+    expect(filterFmRecommendations(batch)).toEqual([makeTrack(2)]);
+    await usePlayerStore.getState().startFmPlayback(batch, 1);
+    expect(usePlayerStore.getState().queue.map((t) => t.id)).toEqual([2, 3]);
+    expect(api.neteaseFmTrash).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps preview dismissals on profile refresh but clears them on account change", () => {
+    const profile = { userId: 1, nickname: "A", avatarUrl: "", vipType: 0 };
+    useAuthStore.setState({ profile });
+    dismissFmTrack(makeTrack(1));
+    useAuthStore.setState({ profile: { ...profile, nickname: "B" } });
+    expect(filterFmRecommendations([makeTrack(1)])).toEqual([]);
+    useAuthStore.setState({ profile: { ...profile, userId: 2 } });
+    expect(filterFmRecommendations([makeTrack(1)])).toEqual([makeTrack(1)]);
+  });
+
+  it("keeps a dismissed FM track out of the current and subsequent refills", async () => {
+    const api = hoisted.mockTauriApi;
+    api.audioResolve.mockImplementation(async (t: Track) => makeResolved(t.id));
+    api.neteasePersonalFm
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([makeTrack(1), makeTrack(2)])
+      .mockResolvedValueOnce([makeTrack(1), makeTrack(3)]);
+    const player = usePlayerStore.getState();
+    await player.startFmPlayback([makeTrack(1), makeTrack(2)]);
+    await player.trashCurrentFmTrack();
+    expect(usePlayerStore.getState().queue.map((t) => t.id)).toEqual([2]);
+    await player.playNext(false);
+    expect(usePlayerStore.getState().queue.map((t) => t.id)).toEqual([2, 3]);
+    expect(usePlayerStore.getState().currentTrack?.id).toBe(3);
   });
 
   it("auto-refills Personal FM queue to keep 4 upcoming tracks and supports fm_trash skip", async () => {

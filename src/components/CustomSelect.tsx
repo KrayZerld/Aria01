@@ -173,7 +173,7 @@ export function CustomSelect<T extends string | number>({
           id={listboxId}
           role="listbox"
           aria-label={ariaLabel}
-          className="absolute right-0 mt-1 min-w-full w-max max-w-[260px] z-40 py-1 rounded-control bg-elevated border border-strong shadow-2xl"
+          className="absolute right-0 mt-1 min-w-full w-max max-w-[260px] z-40 py-1 rounded-modal bg-elevated border border-strong shadow-[0_10px_24px_-10px_rgba(0,0,0,0.52)]"
         >
           {options.map((opt, idx) => {
             const isSelected = opt.value === value;

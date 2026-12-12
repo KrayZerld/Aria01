@@ -14,8 +14,11 @@ import { PersonalFmSkeleton } from "@/components/PageSkeletons";
 import { getErrorMessage, tauriApi } from "@/services/tauriApi";
 import { useAuthStore } from "@/stores/useAuthStore";
 import { useNavStore } from "@/stores/useNavStore";
-import { usePlayerStore } from "@/stores/usePlayerStore";
-import { useToastStore } from "@/stores/useToastStore";
+import {
+  dismissFmTrack,
+  filterFmRecommendations,
+  usePlayerStore,
+} from "@/stores/usePlayerStore";
 import type { Track } from "@/types/music";
 import { qualityDisplayName } from "@/utils/format";
 
@@ -56,7 +59,6 @@ export function PersonalFmPage() {
     }))
   );
   const navigate = useNavStore((s) => s.navigate);
-  const showToast = useToastStore((s) => s.showToast);
   const usingLiveFmQueue =
     isFmMode &&
     queue.length > 0 &&
@@ -85,16 +87,18 @@ export function PersonalFmPage() {
       }
       setLoading(true);
       setError(null);
+      const isCurrentRequest = () =>
+        reqIdRef.current === myReqId &&
+        useAuthStore.getState().profile?.userId === profile.userId;
       try {
         const firstBatch = await tauriApi.neteasePersonalFm();
-        if (reqIdRef.current !== myReqId) return;
-        let list = firstBatch;
+        if (!isCurrentRequest()) return;
+        let list = filterFmRecommendations(firstBatch);
         // Fetch a second FM batch when initial batch has < 5 tracks so 1 active + 4 upcoming stay filled
-        if (list.length > 0 && list.length < 5) {
+        if (firstBatch.length > 0 && list.length < 5) {
           const extra = await tauriApi.neteasePersonalFm().catch(() => []);
-          if (reqIdRef.current !== myReqId) return;
-          const seen = new Set(list.map((t) => t.id));
-          list = [...list, ...extra.filter((t) => !seen.has(t.id))];
+          if (!isCurrentRequest()) return;
+          list = filterFmRecommendations([...list, ...extra]);
         }
         setBatch(list);
         setPointer(0);
@@ -106,10 +110,10 @@ export function PersonalFmPage() {
           }
         }
       } catch (err) {
-        if (reqIdRef.current !== myReqId) return;
+        if (!isCurrentRequest()) return;
         setError(getErrorMessage(err));
       } finally {
-        if (reqIdRef.current === myReqId) {
+        if (isCurrentRequest()) {
           setLoading(false);
         }
       }
@@ -202,7 +206,7 @@ export function PersonalFmPage() {
   const upcomingTracks = usingLiveFmQueue
     ? queue.slice(currentIndex + 1, currentIndex + 5)
     : batch.slice(pointer + 1, pointer + 5);
-  const isCurrentFm = currentTrackId === activeTrack.id;
+  const isCurrentFm = usingLiveFmQueue && currentTrackId === activeTrack.id;
   const isLiked = likedIds.has(activeTrack.id);
 
   const handlePlayToggle = () => {
@@ -232,13 +236,8 @@ export function PersonalFmPage() {
       void trashCurrentFmTrack();
       return;
     }
-    const trashedId = activeTrack.id;
-    const trashedName = activeTrack.name;
-    void tauriApi.neteaseFmTrash(trashedId).catch((err) => {
-      showToast(`FM 移出反馈失败：${getErrorMessage(err)}`);
-    });
-    showToast(`已移出不喜欢：${trashedName}`);
-    const remaining = batch.filter((t) => t.id !== trashedId);
+    dismissFmTrack(activeTrack);
+    const remaining = filterFmRecommendations(batch);
     if (remaining.length === 0) {
       setBatch([]);
       setPointer(0);

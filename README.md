@@ -4,7 +4,7 @@
 >
 > 基于 **Tauri V2 + Rust + React 18 + TypeScript + Tailwind CSS** 构建，零侧边栏干扰，专注聆听体验、排版质感与本地原生性能。
 
-[![Version](https://img.shields.io/badge/version-v0.2.2-ff3b1f?style=flat-square)](https://github.com/KrayZerld/Aria01/releases)
+[![Version](https://img.shields.io/badge/version-v0.2.3-ff3b1f?style=flat-square)](https://github.com/KrayZerld/Aria01/tree/v0.2.3)
 [![Tauri](https://img.shields.io/badge/Tauri-v2-24C8D8?style=flat-square)](https://v2.tauri.app/)
 [![License](https://img.shields.io/badge/license-Apache--2.0-3f3f46?style=flat-square)](./LICENSE)
 
@@ -53,7 +53,7 @@
 | | **Web Audio API / Canvas 2D / `fast-average-color` / Lucide** | 4 档 EQ 滤波器链与防爆音增益、4K 示波器实时绘制、封面主色提取与极简线性图标。 |
 | **构建与测试** | **Vite 6** | 毫秒级开发热更新与生产前端资源打包。 |
 | | **pnpm** | 高效前端包管理与脚本调度。 |
-| | **Vitest** | 前端状态机、音频引擎、虚拟列表与 IPC 契约单元测试（60 项用例）。 |
+| | **Vitest** | 前端状态机、私人 FM、音频引擎、虚拟列表与 IPC 契约单元测试（71 项用例）。 |
 | | **`cargo test` / `cargo clippy` / `cargo fmt`** | Rust 后端单元测试（66 项用例）、零警告严格静态检查与格式校验。 |
 
 ---
@@ -109,14 +109,14 @@ Aria01/
 
 ## 快速使用（Windows 绿色便携版）
 
-1. 前往 [Releases](https://github.com/KrayZerld/Aria01/releases) 页面下载 `Aria01-v0.2.2-windows-x64-portable.zip`；
-2. 解压至任意目录，双击运行 `Aria01.exe` 即可使用（无需安装，卸载直接删除目录即可）；
-3. **系统要求**：Windows 10 / 11 (x64)，需具备系统自带的 Microsoft Edge WebView2 Runtime。
+1. 在 [Releases](https://github.com/KrayZerld/Aria01/releases) 查找 `Aria01-v0.2.3-windows-x64-portable.zip`。如该版本仅提供[源码标签](https://github.com/KrayZerld/Aria01/tree/v0.2.3)，可按下方「本地开发与构建」步骤生成可执行文件。
+2. 解压后双击 `Aria01.exe` 即可运行。程序无需安装，播放设置和缓存仍会写入当前用户的数据目录。
+3. 运行环境为 Windows 10 / 11（x64），需安装 Microsoft Edge WebView2 Runtime。
 
 > 可通过同批次发布的 `SHA256SUMS.txt` 校验压缩包完整性：
 >
 > ```powershell
-> Get-FileHash .\Aria01-v0.2.2-windows-x64-portable.zip -Algorithm SHA256
+> Get-FileHash .\Aria01-v0.2.3-windows-x64-portable.zip -Algorithm SHA256
 > ```
 
 ---
@@ -195,6 +195,11 @@ pnpm tauri build --no-bundle
 ---
 
 ## 版本演进
+
+* **v0.2.3**
+  * **私人 FM** 在预览和播放时过滤重复曲目。点击「不喜欢」后立即切歌，播放器仍会移除原曲并保留新曲的进度。本地排除记录保存在内存中，切换账号时清空。
+  * **补歌与循环** 切换队列后忽略旧请求的结果。自动补歌失败或没有新曲时，等待 10 秒再允许自动重试。手动切歌可立即请求，单曲循环时自然播完仍重播当前歌曲。
+  * **Windows 桌面体验** 更新应用图标，托盘图标随任务栏深浅主题切换。扩大窗口控制按钮的点击区域，将通知移至右下角播放栏上方。
 
 * **v0.2.2**
   * **本地 AI DJ 桥接（MCP）与模块化拆分**：新增默认关闭的本地回环 MCP 桥接（`infra/mcp_bridge/`），支持只读曲库/歌词查询、DJ 选曲下一首插队（含队列与暗房页选曲理由徽章）、静默唤醒开播、令牌一键轮换、16 并发连接上限及红心状态跨端实时同步。

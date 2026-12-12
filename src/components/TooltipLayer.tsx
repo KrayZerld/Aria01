@@ -253,7 +253,7 @@ export function TooltipLayer() {
     <div
       ref={tipRef}
       role="tooltip"
-      className="tooltip-enter pointer-events-none fixed z-[70] max-w-[280px] px-2.5 py-1.5 rounded-control bg-elevated/95 backdrop-blur-md border border-strong text-caption text-ink-primary shadow-[0_10px_28px_rgba(0,0,0,0.68)] flex items-center gap-2 leading-snug select-none"
+      className="tooltip-enter pointer-events-none fixed z-[70] max-w-[280px] px-2.5 py-1.5 rounded-control bg-elevated/95 backdrop-blur-md border border-strong text-caption text-ink-primary shadow-[0_8px_20px_-6px_rgba(0,0,0,0.52)] flex items-center gap-2 leading-snug select-none"
       style={
         pos
           ? { left: Math.round(pos.left), top: Math.round(pos.top) }
@@ -262,7 +262,7 @@ export function TooltipLayer() {
     >
       <span className="break-words">{active.text}</span>
       {active.kbd && (
-        <kbd className="shrink-0 font-mono-num text-[10px] leading-none text-ink-muted bg-canvas/80 border border-hairline rounded-[2px] px-1.5 py-[3px]">
+        <kbd className="swiss-kbd shrink-0">
           {active.kbd}
         </kbd>
       )}

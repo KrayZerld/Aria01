@@ -31,9 +31,11 @@
   --danger: #ef4444;
   --danger-rgb: 239 68 68;
 
-  /* Sharp Gallery Precision Radii */
-  --radius-cover: 2px;
+  /* Sharp Gallery Precision Radii (Control 3px / Card & Avatar 4px / Modal 6px) */
   --radius-control: 3px;
+  --radius-cover: 4px;
+  --radius-modal: 6px;
+  --ease-swiss: cubic-bezier(0.22, 1, 0.36, 1);
 
   /* Architectural Shell Dimensions */
   --masthead-h: 48px;

@@ -242,7 +242,9 @@ export function Masthead() {
 
   return (
     <header
-      className={`relative z-40 h-[var(--masthead-h)] shrink-0 flex items-center justify-between px-5 2xl:px-7 border-b select-none transition-colors duration-300 ${
+      className={`relative z-40 h-[var(--masthead-h)] shrink-0 flex items-center justify-between pl-5 2xl:pl-7 ${
+        isMac ? "pr-5 2xl:pr-7" : "pr-0"
+      } border-b select-none transition-colors duration-300 ${
         heroOpen
           ? "bg-darkroom border-white/[0.06]"
           : "bg-surface border-hairline"
@@ -336,7 +338,7 @@ export function Masthead() {
       <div data-tauri-drag-region className="flex-1 h-full min-w-[24px]" />
 
       {/* Right: Inline Search + Account/Settings + Window Controls */}
-      <div className="flex items-center gap-2.5 shrink-0">
+      <div className="flex items-center gap-2.5 h-full shrink-0">
         {/* Inline Expandable Search */}
         <form onSubmit={handleSearch} className="flex items-center">
           <div
@@ -416,14 +418,14 @@ export function Masthead() {
 
         {/* Windows / Linux Frameless Controls (macOS uses native Overlay traffic lights via tauri.macos.conf.json) */}
         {!isMac && (
-          <div className="flex items-center border-l border-hairline pl-2 ml-0.5">
+          <div className="flex items-center h-full border-l border-hairline ml-1">
             <button
               type="button"
               onClick={handleMinimize}
               aria-label="最小化"
               data-tooltip="最小化"
               data-tooltip-side="bottom"
-              className="w-7 h-7 flex items-center justify-center rounded-control text-ink-muted hover:text-ink-primary hover:bg-white/[0.05] transition-colors"
+              className="w-[42px] h-full flex items-center justify-center text-ink-muted hover:text-ink-primary hover:bg-white/[0.06] transition-colors"
             >
               <Minus className="w-3.5 h-3.5 stroke-[1.75]" />
             </button>
@@ -433,7 +435,7 @@ export function Masthead() {
               aria-label={maximized ? "还原" : "最大化"}
               data-tooltip={maximized ? "还原窗口" : "最大化"}
               data-tooltip-side="bottom"
-              className="w-7 h-7 flex items-center justify-center rounded-control text-ink-muted hover:text-ink-primary hover:bg-white/[0.05] transition-colors"
+              className="w-[42px] h-full flex items-center justify-center text-ink-muted hover:text-ink-primary hover:bg-white/[0.06] transition-colors"
             >
               {maximized ? (
                 <Copy className="w-3 h-3 stroke-[1.75]" />
@@ -447,7 +449,7 @@ export function Masthead() {
               aria-label="关闭"
               data-tooltip="关闭"
               data-tooltip-side="bottom"
-              className="w-7 h-7 flex items-center justify-center rounded-control text-ink-muted hover:text-white hover:bg-signal transition-colors"
+              className="w-[42px] h-full flex items-center justify-center text-ink-muted hover:text-white hover:bg-[#ff3b1f] transition-colors"
             >
               <X className="w-3.5 h-3.5 stroke-[1.75]" />
             </button>

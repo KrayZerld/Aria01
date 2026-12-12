@@ -92,10 +92,10 @@ export function AboutPage() {
               <span className="text-[28px] font-semibold tracking-[-0.03em] text-ink-primary leading-none">
                 Aria01
               </span>
-              <span className="px-2 py-0.5 rounded-cover border border-strong font-mono-num text-caption text-ink-primary leading-none">
+              <span className="px-2 py-0.5 rounded-control border border-strong font-mono-num text-caption text-ink-primary leading-none">
                 v{APP_VERSION}
               </span>
-              <span className="px-2 py-0.5 rounded-cover border border-hairline font-mono-num text-micro tracking-[0.06em] text-ink-secondary leading-none">
+              <span className="px-2 py-0.5 rounded-control border border-hairline font-mono-num text-micro tracking-[0.06em] text-ink-secondary leading-none">
                 APACHE-2.0
               </span>
             </div>
