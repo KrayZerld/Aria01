@@ -1,7 +1,8 @@
+use crate::infra::atomic_json::write_json_atomic;
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, File};
-use std::io::Write;
+use std::fs;
 use std::path::PathBuf;
+#[cfg(test)]
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -10,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::netease::models::{QualityLevel, Track};
 
 const MAX_PERSISTED_QUEUE: usize = 300;
+#[cfg(test)]
 static FLUSH_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -25,6 +27,10 @@ pub struct AppSettings {
     pub minimize_to_tray: bool,
     #[serde(default = "default_eq_preset")]
     pub eq_preset: String,
+    #[serde(default = "default_track_fade_enabled")]
+    pub track_fade_enabled: bool,
+    #[serde(default)]
+    pub loudness_normalization: bool,
     #[serde(default = "default_audio_cache_mb")]
     pub audio_cache_limit_mb: u64,
     #[serde(default = "default_cover_cache_mb")]
@@ -41,6 +47,10 @@ fn default_minimize_to_tray() -> bool {
 
 fn default_eq_preset() -> String {
     "flat".to_string()
+}
+
+fn default_track_fade_enabled() -> bool {
+    true
 }
 
 fn default_audio_cache_mb() -> u64 {
@@ -76,6 +86,8 @@ impl Default for AppSettings {
             follow_system_proxy: false,
             minimize_to_tray: default_minimize_to_tray(),
             eq_preset: default_eq_preset(),
+            track_fade_enabled: default_track_fade_enabled(),
+            loudness_normalization: false,
             audio_cache_limit_mb: default_audio_cache_mb(),
             cover_cache_limit_mb: default_cover_cache_mb(),
             mcp_bridge_enabled: false,
@@ -84,15 +96,7 @@ impl Default for AppSettings {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct WindowGeometry {
-    pub width: u32,
-    pub height: u32,
-    pub x: i32,
-    pub y: i32,
-    pub maximized: bool,
-}
+pub use crate::shell::window_geometry::WindowGeometry;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -139,6 +143,8 @@ pub struct PersistedState {
     pub window: Option<WindowGeometry>,
     #[serde(default)]
     pub playback: PlaybackSnapshot,
+    #[serde(default)]
+    pub device_id: Option<String>,
 }
 
 #[derive(Clone)]
@@ -219,6 +225,44 @@ impl StateStore {
         })
     }
 
+    /// Returns a persisted stable EAPI deviceId, generating and saving one on first launch.
+    pub fn get_or_init_device_id<F>(&self, generator: F) -> String
+    where
+        F: FnOnce() -> String,
+    {
+        if let Ok(guard) = self.state.lock() {
+            if let Some(id) = guard
+                .device_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return id.to_string();
+            }
+        }
+        let generated = generator();
+        let saved = generated.clone();
+        if let Err(err) = self.update_and_flush(|state| {
+            if state
+                .device_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_none()
+            {
+                state.device_id = Some(saved);
+            }
+        }) {
+            tracing::warn!("Failed persisting generated device_id: {err}");
+        }
+        self.state
+            .lock()
+            .ok()
+            .and_then(|g| g.device_id.clone())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(generated)
+    }
+
     /// Atomically persists the mutated state to disk BEFORE committing it to memory,
     /// so any disk/IO failure never leaves runtime memory diverged from persisted state.
     fn update_and_flush<F>(&self, mutate: F) -> Result<(), String>
@@ -231,31 +275,10 @@ impl StateStore {
             guard.clone()
         };
         mutate(&mut candidate);
-        let json = serde_json::to_string_pretty(&candidate).map_err(|e| e.to_string())?;
-        self.write_json_atomic(&json)?;
+        write_json_atomic(&self.path, &candidate)?;
         let mut guard = self.state.lock().map_err(|_| "state lock poisoned")?;
         *guard = candidate;
         Ok(())
-    }
-
-    fn write_json_atomic(&self, json: &str) -> Result<(), String> {
-        let seq = FLUSH_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp = self
-            .path
-            .with_extension(format!("json.{}.{}.tmp", std::process::id(), seq));
-
-        let write_res = (|| -> Result<(), String> {
-            let mut file = File::create(&tmp).map_err(|e| e.to_string())?;
-            file.write_all(json.as_bytes()).map_err(|e| e.to_string())?;
-            file.sync_all().map_err(|e| e.to_string())?;
-            drop(file);
-            fs::rename(&tmp, &self.path).map_err(|e| e.to_string())
-        })();
-
-        if write_res.is_err() {
-            let _ = fs::remove_file(&tmp);
-        }
-        write_res
     }
 }
 
@@ -431,6 +454,8 @@ mod tests {
         let parsed: AppSettings = serde_json::from_str(legacy).unwrap();
         assert!(parsed.minimize_to_tray);
         assert_eq!(parsed.eq_preset, "flat");
+        assert!(parsed.track_fade_enabled);
+        assert!(!parsed.loudness_normalization);
         assert_eq!(parsed.audio_cache_limit_mb, 2048);
     }
 

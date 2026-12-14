@@ -8,8 +8,12 @@ import type {
   BackendErrorCode,
   BackendErrorPayload,
   CacheStats,
+  CloudImportReport,
   HibernateSnapshot,
   LivePlaybackState,
+  LocalAlbumToggleResult,
+  LocalLibrarySnapshot,
+  LocalPlaylist,
   LyricLine,
   McpBridgeStatus,
   McpCommandAck,
@@ -19,6 +23,9 @@ import type {
   QualityLevel,
   ResolvedAudio,
   SearchResult,
+  SyncOptions,
+  SyncPreview,
+  SyncReport,
   Track,
   UserProfile,
   WakeupPayload,
@@ -164,14 +171,11 @@ export const tauriApi = {
     }),
   neteaseFmTrash: (trackId: number) =>
     invokeTyped<void>("netease_fm_trash", { trackId }),
-  neteaseScrobble: (trackId: number, sourceId: number, playedSecs: number) =>
-    invokeTyped<void>("netease_scrobble", { trackId, sourceId, playedSecs }),
   neteaseSubscribePlaylist: (playlistId: number, subscribe: boolean) =>
     invokeTyped<void>("netease_subscribe_playlist", { playlistId, subscribe }),
   neteaseUserAlbums: () => invokeTyped<AlbumSummary[]>("netease_user_albums"),
   neteaseSubscribeAlbum: (albumId: number, subscribe: boolean) =>
     invokeTyped<void>("netease_subscribe_album", { albumId, subscribe }),
-  neteaseRecentSongs: () => invokeTyped<Track[]>("netease_recent_songs"),
   neteaseSearch: (
     keywords: string,
     searchType: number,
@@ -218,4 +222,34 @@ export const tauriApi = {
     invokeTyped<void>("mcp_sync_live_state", { liveState }),
   mcpCommandAck: (ack: McpCommandAck) =>
     invokeTyped<void>("mcp_command_ack", { ack }),
+
+  // Local-First Library & Explicit Cloud Sync
+  localHistoryGet: () => invokeTyped<Track[]>("local_history_get"),
+  localHistoryRecord: (track: Track) => invokeTyped<Track[]>("local_history_record", { track }),
+  localLibraryGet: () => invokeTyped<LocalLibrarySnapshot>("local_library_get"),
+  localPlaylistCreate: (name: string, description?: string) =>
+    invokeTyped<LocalPlaylist>("local_playlist_create", {
+      name,
+      description: description ?? undefined,
+    }),
+  localPlaylistUpdate: (id: string, name: string, description?: string) =>
+    invokeTyped<LocalPlaylist>("local_playlist_update", {
+      id,
+      name,
+      description: description !== undefined ? description : undefined,
+    }),
+  localPlaylistDelete: (id: string) =>
+    invokeTyped<LocalLibrarySnapshot>("local_playlist_delete", { id }),
+  localPlaylistAddTracks: (id: string, tracks: Track[]) =>
+    invokeTyped<LocalPlaylist>("local_playlist_add_tracks", { id, tracks }),
+  localPlaylistRemoveTracks: (id: string, trackIds: number[]) =>
+    invokeTyped<LocalPlaylist>("local_playlist_remove_tracks", { id, trackIds }),
+  localAlbumToggle: (album: AlbumSummary) =>
+    invokeTyped<LocalAlbumToggleResult>("local_album_toggle", { album }),
+  localLibrarySyncPreview: (uid: number, options: SyncOptions) =>
+    invokeTyped<SyncPreview>("local_library_sync_preview", { uid, options }),
+  localLibrarySyncPush: (uid: number, options: SyncOptions) =>
+    invokeTyped<SyncReport>("local_library_sync_push", { uid, options }),
+  localLibraryImportFromCloud: (uid: number) =>
+    invokeTyped<CloudImportReport>("local_library_import_from_cloud", { uid }),
 };

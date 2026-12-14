@@ -5,14 +5,14 @@ import { useNavStore } from "@/stores/useNavStore";
 import { useOverlayStore } from "@/stores/useOverlayStore";
 import { usePlaybackProgressStore } from "@/stores/usePlaybackProgressStore";
 import { createQueueKeys } from "@/stores/player/queueActions";
-import type { ScrobbleTracker } from "@/stores/player/scrobble";
+import type { ListeningHistoryTracker } from "@/stores/player/history";
 import type { ShuffleDeck } from "@/stores/player/shuffle";
 import type { DjPickMeta, LyricLine, PlayMode, Track } from "@/types/music";
 import { findActiveLyricIndex } from "@/utils/format";
 
 export interface BootstrapDeps {
   getNonce: () => number;
-  scrobble: ScrobbleTracker;
+  historyTracker: ListeningHistoryTracker;
   shuffleDeck: ShuffleDeck;
   applyState: (patch: {
     queue: Track[];
@@ -71,7 +71,7 @@ export async function restorePlayerSession(deps: BootstrapDeps): Promise<void> {
       : 0.78;
     audioEngine.setVolume(safeVolume);
     audioEngine.setMuted(snap.muted);
-    deps.scrobble.syncCursor(restoredTimeSec);
+    deps.historyTracker.syncCursor(restoredTimeSec);
 
     const queueKeys = createQueueKeys(snap.queue);
     deps.shuffleDeck.reset();

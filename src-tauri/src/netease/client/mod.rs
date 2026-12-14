@@ -1,5 +1,7 @@
 mod catalog;
 mod library;
+pub(crate) use library::PagedResult;
+mod mutations;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -21,6 +23,7 @@ use crate::netease::parser::{
 const WEB_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const EAPI_UA: &str = "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36";
 
+#[derive(Clone)]
 struct ClientState {
     api_http: reqwest::Client,
     stream_http: reqwest::Client,
@@ -43,12 +46,17 @@ impl NeteaseClient {
     pub fn new(
         follow_system_proxy: bool,
         initial_cookie: Option<String>,
+        device_id: Option<String>,
     ) -> Result<Self, NeteaseError> {
         let (api_http, stream_http, audio_proxy_http, cover_http) =
             build_http_clients(follow_system_proxy)?;
         let cookies = initial_cookie
             .map(|c| filter_essential_cookies(&parse_cookie_header(&c)))
             .unwrap_or_default();
+        let resolved_device_id = device_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(generate_device_id);
 
         Ok(Self {
             state: Arc::new(RwLock::new(ClientState {
@@ -58,7 +66,7 @@ impl NeteaseClient {
                 cover_http,
                 follow_system_proxy,
                 cookies,
-                device_id: generate_device_id(),
+                device_id: resolved_device_id,
             })),
             proxy_update_lock: Arc::new(AsyncMutex::new(())),
         })
@@ -156,6 +164,7 @@ impl NeteaseClient {
 
         let eapi_data = self
             .post_eapi_with_cookies(
+                "https://interface3.music.163.com",
                 "/eapi/w/nuser/account/get",
                 "/api/w/nuser/account/get",
                 json!({}),
@@ -178,6 +187,18 @@ impl NeteaseClient {
     pub async fn clear_cookies(&self) {
         let mut guard = self.state.write().await;
         guard.cookies.clear();
+    }
+
+    // Keep every request in a multi-step operation on the account we verified.
+    pub(crate) async fn library_session(&self, uid: u64) -> Result<Self, NeteaseError> {
+        let client = Self {
+            state: Arc::new(RwLock::new(self.state.read().await.clone())),
+            proxy_update_lock: Arc::new(AsyncMutex::new(())),
+        };
+        if uid == 0 || client.get_account_info().await?.map(|p| p.user_id) != Some(uid) {
+            return Err(NeteaseError::AuthRequired);
+        }
+        Ok(client)
     }
 
     pub async fn has_session(&self) -> bool {
@@ -270,12 +291,19 @@ impl NeteaseClient {
             let guard = self.state.read().await;
             guard.cookies.clone()
         };
-        self.post_eapi_with_cookies(eapi_path, sign_path, payload, &cookies)
-            .await
+        self.post_eapi_with_cookies(
+            "https://interface3.music.163.com",
+            eapi_path,
+            sign_path,
+            payload,
+            &cookies,
+        )
+        .await
     }
 
     async fn post_eapi_with_cookies(
         &self,
+        host: &str,
         eapi_path: &str,
         sign_path: &str,
         mut payload: Value,
@@ -316,7 +344,7 @@ impl NeteaseClient {
         let json_str =
             serde_json::to_string(&payload).map_err(|e| NeteaseError::Parse(e.to_string()))?;
         let encrypted_params = eapi_encrypt(sign_path, &json_str)?;
-        let url = format!("https://interface3.music.163.com{}", eapi_path);
+        let url = format!("{}{}", host, eapi_path);
 
         let mut headers = HeaderMap::new();
         headers.insert(USER_AGENT, HeaderValue::from_static(EAPI_UA));

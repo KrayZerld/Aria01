@@ -33,7 +33,7 @@ import {
   uniqueFmTracks,
 } from "@/stores/player/queueActions";
 import { createQueueMutators } from "@/stores/player/queueMutations";
-import { ScrobbleTracker } from "@/stores/player/scrobble";
+import { ListeningHistoryTracker } from "@/stores/player/history";
 import { restorePlayerSession } from "@/stores/player/sessionBootstrap";
 import { ShuffleDeck } from "@/stores/player/shuffle";
 import type {
@@ -117,7 +117,7 @@ interface PlayerState {
   dismissToast: () => void;
 }
 
-const scrobble = new ScrobbleTracker();
+const historyTracker = new ListeningHistoryTracker();
 const shuffleDeck = new ShuffleDeck();
 const preloader = new PreloadController();
 
@@ -164,7 +164,7 @@ export function setShuffleRngForTest(rng: () => number): void {
 export function resetPlayerInternalsForTest(): void {
   resetPersistenceForTest();
   resetToastTimerForTest();
-  scrobble.resetAll();
+  historyTracker.resetAll();
   shuffleDeck.reset();
   shuffleDeck.setRngForTest(Math.random);
   preloader.resetForTest();
@@ -252,6 +252,10 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
     nextKeys: string[],
     resetFm: boolean
   ) => {
+    const prev = get();
+    const { durationSec } = usePlaybackProgressStore.getState();
+    historyTracker.recordIfEligible(prev.currentTrack, durationSec, requestNonce, false);
+    historyTracker.resetForTrack(0);
     requestNonce += 1;
     preloader.clear();
     shuffleDeck.reset();
@@ -390,12 +394,13 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
           consecutiveErrorCount = 0;
         }
         const state = get();
-        scrobble.recordTick(currentSec, state.isPlaying);
+        historyTracker.recordTick(currentSec, state.isPlaying);
 
         const effectiveDur =
           durSec > 0
             ? durSec
             : (state.currentTrack?.durationMs ?? 0) / 1000;
+        historyTracker.recordIfEligible(state.currentTrack, effectiveDur, requestNonce);
         const activeLyricIndex = findActiveLyricIndex(
           state.lyrics,
           currentSec * 1000
@@ -415,7 +420,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
         consecutiveErrorCount = 0;
         const st = get();
         const { durationSec } = usePlaybackProgressStore.getState();
-        scrobble.reportIfEligible(
+        historyTracker.recordIfEligible(
           st.currentTrack,
           durationSec,
           requestNonce,
@@ -426,7 +431,12 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
       onStateChange: (playing) => {
         set({ isPlaying: playing });
         reportPlaybackStateSafe(playing);
-        if (!playing) {
+        const st = get();
+        if (playing) {
+          historyTracker.resume();
+        } else {
+          const { durationSec } = usePlaybackProgressStore.getState();
+          historyTracker.recordIfEligible(st.currentTrack, durationSec, requestNonce, false);
           persistHibernateSnapshot();
         }
       },
@@ -518,7 +528,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
 
       initPlayerPromise = restorePlayerSession({
         getNonce: () => requestNonce,
-        scrobble,
+        historyTracker,
         shuffleDeck,
         applyState: (patch) => set(patch),
         setLyrics: (lyrics) => set({ lyrics }),
@@ -634,7 +644,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
       const track = state.queue[index];
 
       const { durationSec } = usePlaybackProgressStore.getState();
-      scrobble.reportIfEligible(state.currentTrack, durationSec, requestNonce, false);
+      historyTracker.recordIfEligible(state.currentTrack, durationSec, requestNonce, false);
 
       if (skipGuard === 0) {
         consecutiveErrorCount = 0;
@@ -657,13 +667,14 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
         return;
       }
 
-      const myNonce = ++requestNonce;
       const safeStartSec =
         Number.isFinite(startAtSec) && startAtSec > 0 ? startAtSec : 0;
-      // Immediately silence previous track so its timeupdate/ended events never bleed into the new track
-      audioEngine.stop();
+      // Reset tracker and start fading out previous track BEFORE bumping requestNonce so
+      // synchronous onStateChange(false) cannot record the old track under the new nonce.
+      historyTracker.resetForTrack(safeStartSec);
+      const fadeOutPromise = audioEngine.fadeOutAndStop();
+      const myNonce = ++requestNonce;
       preloader.clear();
-      scrobble.resetForTrack(safeStartSec);
       resolvedAtMs = 0;
 
       usePlaybackProgressStore
@@ -698,6 +709,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
           track,
           settings.preferredQuality
         );
+        await fadeOutPromise;
         if (requestNonce !== myNonce) return;
 
         if (resolved.isTrial && settings.skipTrialTracks) {
@@ -824,7 +836,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
       ) {
         requestNonce += 1;
         consecutiveErrorCount = 0;
-        scrobble.resetForTrack(0);
+        historyTracker.resetForTrack(0);
         usePlaybackProgressStore.getState().setProgress({
           currentTimeSec: 0,
           activeLyricIndex: findActiveLyricIndex(latest.lyrics, 0),
@@ -865,7 +877,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
       const clamped = Number.isFinite(seconds)
         ? Math.max(0, Math.min(seconds, maxSec))
         : 0;
-      scrobble.syncCursor(clamped);
+      historyTracker.syncCursor(clamped);
       audioEngine.seek(clamped);
       const activeLyricIndex = findActiveLyricIndex(st.lyrics, clamped * 1000);
       usePlaybackProgressStore

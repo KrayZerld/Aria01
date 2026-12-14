@@ -1,69 +1,116 @@
-@import "./styles/tokens.css";
+@import "./shell/styles/tokens.css";
 
-@tailwind base;
-@tailwind components;
-@tailwind utilities;
+/* ============================================================
+   Aria01 Darkroom × Tailwind v4 Semantic Bridge
+   Maps Aria01 domain utility classes onto the unified --swiss-* chassis.
+   ============================================================ */
+@theme {
+  /* Darkroom Color Tokens */
+  --color-canvas: #09090b;
+  --color-darkroom: #070709;
+  --color-surface: #111113;
+  --color-elevated: #17171a;
+  --color-subtle: #1f1f23;
+
+  --color-ink-primary: #f5f5f7;
+  --color-ink-secondary: #b2b2bc;
+  --color-ink-muted: #82828e;
+  --color-ink-inverse: #09090b;
+
+  --color-signal: #ff3b1f;
+  --color-signal-soft: rgba(255, 59, 31, 0.14);
+  --color-danger: #ef4444;
+
+  --color-hairline: rgba(255, 255, 255, 0.095);
+  --color-strong: rgba(255, 255, 255, 0.2);
+  --color-faint: rgba(255, 255, 255, 0.055);
+
+  /* Precision Micro-Radii */
+  --radius-control: 3px;
+  --radius-cover: 4px;
+  --radius-modal: 6px;
+
+  /* Editorial Type Scale */
+  --text-2xs: 10.5px;
+  --text-2xs--line-height: 1.4;
+  --text-micro: 11px;
+  --text-micro--line-height: 1.4;
+  --text-caption: 11.5px;
+  --text-caption--line-height: 1.45;
+  --text-label: 12px;
+  --text-label--line-height: 1.45;
+  --text-body-sm: 12.5px;
+  --text-body-sm--line-height: 1.5;
+  --text-body: 13px;
+  --text-body--line-height: 1.5;
+  --text-body-md: 13.5px;
+  --text-body-md--line-height: 1.5;
+  --text-title-sm: 14px;
+  --text-title-sm--line-height: 1.42;
+}
+
+:root[data-theme="dark"][data-surface="darkroom"] {
+  /* Legacy Aria01 CSS variable aliases for inline styles & SVG/Canvas consumers */
+  --bg-canvas: var(--swiss-bg);
+  --bg-canvas-rgb: 9 9 11;
+  --bg-darkroom: #070709;
+  --bg-darkroom-rgb: 7 7 9;
+  --bg-surface: var(--swiss-surface);
+  --bg-surface-rgb: 17 17 19;
+  --bg-elevated: var(--swiss-surface-alt);
+  --bg-elevated-rgb: 23 23 26;
+  --bg-subtle: var(--swiss-hover);
+  --bg-subtle-rgb: 31 31 35;
+
+  --border-hairline: var(--swiss-rule);
+  --border-strong: rgba(255, 255, 255, 0.2);
+  --border-faint: rgba(255, 255, 255, 0.055);
+
+  --ink-primary: var(--swiss-ink);
+  --ink-primary-rgb: 245 245 247;
+  --ink-secondary: var(--swiss-ink-secondary);
+  --ink-secondary-rgb: 178 178 188;
+  --ink-muted: var(--swiss-ink-muted);
+  --ink-muted-rgb: 130 130 142;
+  --ink-inverse: #09090b;
+  --ink-inverse-rgb: 9 9 11;
+
+  --signal: var(--brand-signal);
+  --signal-rgb: 255 59 31;
+  --signal-soft: var(--swiss-accent-soft);
+  --danger: #ef4444;
+  --danger-rgb: 239 68 68;
+
+  --radius-cover: var(--radius-card);
+
+  /* Architectural Shell Dimensions */
+  --masthead-h: 48px;
+  --console-h: 68px;
+  --page-min-h: calc(100vh - var(--masthead-h) - var(--console-h) - 80px);
+}
 
 @layer base {
-  html {
-    color-scheme: dark;
-  }
-
   html,
   body,
   #root {
-    height: 100%;
-    width: 100%;
-    margin: 0;
-    padding: 0;
-    background-color: var(--bg-canvas);
-    color: var(--ink-primary);
-    font-family: "Inter Variable", "Inter", "Noto Sans SC", "PingFang SC",
-      "Hiragino Sans", "Yu Gothic", "Segoe UI Variable", "Microsoft YaHei",
-      sans-serif;
-    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
-    -webkit-font-smoothing: antialiased;
-    -moz-osx-font-smoothing: grayscale;
-    text-rendering: optimizeLegibility;
     overflow: hidden;
   }
 
   input,
   textarea,
   select {
-    font-family: inherit;
     user-select: text;
   }
 
   option {
-    background-color: var(--bg-elevated);
-    color: var(--ink-primary);
+    background-color: var(--swiss-surface-alt);
+    color: var(--swiss-ink);
   }
 }
 
 .font-mono-num {
-  font-family: "JetBrains Mono Variable", "JetBrains Mono", "Cascadia Mono",
-    "SF Mono", "Noto Sans SC", "PingFang SC", "Hiragino Sans", "Yu Gothic",
-    "Microsoft YaHei", ui-monospace, sans-serif;
+  font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
-}
-
-.swiss-kbd {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  height: 18px;
-  min-width: 18px;
-  padding: 0 5px;
-  border-radius: var(--radius-control);
-  font-family: "JetBrains Mono Variable", "JetBrains Mono", "Cascadia Mono",
-    "SF Mono", ui-monospace, monospace;
-  font-variant-numeric: tabular-nums;
-  font-size: 10px;
-  line-height: 1;
-  color: var(--ink-secondary);
-  background: rgba(var(--bg-canvas-rgb) / 0.85);
-  border: 1px solid var(--border-hairline);
 }
 
 /* Gallery sleeve hairline inner frame */
@@ -99,25 +146,22 @@
   );
 }
 
-/* Architectural hairline scrollbars */
+/* Architectural hairline scrollbars (darkroom override over tokens.css default) */
 ::-webkit-scrollbar {
   width: 5px;
   height: 5px;
 }
 
-::-webkit-scrollbar-track {
-  background: transparent;
-}
-
 ::-webkit-scrollbar-thumb {
   background: rgba(255, 255, 255, 0.11);
+  border-radius: 0;
 }
 
 ::-webkit-scrollbar-thumb:hover {
   background: rgba(255, 255, 255, 0.26);
 }
 
-/* Custom precision range input for volume slider */
+/* Custom precision range input for volume slider (with live fill track) */
 input[type="range"].aria-slider {
   -webkit-appearance: none;
   appearance: none;
@@ -127,7 +171,11 @@ input[type="range"].aria-slider {
 
 input[type="range"].aria-slider::-webkit-slider-runnable-track {
   height: 2px;
-  background: rgba(255, 255, 255, 0.16);
+  background: linear-gradient(
+    to right,
+    var(--slider-fill, var(--swiss-ink)) var(--slider-pct, 0%),
+    rgba(255, 255, 255, 0.16) var(--slider-pct, 0%)
+  );
 }
 
 input[type="range"].aria-slider::-webkit-slider-thumb {
@@ -137,13 +185,13 @@ input[type="range"].aria-slider::-webkit-slider-thumb {
   height: 9px;
   margin-top: -3.5px;
   border-radius: 9999px;
-  background: var(--ink-primary);
+  background: var(--swiss-ink);
   transition: transform 140ms ease, background-color 140ms ease;
 }
 
 input[type="range"].aria-slider:hover::-webkit-slider-thumb {
   transform: scale(1.22);
-  background: var(--signal);
+  background: var(--brand-signal);
 }
 
 @keyframes signalPulse {
@@ -174,7 +222,7 @@ input[type="range"].aria-slider:hover::-webkit-slider-thumb {
 }
 
 .hero-cover-enter {
-  animation: ariaCoverSwap 260ms cubic-bezier(0.22, 1, 0.36, 1);
+  animation: ariaCoverSwap 260ms var(--ease-swiss);
 }
 
 @keyframes ariaPageEnter {
@@ -189,37 +237,7 @@ input[type="range"].aria-slider:hover::-webkit-slider-thumb {
 }
 
 .page-enter {
-  animation: ariaPageEnter 190ms cubic-bezier(0.22, 1, 0.36, 1);
-}
-
-@keyframes ariaToastEnter {
-  from {
-    opacity: 0;
-    transform: translateY(6px);
-  }
-  to {
-    opacity: 1;
-    transform: translateY(0);
-  }
-}
-
-.toast-enter {
-  animation: ariaToastEnter 200ms var(--ease-swiss);
-}
-
-@keyframes ariaTooltipEnter {
-  from {
-    opacity: 0;
-    transform: translateY(3px) scale(0.98);
-  }
-  to {
-    opacity: 1;
-    transform: translateY(0) scale(1);
-  }
-}
-
-.tooltip-enter {
-  animation: ariaTooltipEnter 140ms var(--ease-swiss);
+  animation: ariaPageEnter 190ms var(--ease-swiss);
 }
 
 @keyframes ariaSkeletonPulse {
@@ -233,17 +251,31 @@ input[type="range"].aria-slider:hover::-webkit-slider-thumb {
 }
 
 .skeleton-block {
-  background-color: var(--bg-elevated);
+  background-color: var(--swiss-surface-alt);
   animation: ariaSkeletonPulse 1.6s ease-in-out infinite;
+}
+
+@keyframes ariaPopoverUpEnter {
+  from {
+    opacity: 0;
+    transform: translateY(4px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.popover-up-enter {
+  animation: ariaPopoverUpEnter 140ms var(--ease-swiss);
 }
 
 @media (prefers-reduced-motion: reduce) {
   .hero-cover-enter,
   .page-enter,
-  .toast-enter,
-  .tooltip-enter,
   .skeleton-block,
-  .signal-pulse {
+  .signal-pulse,
+  .popover-up-enter {
     animation: none !important;
   }
 }

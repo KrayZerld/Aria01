@@ -1,72 +1,60 @@
 mod commands;
+mod domain;
 mod error;
 mod infra;
 mod netease;
+pub mod shell;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use tauri::{Manager, PhysicalPosition, PhysicalSize, RunEvent, WebviewWindow, WindowEvent};
+use tauri::{Manager, RunEvent, WebviewWindow, WindowEvent};
 use tracing::{info, warn};
 
 use crate::commands::AppState;
 use crate::infra::auth_store::AuthStore;
 use crate::infra::cache::CacheManager;
-use crate::infra::hibernate::{
-    cancel_idle_hibernate, evaluate_idle_hibernate, HibernateController,
-};
+#[cfg(desktop)]
+use crate::infra::hibernate::cancel_idle_hibernate;
+use crate::infra::hibernate::{evaluate_idle_hibernate, HibernateController};
 use crate::infra::mcp_bridge::McpBridgeController;
 use crate::infra::protocol::handle_aria_request;
-use crate::infra::state_store::{StateStore, WindowGeometry};
+use crate::infra::state_store::StateStore;
 #[cfg(desktop)]
 use crate::infra::tray::{setup_tray, show_and_focus_main_window};
 use crate::netease::client::NeteaseClient;
+use crate::netease::crypto::generate_device_id;
 use crate::netease::resolver::NeteaseTrackResolver;
+#[cfg(desktop)]
+use crate::shell::taskbar_theme::TaskbarThemeWatcher;
+#[cfg(desktop)]
+use crate::shell::window_geometry::{
+    capture_window_geometry as shell_capture_window_geometry, is_valid_window_size,
+    merge_window_geometry, restore_window_geometry, NormalBounds, WindowGeometry,
+};
 
+#[cfg(desktop)]
 const MIN_LOGICAL_WIDTH: u32 = 920;
+#[cfg(desktop)]
 const MIN_LOGICAL_HEIGHT: u32 = 620;
 
-fn is_valid_window_size(width: u32, height: u32, scale_factor: f64) -> bool {
-    let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
-        scale_factor
-    } else {
-        1.0
-    };
-    let logical_w = (width as f64) / scale;
-    let logical_h = (height as f64) / scale;
-    logical_w >= (MIN_LOGICAL_WIDTH as f64) - 1.0 && logical_h >= (MIN_LOGICAL_HEIGHT as f64) - 1.0
-}
+#[cfg(desktop)]
+struct TrayWatcherState(Mutex<Option<TaskbarThemeWatcher>>);
 
+#[cfg(desktop)]
 fn capture_window_geometry(window: &WebviewWindow, state: &AppState) -> Option<WindowGeometry> {
-    let maximized = window.is_maximized().unwrap_or(false);
-    let scale = window.scale_factor().unwrap_or(1.0);
-    let normal_geom = state
+    let previous = state
         .last_normal_geometry
         .lock()
         .ok()
-        .and_then(|g| g.clone());
+        .and_then(|g| g.clone())
+        .or_else(|| state.state_store.get_window_geometry());
 
-    if let Some(mut geom) = normal_geom {
-        geom.maximized = maximized;
-        return Some(geom);
+    match shell_capture_window_geometry(window, MIN_LOGICAL_WIDTH, MIN_LOGICAL_HEIGHT) {
+        Some(captured) => Some(merge_window_geometry(previous.as_ref(), captured)),
+        None => previous,
     }
-
-    if !maximized {
-        if let (Ok(size), Ok(pos)) = (window.inner_size(), window.outer_position()) {
-            if is_valid_window_size(size.width, size.height, scale) {
-                return Some(WindowGeometry {
-                    width: size.width,
-                    height: size.height,
-                    x: pos.x,
-                    y: pos.y,
-                    maximized: false,
-                });
-            }
-        }
-    }
-
-    None
 }
 
 /// Non-blocking persistence for interactive GUI paths (hide-to-tray, tray toggle, idle hibernate).
@@ -75,11 +63,14 @@ pub(crate) fn persist_window_and_cache_async(window: &WebviewWindow) {
     let Some(state) = window.try_state::<AppState>() else {
         return;
     };
+    #[cfg(desktop)]
     let geom = capture_window_geometry(window, &state);
+    #[cfg(desktop)]
     let state_store = state.state_store.clone();
     let cache = state.cache.clone();
 
     tauri::async_runtime::spawn_blocking(move || {
+        #[cfg(desktop)]
         if let Some(geom) = geom {
             state_store.save_window_geometry(geom);
         }
@@ -92,33 +83,14 @@ pub(crate) fn persist_window_and_cache_sync(window: &WebviewWindow) {
     let Some(state) = window.try_state::<AppState>() else {
         return;
     };
+    #[cfg(desktop)]
     if let Some(geom) = capture_window_geometry(window, &state) {
         state.state_store.save_window_geometry(geom);
     }
     state.cache.flush_dirty_indexes();
 }
 
-fn is_position_on_any_monitor(
-    monitors: &[tauri::Monitor],
-    x: i32,
-    y: i32,
-    width: u32,
-    height: u32,
-) -> bool {
-    if monitors.is_empty() {
-        return false;
-    }
-    let center_x = x.saturating_add((width / 2) as i32);
-    let center_y = y.saturating_add((height / 2) as i32);
-    monitors.iter().any(|m| {
-        let pos = m.position();
-        let size = m.size();
-        let right = pos.x.saturating_add(size.width as i32);
-        let bottom = pos.y.saturating_add(size.height as i32);
-        center_x >= pos.x && center_x <= right && center_y >= pos.y && center_y <= bottom
-    })
-}
-
+#[cfg(desktop)]
 pub(crate) fn restore_main_window_geometry(
     window: &WebviewWindow,
     geom: Option<&WindowGeometry>,
@@ -127,19 +99,11 @@ pub(crate) fn restore_main_window_geometry(
     let Some(geom) = geom else {
         return;
     };
-    let scale = window.scale_factor().unwrap_or(1.0);
-    if !is_valid_window_size(geom.width, geom.height, scale) {
-        return;
+    let mut target = geom.clone();
+    if !allow_maximize {
+        target.maximized = false;
     }
-    let _ = window.set_size(PhysicalSize::new(geom.width, geom.height));
-    if let Ok(monitors) = window.available_monitors() {
-        if is_position_on_any_monitor(&monitors, geom.x, geom.y, geom.width, geom.height) {
-            let _ = window.set_position(PhysicalPosition::new(geom.x, geom.y));
-        }
-    }
-    if allow_maximize && geom.maximized {
-        let _ = window.maximize();
-    }
+    restore_window_geometry(window, &target, MIN_LOGICAL_WIDTH, MIN_LOGICAL_HEIGHT);
 }
 
 pub(crate) fn apply_main_window_zoom(window: &WebviewWindow, ui_scale: f64) {
@@ -164,7 +128,7 @@ pub fn run() {
         show_and_focus_main_window(app);
     }));
 
-    builder
+    let app = builder
         .register_asynchronous_uri_scheme_protocol("aria", |ctx, request, responder| {
             let app = ctx.app_handle().clone();
             tauri::async_runtime::spawn(async move {
@@ -190,14 +154,23 @@ pub fn run() {
                 .app_cache_dir()
                 .unwrap_or_else(|_| app_data_dir.join("cache"));
 
+            let local_history =
+                domain::listening_history::LocalHistoryStore::load(app_data_dir.clone());
+            let local_library =
+                domain::local_library::LocalLibraryStore::load(app_data_dir.clone());
             let state_store = StateStore::load(app_data_dir.clone());
             let settings = state_store.get_settings();
             let auth_store = AuthStore::new(app_data_dir.clone());
             let mcp_bridge = McpBridgeController::new(app_data_dir);
             let initial_cookie = auth_store.load_cookie();
 
-            let netease = NeteaseClient::new(settings.follow_system_proxy, initial_cookie)
-                .map_err(|e| Box::new(e) as Box<dyn std::error::Error>)?;
+            let device_id = state_store.get_or_init_device_id(generate_device_id);
+            let netease = NeteaseClient::new(
+                settings.follow_system_proxy,
+                initial_cookie,
+                Some(device_id),
+            )
+            .map_err(|e| Box::new(e) as Box<dyn std::error::Error>)?;
             let resolver = Arc::new(NeteaseTrackResolver::new(netease.clone()));
             let cache = CacheManager::new(
                 app_cache_dir,
@@ -206,6 +179,9 @@ pub fn run() {
             );
             let hibernate = HibernateController::new();
 
+            #[cfg(not(desktop))]
+            let initial_geom = None;
+            #[cfg(desktop)]
             let initial_geom = state_store.get_window_geometry();
             let cache_for_startup = cache.clone();
             let cache_for_flusher = cache.clone();
@@ -220,6 +196,8 @@ pub fn run() {
             // Manage AppState BEFORE touching window geometry or spawning background tasks,
             // so window events (Resized/Moved/CloseRequested) and aria:// requests never race.
             app.manage(AppState {
+                local_history,
+                local_library,
                 netease,
                 resolver,
                 auth_store,
@@ -242,6 +220,7 @@ pub fn run() {
 
             // Restore persisted normal-state window geometry if valid for current DPI and visible on a monitor
             if let Some(window) = app.get_webview_window("main") {
+                #[cfg(desktop)]
                 restore_main_window_geometry(&window, initial_geom.as_ref(), true);
                 apply_main_window_zoom(&window, initial_ui_scale);
             }
@@ -280,8 +259,13 @@ pub fn run() {
             info!("Aria01 backend initialized");
 
             #[cfg(desktop)]
-            if let Err(err) = setup_tray(app) {
-                warn!("System tray setup failed: {err}");
+            match setup_tray(app) {
+                Ok(watcher) => {
+                    app.manage(TrayWatcherState(Mutex::new(Some(watcher))));
+                }
+                Err(err) => {
+                    warn!("System tray setup failed: {err}");
+                }
             }
 
             Ok(())
@@ -297,6 +281,7 @@ pub fn run() {
                 return;
             }
             match event {
+                #[cfg(desktop)]
                 WindowEvent::Moved(_) | WindowEvent::Resized(_) => {
                     let maximized = window.is_maximized().unwrap_or(false);
                     let minimized = window.is_minimized().unwrap_or(false);
@@ -304,22 +289,31 @@ pub fn run() {
                         let scale = window.scale_factor().unwrap_or(1.0);
                         if let (Ok(size), Ok(pos)) = (window.inner_size(), window.outer_position())
                         {
-                            if is_valid_window_size(size.width, size.height, scale) {
+                            if is_valid_window_size(
+                                size.width,
+                                size.height,
+                                scale,
+                                MIN_LOGICAL_WIDTH,
+                                MIN_LOGICAL_HEIGHT,
+                            ) {
                                 if let Some(state) = window.try_state::<AppState>() {
                                     if let Ok(mut guard) = state.last_normal_geometry.lock() {
-                                        *guard = Some(WindowGeometry {
-                                            width: size.width,
-                                            height: size.height,
-                                            x: pos.x,
-                                            y: pos.y,
-                                            maximized: false,
-                                        });
+                                        *guard = Some(WindowGeometry::from_bounds(
+                                            Some(NormalBounds {
+                                                width: size.width,
+                                                height: size.height,
+                                                x: pos.x,
+                                                y: pos.y,
+                                            }),
+                                            false,
+                                        ));
                                     }
                                 }
                             }
                         }
                     }
                 }
+                #[cfg(desktop)]
                 WindowEvent::CloseRequested { api, .. } => {
                     let Some(state) = window.try_state::<AppState>() else {
                         return;
@@ -354,6 +348,18 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            commands::local_history_get,
+            commands::local_history_record,
+            commands::local_library::local_library_get,
+            commands::local_library::local_playlist_create,
+            commands::local_library::local_playlist_update,
+            commands::local_library::local_playlist_delete,
+            commands::local_library::local_playlist_add_tracks,
+            commands::local_library::local_playlist_remove_tracks,
+            commands::local_library::local_album_toggle,
+            commands::local_library::local_library_sync_preview,
+            commands::local_library::local_library_sync_push,
+            commands::local_library::local_library_import_from_cloud,
             commands::auth_get_account,
             commands::auth_web_login_open,
             commands::auth_web_login_check,
@@ -367,11 +373,9 @@ pub fn run() {
             commands::netease_liked_ids,
             commands::netease_like_track,
             commands::netease_fm_trash,
-            commands::netease_scrobble,
             commands::netease_subscribe_playlist,
             commands::netease_user_albums,
             commands::netease_subscribe_album,
-            commands::netease_recent_songs,
             commands::netease_search,
             commands::netease_album_detail,
             commands::netease_artist_detail,
@@ -392,28 +396,51 @@ pub fn run() {
             commands::mcp_sync_live_state,
             commands::mcp_command_ack,
         ])
-        .build(tauri::generate_context!())
-        .expect("error while building Aria01")
-        .run(|app, event| {
-            if let RunEvent::ExitRequested { code, api, .. } = event {
-                if let Some(state) = app.try_state::<AppState>() {
-                    let quitting = state.is_quitting.load(Ordering::SeqCst);
-                    let keep_resident = state.hibernate.is_hibernated()
-                        || state.state_store.get_settings().minimize_to_tray;
-                    // Only prevent implicit exit caused by all windows closing (code.is_none()).
-                    // Explicit exit requests (e.g. macOS Cmd+Q, OS shutdown, app.exit(code)) must always proceed.
-                    if code.is_none() && !quitting && keep_resident {
-                        api.prevent_exit();
+        .build(tauri::generate_context!());
+    let app = match app {
+        Ok(app) => app,
+        Err(err) => {
+            tracing::error!("Aria01 启动失败: {err}");
+            std::process::exit(1);
+        }
+    };
+    app.run(|app, event| match event {
+        RunEvent::ExitRequested { code, api, .. } => {
+            if let Some(state) = app.try_state::<AppState>() {
+                let quitting = state.is_quitting.load(Ordering::SeqCst);
+                #[cfg(not(desktop))]
+                let keep_resident = false;
+                #[cfg(desktop)]
+                let keep_resident = state.hibernate.is_hibernated()
+                    || state.state_store.get_settings().minimize_to_tray;
+                // Only prevent implicit exit caused by all windows closing (code.is_none()).
+                // Explicit exit requests (e.g. macOS Cmd+Q, OS shutdown, app.exit(code)) must always proceed.
+                if code.is_none() && !quitting && keep_resident {
+                    api.prevent_exit();
+                } else {
+                    state.is_quitting.store(true, Ordering::SeqCst);
+                    state.mcp_bridge.shutdown_sync();
+                    if let Some(window) = app.get_webview_window("main") {
+                        persist_window_and_cache_sync(&window);
                     } else {
-                        state.is_quitting.store(true, Ordering::SeqCst);
-                        state.mcp_bridge.shutdown_sync();
-                        if let Some(window) = app.get_webview_window("main") {
-                            persist_window_and_cache_sync(&window);
-                        } else {
-                            state.cache.flush_dirty_indexes();
-                        }
+                        state.cache.flush_dirty_indexes();
                     }
                 }
             }
-        });
+        }
+        #[cfg(desktop)]
+        RunEvent::Exit => {
+            if let Some(state) = app.try_state::<TrayWatcherState>() {
+                let watcher = state
+                    .0
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .take();
+                if let Some(mut watcher) = watcher {
+                    watcher.stop();
+                }
+            }
+        }
+        _ => {}
+    });
 }

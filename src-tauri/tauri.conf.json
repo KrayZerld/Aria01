@@ -1,15 +1,16 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Aria01",
-  "version": "0.2.3",
-  "identifier": "com.aria01.player",
+  "version": "0.3.0",
+  "identifier": "com.kray7erld.aria01",
   "build": {
     "beforeDevCommand": "pnpm dev",
-    "devUrl": "http://localhost:1420",
+    "devUrl": "http://localhost:1401",
     "beforeBuildCommand": "pnpm build",
     "frontendDist": "../dist"
   },
   "app": {
+    "withGlobalTauri": false,
     "windows": [
       {
         "label": "main",
@@ -29,7 +30,7 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: aria: http://aria.localhost https://aria.localhost; media-src 'self' blob: aria: http://aria.localhost https://aria.localhost; connect-src 'self' ipc: http://ipc.localhost aria: http://aria.localhost https://aria.localhost; font-src 'self' data:"
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: aria: http://aria.localhost https://aria.localhost; media-src 'self' blob: aria: http://aria.localhost https://aria.localhost; connect-src 'self' ipc: http://ipc.localhost https://ipc.localhost aria: http://aria.localhost https://aria.localhost; font-src 'self' data:"
     }
   },
   "bundle": {

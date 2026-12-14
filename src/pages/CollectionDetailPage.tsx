@@ -3,20 +3,26 @@ import {
   ArrowLeft,
   Bookmark,
   BookmarkCheck,
+  CloudUpload,
   LogIn,
+  Pencil,
   Play,
   RefreshCw,
+  Trash2,
 } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 import { CoverImage } from "@/components/CoverImage";
 import { CollectionDetailSkeleton } from "@/components/PageSkeletons";
 import { TrackTable } from "@/components/TrackTable";
+import { SyncStatusBadge } from "@/features/local-library/SyncStatusBadge";
 import { useCoverColor } from "@/hooks/useCoverColor";
 import { getErrorMessage, tauriApi } from "@/services/tauriApi";
 import { useAuthStore } from "@/stores/useAuthStore";
+import { useLocalHistoryStore } from "@/stores/useLocalHistoryStore";
+import { useLocalLibraryStore } from "@/stores/useLocalLibraryStore";
 import { useNavStore } from "@/stores/useNavStore";
 import { usePlayerStore } from "@/stores/usePlayerStore";
-import type { NavRoute, Track } from "@/types/music";
+import type { AlbumSummary, NavRoute, Track } from "@/types/music";
 import { formatYear } from "@/utils/format";
 
 interface CollectionMeta {
@@ -30,54 +36,111 @@ interface CollectionMeta {
   subscribed?: boolean;
   playlistId?: number;
   albumId?: number;
+  albumSummary?: AlbumSummary;
   partial?: boolean;
   totalTrackCount?: number;
   showCoverHeader: boolean;
 }
 
 interface CollectionDetailPageProps {
-  route: Extract<NavRoute, { page: "liked" | "recent" | "playlist" | "album" }>;
+  route: Extract<
+    NavRoute,
+    { page: "liked" | "recent" | "playlist" | "localPlaylist" | "album" }
+  >;
 }
 
 export function CollectionDetailPage({ route }: CollectionDetailPageProps) {
-  const {
-    initialized,
-    profile,
-    likedPlaylistId,
-    subscribedAlbumIds,
-    openLoginModal,
-    toggleSubscribePlaylist,
-    toggleSubscribeAlbum,
-  } = useAuthStore(
+  const { initialized, profile, likedPlaylistId, openLoginModal } = useAuthStore(
     useShallow((s) => ({
       initialized: s.initialized,
       profile: s.profile,
       likedPlaylistId: s.likedPlaylistId,
-      subscribedAlbumIds: s.subscribedAlbumIds,
       openLoginModal: s.openLoginModal,
-      toggleSubscribePlaylist: s.toggleSubscribePlaylist,
-      toggleSubscribeAlbum: s.toggleSubscribeAlbum,
+    }))
+  );
+  const {
+    playlists: localPlaylists,
+    localAlbumIds,
+    syncing,
+    openEditPlaylistModal,
+    openSyncModal,
+    deletePlaylist,
+    removeTracksFromPlaylist,
+    toggleLocalAlbum,
+  } = useLocalLibraryStore(
+    useShallow((s) => ({
+      playlists: s.playlists,
+      localAlbumIds: s.localAlbumIds,
+      syncing: s.syncing,
+      openEditPlaylistModal: s.openEditPlaylistModal,
+      openSyncModal: s.openSyncModal,
+      deletePlaylist: s.deletePlaylist,
+      removeTracksFromPlaylist: s.removeTracksFromPlaylist,
+      toggleLocalAlbum: s.toggleLocalAlbum,
+    }))
+  );
+  const {
+    tracks: localHistoryTracks,
+    loading: localHistoryLoading,
+    loaded: localHistoryLoaded,
+    error: localHistoryError,
+    loadHistory,
+  } = useLocalHistoryStore(
+    useShallow((s) => ({
+      tracks: s.tracks,
+      loading: s.loading,
+      loaded: s.loaded,
+      error: s.error,
+      loadHistory: s.loadHistory,
     }))
   );
   const playTrackFromList = usePlayerStore((s) => s.playTrackFromList);
   const navigate = useNavStore((s) => s.navigate);
 
-  const [meta, setMeta] = useState<CollectionMeta | null>(null);
+  const [loadedMeta, setMeta] = useState<CollectionMeta | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [subscribing, setSubscribing] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
   const reqIdRef = useRef(0);
+  const isRecent = route.page === "recent";
+  const needsAuth = route.page === "liked";
+  const activeLocalPlaylist =
+    route.page === "localPlaylist"
+      ? localPlaylists.find((p) => p.id === route.id) ?? null
+      : null;
+  const meta: CollectionMeta | null = isRecent
+    ? {
+        kicker: `LISTENING LOG · ${localHistoryTracks.length} RECORDS`,
+        title: "最近播放",
+        subtitle: "按时间倒序记录本地近期收听足迹",
+        tracks: localHistoryTracks,
+        showCoverHeader: false,
+      }
+    : loadedMeta;
   const [ambientR, ambientG, ambientB] = useCoverColor(
     meta?.coverUrl,
     420,
     Boolean(meta?.showCoverHeader && meta?.coverUrl)
   );
 
-  const needsAuth = route.page === "liked" || route.page === "recent";
-
   const loadData = useCallback(async () => {
     const myReqId = ++reqIdRef.current;
     setSubscribing(false);
+    setConfirmDelete(false);
+    if (route.page === "localPlaylist") {
+      setLoading(false);
+      setError(null);
+      return;
+    }
+    if (route.page === "recent") {
+      setLoading(false);
+      setError(null);
+      if (!useLocalHistoryStore.getState().loaded) {
+        void loadHistory();
+      }
+      return;
+    }
     if (needsAuth && !initialized) {
       setLoading(true);
       setError(null);
@@ -117,29 +180,17 @@ export function CollectionDetailPage({ route }: CollectionDetailPageProps) {
             showCoverHeader: true,
           });
         }
-      } else if (route.page === "recent") {
-        const tracks = await tauriApi.neteaseRecentSongs();
-        if (reqIdRef.current !== myReqId) return;
-        setMeta({
-          kicker: `LISTENING LOG · ${tracks.length} RECORDS`,
-          title: "最近播放",
-          subtitle: "按时间倒序记录近期收听足迹",
-          tracks,
-          showCoverHeader: false,
-        });
       } else if (route.page === "playlist") {
         const detail = await tauriApi.neteasePlaylistDetail(route.id);
         if (reqIdRef.current !== myReqId) return;
-        const isOwner = profile ? detail.creatorId === profile.userId : false;
         setMeta({
-          kicker: `PLAYLIST · ${detail.tracks.length} TRACKS`,
+          kicker: `CLOUD PLAYLIST · ${detail.tracks.length} TRACKS`,
           title: detail.name,
           subtitle: detail.creatorName || "网易云歌单",
           description: detail.description,
           coverUrl: detail.coverUrl || detail.tracks[0]?.coverUrl,
           tracks: detail.tracks,
-          canSubscribe: !isOwner,
-          subscribed: detail.subscribed,
+          canSubscribe: false,
           playlistId: detail.id,
           partial: detail.partial,
           totalTrackCount: detail.trackCount,
@@ -161,6 +212,14 @@ export function CollectionDetailPage({ route }: CollectionDetailPageProps) {
           tracks: detail.tracks,
           canSubscribe: true,
           albumId: detail.id,
+          albumSummary: {
+            id: detail.id,
+            name: detail.name,
+            coverUrl: detail.coverUrl,
+            artistName: artistLine,
+            publishTime: detail.publishTime,
+            size: detail.tracks.length,
+          },
           showCoverHeader: true,
         });
       }
@@ -172,7 +231,7 @@ export function CollectionDetailPage({ route }: CollectionDetailPageProps) {
         setLoading(false);
       }
     }
-  }, [initialized, likedPlaylistId, needsAuth, profile, route]);
+  }, [initialized, likedPlaylistId, loadHistory, needsAuth, profile, route]);
 
   useEffect(() => {
     void loadData();
@@ -181,12 +240,42 @@ export function CollectionDetailPage({ route }: CollectionDetailPageProps) {
     };
   }, [loadData]);
 
+  useEffect(() => {
+    if (route.page !== "localPlaylist") return;
+    if (!activeLocalPlaylist) {
+      setMeta(null);
+      setError("未找到该本地歌单（可能已被删除）");
+      return;
+    }
+    setError(null);
+    setMeta({
+      kicker: `LOCAL PLAYLIST · ${activeLocalPlaylist.tracks.length} TRACKS`,
+      title: activeLocalPlaylist.name,
+      subtitle: activeLocalPlaylist.cloudPlaylistId
+        ? `已关联云端歌单 #${activeLocalPlaylist.cloudPlaylistId}`
+        : "仅保存在本地曲库",
+      description: activeLocalPlaylist.description || undefined,
+      coverUrl:
+        activeLocalPlaylist.coverUrl || activeLocalPlaylist.tracks[0]?.coverUrl,
+      tracks: activeLocalPlaylist.tracks,
+      showCoverHeader: true,
+    });
+  }, [activeLocalPlaylist, route.page]);
+
+  const effectiveLoading = isRecent
+    ? localHistoryLoading && !localHistoryLoaded
+    : loading;
+  const effectiveError = isRecent
+    ? !localHistoryLoaded
+      ? localHistoryError
+      : null
+    : error;
+
   if (needsAuth && !initialized) {
-    return <CollectionDetailSkeleton showCover={route.page !== "recent"} />;
+    return <CollectionDetailSkeleton showCover />;
   }
 
   if (needsAuth && !profile) {
-    const label = route.page === "liked" ? "我喜欢的音乐" : "最近播放";
     return (
       <div className="min-h-[var(--page-min-h)] flex items-center justify-center">
         <div className="w-full max-w-[440px] p-8 rounded-cover bg-surface border border-hairline space-y-4">
@@ -195,10 +284,10 @@ export function CollectionDetailPage({ route }: CollectionDetailPageProps) {
             <span>NETEASE CLOUD MUSIC</span>
           </div>
           <h2 className="text-[26px] font-semibold tracking-[-0.03em] text-ink-primary leading-tight">
-            登录以查看「{label}」
+            登录以查看「我喜欢的音乐」
           </h2>
           <p className="text-body-md text-ink-secondary leading-relaxed">
-            扫码或导入 Cookie 即可同步你的红心馆藏、自建歌单与近期收听记录。
+            扫码或导入 Cookie 即可同步你的红心馆藏与云端歌单。
           </p>
           <div className="pt-2">
             <button
@@ -215,19 +304,19 @@ export function CollectionDetailPage({ route }: CollectionDetailPageProps) {
     );
   }
 
-  if (loading) {
-    return <CollectionDetailSkeleton showCover={route.page !== "recent"} />;
+  if (effectiveLoading) {
+    return <CollectionDetailSkeleton showCover={!isRecent} />;
   }
 
-  if (error || !meta) {
+  if (effectiveError || !meta) {
     return (
       <div className="py-20 text-center space-y-3">
         <p className="text-body-md text-ink-secondary">
-          加载失败：{error ?? "未知错误"}
+          加载失败：{effectiveError ?? "未知错误"}
         </p>
         <button
           type="button"
-          onClick={() => void loadData()}
+          onClick={() => void (isRecent ? loadHistory() : loadData())}
           className="h-8 px-4 rounded-control border border-hairline hover:border-strong text-body-sm text-ink-primary inline-flex items-center gap-1.5 transition-colors"
         >
           <RefreshCw className="w-3.5 h-3.5" />
@@ -244,36 +333,30 @@ export function CollectionDetailPage({ route }: CollectionDetailPageProps) {
     }
   };
 
-  const isSubscribed = meta.albumId
-    ? subscribedAlbumIds.has(meta.albumId)
-    : Boolean(meta.subscribed);
+  const isSubscribed = meta.albumId ? localAlbumIds.has(meta.albumId) : false;
 
   const handleSubscribe = async () => {
-    if (subscribing) return;
+    if (subscribing || !meta.albumSummary) return;
     const reqAtStart = reqIdRef.current;
-    if (meta.playlistId) {
-      const targetId = meta.playlistId;
-      setSubscribing(true);
-      try {
-        const next = await toggleSubscribePlaylist(targetId, isSubscribed);
-        if (reqIdRef.current !== reqAtStart) return;
-        setMeta((prev) =>
-          prev && prev.playlistId === targetId ? { ...prev, subscribed: next } : prev
-        );
-      } finally {
-        if (reqIdRef.current === reqAtStart) {
-          setSubscribing(false);
-        }
+    setSubscribing(true);
+    try {
+      await toggleLocalAlbum(meta.albumSummary);
+    } finally {
+      if (reqIdRef.current === reqAtStart) {
+        setSubscribing(false);
       }
-    } else if (meta.albumId) {
-      setSubscribing(true);
-      try {
-        await toggleSubscribeAlbum(meta.albumId, isSubscribed);
-      } finally {
-        if (reqIdRef.current === reqAtStart) {
-          setSubscribing(false);
-        }
-      }
+    }
+  };
+
+  const handleDeleteLocalPlaylist = async () => {
+    if (!activeLocalPlaylist || syncing) return;
+    if (!confirmDelete) {
+      setConfirmDelete(true);
+      return;
+    }
+    const ok = await deletePlaylist(activeLocalPlaylist.id);
+    if (ok) {
+      navigate({ page: "library" });
     }
   };
 
@@ -303,8 +386,11 @@ export function CollectionDetailPage({ route }: CollectionDetailPageProps) {
           </div>
 
           <div className="min-w-0 flex-1 space-y-2.5">
-            <div className="font-mono-num text-micro tracking-[0.14em] uppercase text-ink-secondary">
-              {meta.kicker}
+            <div className="flex items-center gap-2 font-mono-num text-micro tracking-[0.14em] uppercase text-ink-secondary">
+              <span>{meta.kicker}</span>
+              {activeLocalPlaylist && (
+                <SyncStatusBadge playlist={activeLocalPlaylist} />
+              )}
             </div>
             <h1 className="text-[34px] sm:text-[42px] font-semibold tracking-[-0.03em] leading-[1.08] text-ink-primary truncate">
               {meta.title}
@@ -329,11 +415,11 @@ export function CollectionDetailPage({ route }: CollectionDetailPageProps) {
                 <span>播放全部</span>
               </button>
 
-              {meta.canSubscribe && (meta.playlistId || meta.albumId) && (
+              {meta.canSubscribe && meta.albumSummary && (
                 <button
                   type="button"
                   onClick={() => void handleSubscribe()}
-                  disabled={subscribing}
+                  disabled={subscribing || syncing}
                   className={`h-9 px-4 rounded-control border text-body inline-flex items-center gap-1.5 transition-colors ${
                     isSubscribed
                       ? "border-strong bg-elevated text-ink-primary"
@@ -343,18 +429,55 @@ export function CollectionDetailPage({ route }: CollectionDetailPageProps) {
                   {isSubscribed ? (
                     <>
                       <BookmarkCheck className="w-3.5 h-3.5" />
-                      <span>{meta.albumId ? "已收藏专辑" : "已收藏歌单"}</span>
+                      <span>已收藏到本地</span>
                     </>
                   ) : (
                     <>
                       <Bookmark className="w-3.5 h-3.5" />
-                      <span>{meta.albumId ? "收藏专辑" : "收藏歌单"}</span>
+                      <span>收藏到本地专辑</span>
                     </>
                   )}
                 </button>
               )}
 
+              {activeLocalPlaylist && (
+                <>
+                  <button
+                    type="button"
+                    disabled={syncing}
+                    onClick={() => openEditPlaylistModal(activeLocalPlaylist)}
+                    className="h-9 px-3.5 rounded-control border border-hairline hover:border-strong disabled:opacity-35 text-body-sm text-ink-secondary hover:text-ink-primary inline-flex items-center gap-1.5 transition-colors"
+                  >
+                    <Pencil className="w-3.5 h-3.5" />
+                    <span>编辑</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={syncing}
+                    onClick={() => openSyncModal(activeLocalPlaylist.id)}
+                    className="h-9 px-3.5 rounded-control border border-hairline hover:border-strong disabled:opacity-35 text-body-sm text-ink-secondary hover:text-ink-primary inline-flex items-center gap-1.5 transition-colors"
+                  >
+                    <CloudUpload className="w-3.5 h-3.5" />
+                    <span>同步至云端</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={syncing}
+                    onClick={() => void handleDeleteLocalPlaylist()}
+                    className={`h-9 px-3.5 rounded-control border text-body-sm inline-flex items-center gap-1.5 transition-colors ${
+                      confirmDelete
+                        ? "border-signal bg-signal/15 text-signal font-medium"
+                        : "border-hairline hover:border-signal/60 text-ink-secondary hover:text-signal"
+                    }`}
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>{confirmDelete ? "再次点击确认删除" : "删除本地歌单"}</span>
+                  </button>
+                </>
+              )}
+
               {(route.page === "playlist" ||
+                route.page === "localPlaylist" ||
                 route.page === "liked" ||
                 route.page === "album") && (
                 <button
@@ -417,11 +540,20 @@ export function CollectionDetailPage({ route }: CollectionDetailPageProps) {
       {/* Swiss Grid Tracklist */}
       <TrackTable
         key={
-          route.page === "playlist" || route.page === "album"
+          route.page === "playlist" ||
+          route.page === "localPlaylist" ||
+          route.page === "album"
             ? `${route.page}-${route.id}`
             : route.page
         }
         tracks={meta.tracks}
+        onRemoveTrack={
+          activeLocalPlaylist
+            ? (track) => {
+                void removeTracksFromPlaylist(activeLocalPlaylist.id, [track.id]);
+              }
+            : undefined
+        }
       />
     </div>
   );

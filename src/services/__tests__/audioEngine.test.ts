@@ -97,15 +97,30 @@ class MockAnalyserNode extends MockAudioNode {
   });
 }
 
+class MockCompressorNode extends MockAudioNode {
+  threshold = new MockGainParam();
+  knee = new MockGainParam();
+  ratio = new MockGainParam();
+  attack = new MockGainParam();
+  release = new MockGainParam();
+}
+
 class MockAudioContext {
   state = "running";
   currentTime = 1.0;
   destination = new MockAudioNode();
   lastGainNode: MockAudioNode | null = null;
   lastAnalyserNode: MockAnalyserNode | null = null;
+  lastCompressorNode: MockCompressorNode | null = null;
+  gainNodes: MockAudioNode[] = [];
 
   createMediaElementSource = vi.fn(() => new MockAudioNode());
   createBiquadFilter = vi.fn(() => new MockAudioNode());
+  createDynamicsCompressor = vi.fn(() => {
+    const node = new MockCompressorNode();
+    this.lastCompressorNode = node;
+    return node;
+  });
   createAnalyser = vi.fn(() => {
     const node = new MockAnalyserNode();
     this.lastAnalyserNode = node;
@@ -113,6 +128,7 @@ class MockAudioContext {
   });
   createGain = vi.fn(() => {
     const node = new MockAudioNode();
+    this.gainNodes.push(node);
     this.lastGainNode = node;
     return node;
   });
@@ -440,6 +456,148 @@ describe("WebAudioEngine fade & concurrency guards", () => {
     engine.setMuted(true);
     expect(engine.sampleWaveform(out)).toEqual({ active: false, peak: 0, rms: 0 });
     expect(out.every((v) => v === 0)).toBe(true);
+
+    engine.dispose();
+  });
+
+  it("fades out outgoing playing track before switching src when trackFadeEnabled is true and skips wait when disabled", async () => {
+    const { WebAudioEngine } = await import("@/services/audioEngine");
+    createdAudios.length = 0;
+    const engine = new WebAudioEngine();
+    const mainAudio = createdAudios[0];
+
+    await engine.load("http://aria.localhost/audio/10/lossless_flac", true);
+    expect(mainAudio.paused).toBe(false);
+    expect(mainAudio.src).toBe("http://aria.localhost/audio/10/lossless_flac");
+
+    // Switching while playing fades out for 180ms before swapping src
+    const switchPromise = engine.load(
+      "http://aria.localhost/audio/11/lossless_flac",
+      true
+    );
+    await Promise.resolve();
+    expect(mainAudio.src).toBe("http://aria.localhost/audio/10/lossless_flac");
+
+    // A rapid newer load supersedes the in-flight fade-out cleanly
+    const newerSwitch = engine.load(
+      "http://aria.localhost/audio/12/lossless_flac",
+      true
+    );
+    vi.advanceTimersByTime(190);
+    await Promise.all([switchPromise, newerSwitch]);
+    expect(mainAudio.src).toBe("http://aria.localhost/audio/12/lossless_flac");
+    expect(mainAudio.paused).toBe(false);
+
+    // Disabling trackFade switches src immediately without waiting for fade-out timer
+    engine.setTrackFadeEnabled(false);
+    const instantSwitch = engine.load(
+      "http://aria.localhost/audio/13/lossless_flac",
+      true
+    );
+    expect(mainAudio.src).toBe("http://aria.localhost/audio/13/lossless_flac");
+    await instantSwitch;
+
+    engine.dispose();
+  });
+
+  it("toggles loudness normalization compressor parameters smoothly without recreating graph", async () => {
+    const { WebAudioEngine } = await import("@/services/audioEngine");
+    createdAudios.length = 0;
+    const engine = new WebAudioEngine();
+
+    await engine.play();
+    const comp = createdCtx?.lastCompressorNode;
+    expect(comp).not.toBeNull();
+    // Default bypass state: ratio 1, threshold 0
+    expect(comp!.ratio.value).toBe(1);
+    expect(comp!.threshold.value).toBe(0);
+
+    engine.setLoudnessNormalization(true);
+    expect(comp!.threshold.value).toBe(-18);
+    expect(comp!.ratio.value).toBeCloseTo(3.2);
+    // Makeup gain node is created right after compressor (before master gainNode)
+    const makeupGain = createdCtx!.gainNodes[1];
+    expect(makeupGain.gain.value).toBeCloseTo(1.26);
+
+    engine.setLoudnessNormalization(false);
+    expect(comp!.threshold.value).toBe(0);
+    expect(comp!.ratio.value).toBe(1);
+    expect(makeupGain.gain.value).toBeCloseTo(1.0);
+
+    engine.dispose();
+  });
+
+  it("fadeOutAndStop fades out playing track and detaches outgoing callbacks immediately", async () => {
+    vi.useFakeTimers();
+    try {
+      const { WebAudioEngine } = await import("@/services/audioEngine");
+      createdAudios.length = 0;
+      const engine = new WebAudioEngine();
+      const mainAudio = createdAudios[0];
+      const onTimeUpdate = vi.fn();
+      const onEnded = vi.fn();
+      const onStateChange = vi.fn();
+      engine.setCallbacks({
+        onTimeUpdate,
+        onEnded,
+        onError: vi.fn(),
+        onStateChange,
+      });
+
+      await engine.load("http://aria.localhost/audio/21/lossless_flac", true);
+      expect(mainAudio.paused).toBe(false);
+      onTimeUpdate.mockClear();
+      onEnded.mockClear();
+
+      const fadePromise = engine.fadeOutAndStop();
+      // Audio continues fading for 180ms, but outgoing callbacks are detached immediately
+      expect(mainAudio.paused).toBe(false);
+      mainAudio.emit("timeupdate");
+      mainAudio.emit("ended");
+      expect(onTimeUpdate).not.toHaveBeenCalled();
+      expect(onEnded).not.toHaveBeenCalled();
+
+      await vi.advanceTimersByTimeAsync(200);
+      await fadePromise;
+      expect(mainAudio.paused).toBe(true);
+      expect(onStateChange).toHaveBeenLastCalledWith(false);
+
+      engine.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not override mute applied while audio.play() is pending", async () => {
+    const { WebAudioEngine } = await import("@/services/audioEngine");
+    createdAudios.length = 0;
+    const engine = new WebAudioEngine();
+    const mainAudio = createdAudios[0];
+    engine.setVolume(0.8);
+
+    let resolvePlay!: () => void;
+    mainAudio.play = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          resolvePlay = () => {
+            mainAudio.paused = false;
+            resolve();
+          };
+        })
+    );
+
+    const playPromise = engine.play();
+    // Mute while play() is still buffering
+    engine.setMuted(true);
+    resolvePlay();
+    await playPromise;
+
+    const gain = createdCtx!.lastGainNode!.gain;
+    expect(gain.value).toBe(0);
+    expect(gain.linearRampToValueAtTime).toHaveBeenLastCalledWith(
+      0,
+      expect.any(Number)
+    );
 
     engine.dispose();
   });

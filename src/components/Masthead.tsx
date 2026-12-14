@@ -1,21 +1,18 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
-import { getCurrentWindow } from "@tauri-apps/api/window";
-import {
-  ChevronLeft,
-  ChevronRight,
-  Copy,
-  Minus,
-  Search,
-  Square,
-  User,
-  X,
-} from "lucide-react";
+import { ChevronLeft, ChevronRight, Search, User, X } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 import { CoverImage } from "@/components/CoverImage";
-import { detectIsMacOS } from "@/services/tauriApi";
+import {
+  BrandLockup,
+  WindowControls,
+  detectIsMacOS,
+  useNativeTrafficLights,
+  useWindowDrag,
+} from "@/shell";
 import { useAuthStore } from "@/stores/useAuthStore";
 import { useNavStore } from "@/stores/useNavStore";
 import { useOverlayStore } from "@/stores/useOverlayStore";
+import { useSettingsStore } from "@/stores/useSettingsStore";
 import type { NavRoute } from "@/types/music";
 
 const PRIMARY_CHANNELS: {
@@ -31,6 +28,9 @@ const PRIMARY_CHANNELS: {
 
 export function Masthead() {
   const isMac = detectIsMacOS();
+  const hasNativeTrafficLights = useNativeTrafficLights();
+  const handleTitlebarMouseDown = useWindowDrag();
+  const minimizeToTray = useSettingsStore((s) => s.settings.minimizeToTray);
   const { current, canGoBack, canGoForward, goBack, goForward, navigate } =
     useNavStore(
       useShallow((s) => ({
@@ -61,7 +61,6 @@ export function Masthead() {
   const [searchExpanded, setSearchExpanded] = useState(
     current.page === "search" && current.query.trim().length > 0
   );
-  const [maximized, setMaximized] = useState(false);
   const inputRef = useRef<HTMLInputElement | null>(null);
 
   // Sync search bar state only on route change (never collapse while typing/backspacing)
@@ -90,58 +89,6 @@ export function Masthead() {
     };
     window.addEventListener("aria:focus-search", onFocusSearch);
     return () => window.removeEventListener("aria:focus-search", onFocusSearch);
-  }, []);
-
-  // StrictMode-safe async Tauri resize listener cleanup (debounced to avoid IPC storms during drag-resize)
-  useEffect(() => {
-    let disposed = false;
-    let unlisten: (() => void) | null = null;
-    let resizeTimer: number | null = null;
-    try {
-      const win = getCurrentWindow();
-      void win
-        .isMaximized()
-        .then((val) => {
-          if (!disposed) setMaximized(val);
-        })
-        .catch(() => {});
-      void win
-        .onResized(() => {
-          if (resizeTimer !== null) {
-            window.clearTimeout(resizeTimer);
-          }
-          resizeTimer = window.setTimeout(() => {
-            resizeTimer = null;
-            void win
-              .isMaximized()
-              .then((val) => {
-                if (!disposed) setMaximized(val);
-              })
-              .catch(() => {});
-          }, 120);
-        })
-        .then((fn) => {
-          if (disposed) {
-            fn();
-          } else {
-            unlisten = fn;
-          }
-        })
-        .catch(() => {});
-    } catch {
-      // Ignore outside Tauri runtime
-    }
-    return () => {
-      disposed = true;
-      if (resizeTimer !== null) {
-        window.clearTimeout(resizeTimer);
-        resizeTimer = null;
-      }
-      if (unlisten) {
-        unlisten();
-        unlisten = null;
-      }
-    };
   }, []);
 
   const go = (route: NavRoute) => {
@@ -197,36 +144,6 @@ export function Masthead() {
     }
   };
 
-  const handleMinimize = () => {
-    try {
-      void getCurrentWindow()
-        .minimize()
-        .catch((err) => console.warn("Window minimize failed:", err));
-    } catch {
-      // Ignore outside Tauri runtime
-    }
-  };
-
-  const handleToggleMaximize = async () => {
-    try {
-      const win = getCurrentWindow();
-      await win.toggleMaximize();
-      setMaximized(await win.isMaximized());
-    } catch (err) {
-      console.warn("Window toggleMaximize failed:", err);
-    }
-  };
-
-  const handleClose = () => {
-    try {
-      void getCurrentWindow()
-        .close()
-        .catch((err) => console.warn("Window close failed:", err));
-    } catch {
-      // Ignore outside Tauri runtime
-    }
-  };
-
   const isChannelActive = (page: "daily" | "fm" | "library" | "recent") => {
     if (page === "library") {
       return (
@@ -242,39 +159,30 @@ export function Masthead() {
 
   return (
     <header
+      onMouseDown={handleTitlebarMouseDown}
       className={`relative z-40 h-[var(--masthead-h)] shrink-0 flex items-center justify-between pl-5 2xl:pl-7 ${
-        isMac ? "pr-5 2xl:pr-7" : "pr-0"
+        hasNativeTrafficLights ? "pr-5 2xl:pr-7" : "pr-0"
       } border-b select-none transition-colors duration-300 ${
         heroOpen
           ? "bg-darkroom border-white/[0.06]"
           : "bg-surface border-hairline"
       }`}
     >
-      {/* Left: Brand Index + History + 4 Editorial Channels (no drag-region wrapping interactive buttons) */}
+      {/* Left: Brand Index + History + 4 Editorial Channels */}
       <div
         className="flex items-center gap-5 min-w-0 h-full shrink-0"
-        style={{ paddingLeft: isMac ? "70px" : "0px" }}
+        style={{ paddingLeft: hasNativeTrafficLights ? "70px" : "0px" }}
       >
         {/* Brand Index -> Direct to About Page */}
-        <button
-          type="button"
-          onClick={() => go({ page: "about" })}
-          aria-label="关于 Aria01"
-          data-tooltip="关于 Aria01"
-          data-tooltip-side="bottom"
-          className="relative h-full flex items-center gap-1.5 shrink-0 group"
-        >
-          <span className="font-mono-num text-body-sm font-semibold tracking-[0.18em] text-ink-primary group-hover:opacity-85 transition-opacity">
-            ARIA
-          </span>
-          <span className="font-mono-num text-caption text-ink-muted">/</span>
-          <span className="font-mono-num text-body-sm font-semibold tracking-[0.08em] text-signal">
-            01
-          </span>
+        <div className="relative h-full flex items-center shrink-0">
+          <BrandLockup
+            onClick={() => go({ page: "about" })}
+            className="!px-0 hover:!bg-transparent"
+          />
           {current.page === "about" && (
-            <span className="absolute bottom-0 left-0 right-0 h-[2px] bg-ink-primary" />
+            <span className="absolute bottom-0 left-0 right-0 h-[2px] bg-ink-primary pointer-events-none" />
           )}
-        </button>
+        </div>
 
         {/* Minimal History Navigation */}
         <div className="flex items-center gap-0.5 border-l border-hairline pl-3.5">
@@ -318,8 +226,8 @@ export function Masthead() {
                 }`}
               >
                 <span
-                  className={`text-2xs tracking-[0.06em] ${
-                    active ? "text-ink-secondary" : "text-ink-muted"
+                  className={`text-2xs tracking-[0.06em] transition-colors ${
+                    active ? "text-signal" : "text-ink-muted"
                   }`}
                 >
                   {ch.index}
@@ -335,7 +243,7 @@ export function Masthead() {
       </div>
 
       {/* Dedicated Empty Drag Region Spacer */}
-      <div data-tauri-drag-region className="flex-1 h-full min-w-[24px]" />
+      <div className="flex-1 h-full min-w-[24px]" />
 
       {/* Right: Inline Search + Account/Settings + Window Controls */}
       <div className="flex items-center gap-2.5 h-full shrink-0">
@@ -417,44 +325,9 @@ export function Masthead() {
         </button>
 
         {/* Windows / Linux Frameless Controls (macOS uses native Overlay traffic lights via tauri.macos.conf.json) */}
-        {!isMac && (
-          <div className="flex items-center h-full border-l border-hairline ml-1">
-            <button
-              type="button"
-              onClick={handleMinimize}
-              aria-label="最小化"
-              data-tooltip="最小化"
-              data-tooltip-side="bottom"
-              className="w-[42px] h-full flex items-center justify-center text-ink-muted hover:text-ink-primary hover:bg-white/[0.06] transition-colors"
-            >
-              <Minus className="w-3.5 h-3.5 stroke-[1.75]" />
-            </button>
-            <button
-              type="button"
-              onClick={() => void handleToggleMaximize()}
-              aria-label={maximized ? "还原" : "最大化"}
-              data-tooltip={maximized ? "还原窗口" : "最大化"}
-              data-tooltip-side="bottom"
-              className="w-[42px] h-full flex items-center justify-center text-ink-muted hover:text-ink-primary hover:bg-white/[0.06] transition-colors"
-            >
-              {maximized ? (
-                <Copy className="w-3 h-3 stroke-[1.75]" />
-              ) : (
-                <Square className="w-3 h-3 stroke-[1.75]" />
-              )}
-            </button>
-            <button
-              type="button"
-              onClick={handleClose}
-              aria-label="关闭"
-              data-tooltip="关闭"
-              data-tooltip-side="bottom"
-              className="w-[42px] h-full flex items-center justify-center text-ink-muted hover:text-white hover:bg-[#ff3b1f] transition-colors"
-            >
-              <X className="w-3.5 h-3.5 stroke-[1.75]" />
-            </button>
-          </div>
-        )}
+        <WindowControls
+          closeTooltip={minimizeToTray ? "关闭窗口（转入系统托盘常驻）" : "关闭"}
+        />
       </div>
     </header>
   );

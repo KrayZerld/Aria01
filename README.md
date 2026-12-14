@@ -2,9 +2,9 @@
 
 > 极简、克制的桌面端网易云音乐播放器 — **Obsidian Darkroom × Swiss Editorial Gallery**。
 >
-> 基于 **Tauri V2 + Rust + React 18 + TypeScript + Tailwind CSS** 构建，零侧边栏干扰，专注聆听体验、排版质感与本地原生性能。
+> 基于 **Tauri V2 + Rust + React 19 + TypeScript + Tailwind CSS v4** 构建，零侧边栏干扰，专注聆听体验、排版质感与本地原生性能。
 
-[![Version](https://img.shields.io/badge/version-v0.2.3-ff3b1f?style=flat-square)](https://github.com/KrayZerld/Aria01/tree/v0.2.3)
+[![Version](https://img.shields.io/badge/version-v0.3.0-ff3b1f?style=flat-square)](https://github.com/KrayZerld/Aria01/tree/v0.3.0)
 [![Tauri](https://img.shields.io/badge/Tauri-v2-24C8D8?style=flat-square)](https://v2.tauri.app/)
 [![License](https://img.shields.io/badge/license-Apache--2.0-3f3f46?style=flat-square)](./LICENSE)
 
@@ -22,18 +22,18 @@
 
 * **自定义异步协议 `aria://`**：由 Rust 侧异步代理封面与音频流，支持 2 MiB 有界 HTTP Range 分片拉取、渐进式边播边存、0 字节损坏缓存自愈、秒级 Seek 及音频直链过期无缝续播恢复。
 * **本地磁盘 LRU 缓存与并发控制**：音频与封面分命名空间独立管理（音频上限 64 MB–16 GB、封面上限 32 MB–2 GB），支持封面并发单飞去重（Singleflight）、最多 2 路活跃后台音频下载窗口及响应头 20s / 分片 25s 取消联动超时。
-* **Web Audio 调音链路**：内置 160ms 淡入淡出防爆音与 4 档均衡器预设（原声 Flat / 人声清晰 Vocal / 低频增强 Bass / 深夜柔声 Late Night）。
+* **Web Audio 调音链路**：内置切歌平滑淡入淡出（180ms 淡出 / 320ms 淡入，与音源解析并行且支持连切抢占）、可选响度归一化（动态压缩 + 增益补偿零爆音直通切换）与底栏快速切换的 4 档均衡器预设（原声 Flat / 人声清晰 Vocal / 低频增强 Bass / 深夜柔声 Late Night）。
 
 ### 3. 完整网易云曲库与本地 AI DJ 桥接（MCP）
 
-* **官方无痕网页登录与私人曲库**：独立无痕 `music.163.com` 登录窗口（自适应混合 DPI 多屏居中，规避第三方扫码风控）与手动 Cookie 导入双通道；完整支持每日推荐、私人 FM（自动补货、历史裁剪与“不喜欢”）、红心喜欢、歌单/专辑收藏、最近播放、单曲/歌手/歌单/专辑分页聚合搜索、歌手主页及听歌打卡（Scrobble）。
+* **官方无痕网页登录与本地优先曲库**：独立无痕 `music.163.com` 登录窗口（自适应混合 DPI 多屏居中，规避第三方扫码风控）与手动 Cookie 导入双通道；完整支持每日推荐、私人 FM（自动补货、历史裁剪与“不喜欢”）、红心喜欢（直连云端）、本地优先自建歌单与专辑收藏（支持手动全量推送至云端及从云端导入）、纯本地最近播放记录（按曲目去重置顶、保留最近 100 首且免登录查看）、单曲/歌手/歌单/专辑分页聚合搜索及歌手主页。
 * **确定性队列引擎**：支持「下一首播放」「加入队列」、拖拽重排与大队列虚拟滚动；随机模式采用确定性 Fisher-Yates `ShuffleDeck`，单轮不重复且支持精确上一曲回溯与一致的紧邻插队语义。
 * **本地回环 MCP 桥接（可选开启）**：默认关闭，开启后仅绑定 `127.0.0.1` 随机端口并签发 256-bit 随机 Bearer Token（支持随时吊销重置），供本机 Antigravity 等 MCP 客户端查询当前播放/曲库、执行 DJ 选曲插队（附选曲理由徽章）与播控，且支持休眠状态下静默唤醒播放。
 
 ### 4. 桌面原生集成与空闲休眠
 
 * **空闲休眠释放内存**：开启最小化至托盘后，隐藏窗口且暂停超过 60 秒自动销毁主 WebView 释放内存；点击托盘图标、托盘右键切歌或接收本地 MCP 播控指令时按需重建并无缝恢复播放进度、导航栈与浮层状态。
-* **单实例与几何记忆**：接入 `tauri-plugin-single-instance` 防止多开，自动记忆并恢复正常态窗口尺寸、位置与多显示器可见性校验。
+* **单实例、几何记忆与自适应托盘**：接入 `tauri-plugin-single-instance` 防止多开，自动记忆并恢复正常态窗口尺寸、位置与多显示器可见性校验；Windows 端实时监听系统任务栏亮/暗色主题并自适应切换托盘图标。
 
 ---
 
@@ -46,15 +46,15 @@
 | | **`tokio` / `reqwest` (`rustls`)** | 异步运行时与全直连/可切换系统代理的 HTTP 客户端池，驱动流式分片代理与并发控制。 |
 | | **`keyring`** | 接入 Windows 凭据管理器 / macOS Keychain / Linux Secret Service，安全存取账号 Cookie。 |
 | | **`thiserror` / `tracing`** | 结构化可序列化 IPC 错误码封装与分级诊断日志输出。 |
-| **前端界面** | **React 18** | 组件化前端 UI 框架，负责构建响应式暗房画廊视图与动画浮层。 |
+| **前端界面** | **React 19** | 组件化前端 UI 框架，负责构建响应式暗房画廊视图与动画浮层。 |
 | | **TypeScript 5** | 强类型静态检查，保障前后端 IPC 参数、领域模型与状态机类型一致。 |
-| | **Tailwind CSS 3** | 原子化样式体系与自定义暗房设计 Token（`tokens.css`），统一排版与 1px 细线美学。 |
+| | **Tailwind CSS 4** | 基于 `@tailwindcss/vite` 与 CSS `@theme` 的原子化暗房设计 Token，统一排版、微圆角与 1px 细线美学。 |
 | | **Zustand 5** | 细粒度状态管理，将播放控制、高频时间轴、浮层开关、导航历史与账号设置彻底解耦。 |
-| | **Web Audio API / Canvas 2D / `fast-average-color` / Lucide** | 4 档 EQ 滤波器链与防爆音增益、4K 示波器实时绘制、封面主色提取与极简线性图标。 |
+| | **Web Audio API / Canvas 2D / `fast-average-color` / Lucide** | 4 档 EQ 滤波器链、响度归一化与切歌淡入淡出、4K 示波器实时绘制、封面主色提取与极简线性图标。 |
 | **构建与测试** | **Vite 6** | 毫秒级开发热更新与生产前端资源打包。 |
 | | **pnpm** | 高效前端包管理与脚本调度。 |
-| | **Vitest** | 前端状态机、私人 FM、音频引擎、虚拟列表与 IPC 契约单元测试（71 项用例）。 |
-| | **`cargo test` / `cargo clippy` / `cargo fmt`** | Rust 后端单元测试（66 项用例）、零警告严格静态检查与格式校验。 |
+| | **Vitest 3** | 前端状态机、私人 FM、本地曲库/历史追踪、导航恢复、音频引擎、虚拟列表与 IPC 契约单元测试（94 项用例）。 |
+| | **`cargo test` / `cargo clippy` / `cargo fmt`** | Rust 后端单元测试（101 项用例）、零警告严格静态检查与格式校验。 |
 
 ---
 
@@ -65,17 +65,17 @@ Aria01/
 ├── index.html
 ├── package.json
 ├── vite.config.ts
-├── vitest.config.ts
-├── tailwind.config.ts
 ├── tsconfig.json
-├── src/                                  # React + TypeScript 前端源码
+├── src/                                  # React 19 + TypeScript 前端源码
 │   ├── App.tsx                           # 主框架、启动生命周期与全局快捷键
-│   ├── index.css                         # 全局样式与动效
-│   ├── styles/tokens.css                 # Obsidian Darkroom 设计 Token
-│   ├── components/                       # 核心交互组件（Masthead / ConsoleBar / HeroPlayerOverlay / QueueDrawer / TrackTable / CustomSelect / SwissOscilloscope / TooltipLayer / LoginModal / PageSkeletons）
+│   ├── app.meta.ts                       # 应用品牌元数据定义（NAME / 01）
+│   ├── index.css                         # 全局样式、Tailwind v4 Token 与动效
+│   ├── shell/                            # 无业务耦合壳层（BrandLockup / WindowControls / ModalShell / ToastViewport / TooltipLayer / overlayStack）
+│   ├── features/local-library/           # 本地歌单管理与手动云端同步垂直业务切片
+│   ├── components/                       # 核心交互组件（Masthead / ConsoleBar / HeroPlayerOverlay / QueueDrawer / TrackTable / CustomSelect / SwissOscilloscope / LoginModal / PageSkeletons）
 │   ├── pages/                            # 频道与详情页（Daily / FM / Library / CollectionDetail / Artist / Search / Settings / About）
 │   ├── services/                         # 强类型 Tauri IPC（tauriApi.ts）与 Web Audio 引擎（audioEngine.ts）
-│   ├── stores/                           # Zustand 状态分片（usePlayerStore / usePlaybackProgressStore / useOverlayStore / useAuthStore / useNavStore / useSettingsStore / player/*）
+│   ├── stores/                           # Zustand 状态分片（usePlayerStore / usePlaybackProgressStore / useLocalLibraryStore / useLocalHistoryStore / useOverlayStore / useAuthStore / useNavStore / useSettingsStore / player/*）
 │   ├── hooks/                            # 自定义 Hooks（useCoverColor / useAnimatedPresence）
 │   ├── types/                            # 前后端共享领域模型定义
 │   └── utils/                            # 格式化、队列纯逻辑与虚拟窗口计算
@@ -83,12 +83,15 @@ Aria01/
     ├── Cargo.toml
     ├── tauri.conf.json                   # 应用元数据、无边框窗口与严格 CSP 策略
     ├── tauri.macos.conf.json             # macOS Overlay 标题栏配置覆盖
-    ├── capabilities/default.json         # Tauri V2 最小权限声明（仅限 main 窗口）
+    ├── capabilities/default.json         # Tauri V2 最小权限白名单（仅限 main 窗口）
     └── src/
         ├── main.rs / lib.rs              # 应用入口、aria:// 协议注册与窗口生命周期
-        ├── commands.rs                   # 37 个异步 Tauri IPC 命令入口
+        ├── shell/                        # 桌面壳层模块（taskbar_theme / window_geometry）
+        ├── commands/                     # 异步 Tauri IPC 命令入口（含本地曲库与本地历史命令）
+        ├── domain/                       # 本地领域模型与持久化（local_library / listening_history）
         ├── error.rs                      # 结构化 AppError 与 ErrorCode 映射
         ├── infra/                        # 基础设施层
+        │   ├── atomic_json.rs            # 通用原子 JSON 落盘工具（tmp + sync_all + rename）
         │   ├── auth_store.rs             # 系统原生密钥链凭证读写
         │   ├── cache/                    # 分命名空间 LRU 磁盘缓存与并发单飞追踪
         │   ├── hibernate.rs              # 空闲休眠销毁与原子静默唤醒控制器
@@ -109,14 +112,14 @@ Aria01/
 
 ## 快速使用（Windows 绿色便携版）
 
-1. 在 [Releases](https://github.com/KrayZerld/Aria01/releases) 查找 `Aria01-v0.2.3-windows-x64-portable.zip`。如该版本仅提供[源码标签](https://github.com/KrayZerld/Aria01/tree/v0.2.3)，可按下方「本地开发与构建」步骤生成可执行文件。
-2. 解压后双击 `Aria01.exe` 即可运行。程序无需安装，播放设置和缓存仍会写入当前用户的数据目录。
+1. 在 [Releases](https://github.com/KrayZerld/Aria01/releases) 查找 `Aria01-v0.3.0-windows-x64-portable.zip`。如该版本仅提供[源码标签](https://github.com/KrayZerld/Aria01/tree/v0.3.0)，可按下方「本地开发与构建」步骤生成可执行文件。
+2. 解压后双击 `Aria01.exe` 即可运行。程序无需安装，播放设置和缓存仍会写入当前用户的数据目录（v0.3.0 起应用标识升级为 `com.kray7erld.aria01`，不继承旧版凭据与数据目录，首次启动需重新登录）。
 3. 运行环境为 Windows 10 / 11（x64），需安装 Microsoft Edge WebView2 Runtime。
 
 > 可通过同批次发布的 `SHA256SUMS.txt` 校验压缩包完整性：
 >
 > ```powershell
-> Get-FileHash .\Aria01-v0.2.3-windows-x64-portable.zip -Algorithm SHA256
+> Get-FileHash .\Aria01-v0.3.0-windows-x64-portable.zip -Algorithm SHA256
 > ```
 
 ---
@@ -180,7 +183,8 @@ pnpm tauri build --no-bundle
 ## 安全与隐私说明
 
 * **原生系统密钥链存储**：账号 Cookie 仅通过系统原生密钥链（Windows 凭据管理器 / macOS Keychain / Linux Secret Service）保存，**绝不以明文或伪加密文件落盘**；密钥链不可用时仅保留当前会话内存态并向用户发出提示。
-* **最小权限与协议隔离**：`capabilities/default.json` 仅授予 `main` 窗口 `core:default` 与基础窗口控制权限，独立无痕登录窗（`netease-login`）不具备任何 Tauri IPC 能力；`tauri.conf.json` 强制执行严格 CSP（`script-src 'self'`）；`aria://` 封面代理限定网易云 CDN 白名单，音频代理禁止凭据、原始 IP、内网域名与非标端口并校验重定向目标及 256 MiB 单文件上限。
+* **最小权限与协议隔离**：`capabilities/default.json` 仅授予 `main` 窗口最小白名单权限（事件监听与基础窗口控制），独立无痕登录窗（`netease-login`）不具备任何 Tauri IPC 能力；`tauri.conf.json` 强制执行严格 CSP（`script-src 'self'`）；`aria://` 封面代理限定网易云 CDN 白名单，音频代理禁止凭据、原始 IP、内网域名与非标端口并校验重定向目标及 256 MiB 单文件上限。
+* **云端镜像同步安全守卫**：手动推送至云端会按本地状态镜像更新（包含移出云端额外曲目与取消未收藏专辑）；预览阶段生成 SHA-256 `planHash`，执行时在独占锁内复算核验并校验账号归属（`cloudOwnerUid` / `albumSyncOwnerUid`）及云端分页完整性，若预览后数据变化、跨账号或分页截断则立即中止，防止误删。
 * **本地 MCP 桥接纵深防御**：默认关闭；开启时仅绑定 `127.0.0.1` 随机端口，强制校验回环来源、`Host` 防 DNS Rebinding、无条件拒绝带 `Origin` 的跨站浏览器请求、使用恒定时间比对 256-bit Bearer Token，并在 Unix 平台将运行时令牌文件权限限定为 `0600`；桥接接口绝不暴露任何账号 Cookie。
 * **全本地直连与零遥测**：所有请求直接由本机 Rust 客户端与网易云官方接口通信，不经过任何第三方中转服务器，不收集任何遥测数据。
 
@@ -196,18 +200,12 @@ pnpm tauri build --no-bundle
 
 ## 版本演进
 
-* **v0.2.3**
-  * **私人 FM** 在预览和播放时过滤重复曲目。点击「不喜欢」后立即切歌，播放器仍会移除原曲并保留新曲的进度。本地排除记录保存在内存中，切换账号时清空。
-  * **补歌与循环** 切换队列后忽略旧请求的结果。自动补歌失败或没有新曲时，等待 10 秒再允许自动重试。手动切歌可立即请求，单曲循环时自然播完仍重播当前歌曲。
-  * **Windows 桌面体验** 更新应用图标，托盘图标随任务栏深浅主题切换。扩大窗口控制按钮的点击区域，将通知移至右下角播放栏上方。
+* **v0.3.0**
+  * **标准模板底盘迁移（破坏性升级）**：升级至 React 19、Tailwind CSS v4、Vitest 3 与 `@tauri-apps/api ^2.13.0`；统一应用标识为 `com.kray7erld.aria01`（不兼容旧版凭据与数据目录），收敛 `capabilities/default.json` 为最小权限白名单，接入前后端无业务耦合 `shell/` 壳层（含 Windows 任务栏主题自适应托盘图标与多屏几何记忆）。
+  * **切歌平滑淡入淡出与响度归一化**：新增可配置的 180ms 切歌淡出 / 320ms 柔和淡入（与音源解析并行并隔离旧音源事件），以及基于 Web Audio `DynamicsCompressorNode` 的零爆音响度归一化开关；修复缓冲期静音/音量竞态。
+  * **云端同步安全加固与视觉精修**：镜像推送接入 SHA-256 `planHash` 预览复算防误删、歌单/专辑跨账号归属绑定与分页完整性守卫；均衡器预设迁至底栏快速切换，补齐底栏音量填充轨、设置页 `SwissSwitch` 与缓存用量微轨、本地歌单导航去重/休眠恢复及 ARIA 表单方向键隔离；测试覆盖扩充至 Rust 101 + 前端 94 项用例。
 
-* **v0.2.2**
-  * **本地 AI DJ 桥接（MCP）与模块化拆分**：新增默认关闭的本地回环 MCP 桥接（`infra/mcp_bridge/`），支持只读曲库/歌词查询、DJ 选曲下一首插队（含队列与暗房页选曲理由徽章）、静默唤醒开播、令牌一键轮换、16 并发连接上限及红心状态跨端实时同步。
-  * **暗房视觉与交互打磨**：新增 4K 双轨瑞士示波器（`SwissOscilloscope`）、全局零包裹暗房提示层（`TooltipLayer`）、自研键盘友好下拉控件（`CustomSelect`）、WebView 原生无损界面缩放（`100%` / `110%` / `120%`）及全站瑞士极简骨架屏；精简暗房播放页歌词交互，移除误触率高的点击歌词跳转。
-  * **空闲休眠、渲染解耦与并发加固**：最小化至托盘且暂停 60 秒后自动销毁空闲 WebView 释放内存，支持托盘/MCP 原子静默唤醒；拆出高频进度与浮层独立 Store；重构确定性 `ShuffleDeck`；全面加固休眠唤醒原子锁、超时队列防幽灵重放、令牌轮换原子性、渐进音频缓存超时取消联动及全量前后端回归单测（Rust 66 + 前端 60）。
-* **v0.2.0**
-  * **无痕官方登录与桌面集成**：新增独立无痕 `music.163.com` 登录窗口（支持混合 DPI 自适应与居中）、系统托盘最小化/播控菜单及单实例插件。
-  * **调音与曲库能力完善**：内置 Web Audio 4 档均衡器预设（Flat / Vocal / Bass / Late Night）；大队列窗口化虚拟滚动与拖拽排序；私人 FM 自动补货与「不喜欢」；搜索新增歌手 Tab、分页加载、Scrobble 打卡与全套全局快捷键。
-  * **协议与缓存安全加固**：补齐音频代理 SSRF 校验与 256 MiB 写盘硬上限、封面单飞去重及多处并发状态机竞态修复。
-* **v0.1.0**
-  * **首个完整可用版本**：确立 Obsidian Darkroom × Swiss Editorial Gallery 零侧边栏桌面架构，落地 `aria://` 自定义异步流媒体协议、本地 LRU 磁盘缓存、系统密钥链认证及基础网易云曲库播放能力。
+* **v0.2.4**
+  * **本地优先曲库与显式云端同步**：新增本地歌单与本地专辑收藏（独立持久化至 `local_library.json`），所有新建、编辑、加减曲目与收藏删除操作均仅在本地即时生效；红心（「我喜欢的音乐」）保持直连云端。新增手动「云端同步」弹窗，支持差异预览后的全量镜像推送至网易云，以及从当前账号导入云端自建歌单与已收藏专辑。
+  * **纯本地听歌历史与接口精简**：`RECENT` 频道改为纯本地存储（`listening_history.json`，按曲目去重置顶、保留最近 100 首），有效播放满 10 秒或短歌播完 ≥ 5 秒自动记录，解除登录限制并同步对接本地 MCP `get_recent_tracks`；彻底精简移除云端打卡（`startplay` / `scrobble`）与云端历史请求接口。
+  * **曲库交互与模块化整理**：重构曲库页布局（标签切换移至分区标题栏，右上角精简为新建歌单与云端同步）；引入无业务耦合的 `shell/` 弹窗层（`ModalShell`、`overlayStack`）与 `infra/atomic_json.rs` 通用原子写入，并完善前后端回归测试（Rust 83 + 前端 87）。

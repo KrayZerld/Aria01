@@ -78,22 +78,15 @@ function computeTooltipPosition(
     top = anchorRect.top + anchorRect.height / 2 - tipRect.height / 2;
   }
 
-  left = Math.max(
-    EDGE_MARGIN_PX,
-    Math.min(vw - tipRect.width - EDGE_MARGIN_PX, left)
-  );
-  top = Math.max(
-    EDGE_MARGIN_PX,
-    Math.min(vh - tipRect.height - EDGE_MARGIN_PX, top)
-  );
+  left = Math.max(EDGE_MARGIN_PX, Math.min(vw - tipRect.width - EDGE_MARGIN_PX, left));
+  top = Math.max(EDGE_MARGIN_PX, Math.min(vh - tipRect.height - EDGE_MARGIN_PX, top));
 
   return { left, top, side };
 }
 
 /**
- * Global zero-wrapper Swiss Darkroom Tooltip layer.
- * Any element with `data-tooltip="..."` (and optional `data-tooltip-kbd` / `data-tooltip-side`)
- * automatically displays a portal-rendered darkroom tooltip with zero per-row DOM overhead.
+ * Global zero-wrapper Swiss Portal Tooltip layer.
+ * Reads `data-tooltip`, optional `data-tooltip-kbd` & `data-tooltip-side` via event delegation.
  */
 export function TooltipLayer() {
   const [active, setActive] = useState<ActiveTooltip | null>(null);
@@ -131,7 +124,19 @@ export function TooltipLayer() {
       const preferredSide = parseSide(el.getAttribute("data-tooltip-side"));
 
       if (activeTargetRef.current === el) {
-        setActive({ target: el, text, kbd, preferredSide });
+        setActive((prev) =>
+          prev &&
+          prev.target === el &&
+          prev.text === text &&
+          prev.kbd === kbd &&
+          prev.preferredSide === preferredSide
+            ? prev
+            : { target: el, text, kbd, preferredSide }
+        );
+        return;
+      }
+
+      if (!immediate && pendingTargetRef.current === el && timerRef.current !== null) {
         return;
       }
 
@@ -160,7 +165,6 @@ export function TooltipLayer() {
         });
       };
 
-      // Instant switch when gliding between adjacent controls that already have a tooltip open
       if (immediate || activeTargetRef.current !== null) {
         commit();
       } else {
@@ -186,10 +190,8 @@ export function TooltipLayer() {
     const onPointerOut = (e: PointerEvent) => {
       const fromTarget = resolveTooltipTarget(e.target);
       const toTarget = resolveTooltipTarget(e.relatedTarget);
-      if (fromTarget && fromTarget !== toTarget) {
-        if (!toTarget) {
-          hide();
-        }
+      if (fromTarget && fromTarget !== toTarget && !toTarget) {
+        hide();
       }
     };
 
@@ -205,7 +207,9 @@ export function TooltipLayer() {
     const onScroll = () => hide();
     const onBlur = () => hide();
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") hide();
+      if (e.key === "Escape" || e.key === "Enter" || e.key === " " || e.ctrlKey || e.metaKey) {
+        hide();
+      }
     };
 
     document.addEventListener("pointerover", onPointerOver, true);
@@ -238,6 +242,7 @@ export function TooltipLayer() {
       return;
     }
     if (!active.target.isConnected) {
+      activeTargetRef.current = null;
       setActive(null);
       setPos(null);
       return;
@@ -253,7 +258,7 @@ export function TooltipLayer() {
     <div
       ref={tipRef}
       role="tooltip"
-      className="tooltip-enter pointer-events-none fixed z-[70] max-w-[280px] px-2.5 py-1.5 rounded-control bg-elevated/95 backdrop-blur-md border border-strong text-caption text-ink-primary shadow-[0_8px_20px_-6px_rgba(0,0,0,0.52)] flex items-center gap-2 leading-snug select-none"
+      className="tooltip-enter pointer-events-none fixed z-[120] max-w-[280px] px-2.5 py-1.5 rounded-[3px] border border-[var(--swiss-rule-strong)] bg-[var(--swiss-bg)] text-[11.5px] text-[var(--swiss-ink)] swiss-float flex items-center gap-2 leading-snug select-none"
       style={
         pos
           ? { left: Math.round(pos.left), top: Math.round(pos.top) }
@@ -261,11 +266,7 @@ export function TooltipLayer() {
       }
     >
       <span className="break-words">{active.text}</span>
-      {active.kbd && (
-        <kbd className="swiss-kbd shrink-0">
-          {active.kbd}
-        </kbd>
-      )}
+      {active.kbd && <kbd className="swiss-kbd shrink-0">{active.kbd}</kbd>}
     </div>,
     document.body
   );

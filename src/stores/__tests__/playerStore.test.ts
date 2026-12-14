@@ -12,10 +12,13 @@ const hoisted = vi.hoisted(() => {
     play: vi.fn<() => Promise<void>>().mockResolvedValue(undefined),
     pause: vi.fn(),
     stop: vi.fn(),
+    fadeOutAndStop: vi.fn<() => Promise<void>>().mockResolvedValue(undefined),
     seek: vi.fn(),
     setVolume: vi.fn(),
     setMuted: vi.fn(),
     setEqPreset: vi.fn(),
+    setTrackFadeEnabled: vi.fn(),
+    setLoudnessNormalization: vi.fn(),
     preload: vi.fn(),
     clearPreload: vi.fn(),
     getCurrentTime: vi.fn(() => 0),
@@ -32,7 +35,7 @@ const hoisted = vi.hoisted(() => {
     neteaseLyric: vi.fn().mockResolvedValue([]),
     neteasePersonalFm: vi.fn().mockResolvedValue([]),
     neteaseFmTrash: vi.fn().mockResolvedValue(undefined),
-    neteaseScrobble: vi.fn().mockResolvedValue(undefined),
+    localHistoryRecord: vi.fn(async (track: Track) => [track]),
     audioResolve: vi.fn(),
     playbackReportState: vi.fn().mockResolvedValue(undefined),
     sessionSaveHibernate: vi.fn().mockResolvedValue(undefined),
@@ -523,7 +526,7 @@ describe("usePlayerStore resilience & lifecycle", () => {
     expect(usePlayerStore.getState().currentTrack?.id).toBe(10);
   });
 
-  it("reports scrobble once when listened duration crosses 30 seconds", async () => {
+  it("records immediately at ten seconds and only once across pause and track switch", async () => {
     hoisted.mockTauriApi.audioResolve.mockImplementation(async (t: Track) =>
       makeResolved(t.id)
     );
@@ -534,15 +537,24 @@ describe("usePlayerStore resilience & lifecycle", () => {
 
     const cbs = hoisted.getCallbacks()!;
     cbs.onStateChange(true);
-    // Simulate 32 seconds of steady playback (1s ticks)
-    for (let s = 1; s <= 32; s++) {
-      cbs.onTimeUpdate(s, 200);
-    }
-
-    // Switching to next track triggers scrobble for track 77
+    const record = hoisted.mockTauriApi.localHistoryRecord;
+    for (let s = 1; s < 10; s++) cbs.onTimeUpdate(s, 200);
+    expect(record).not.toHaveBeenCalled();
+    cbs.onTimeUpdate(10, 200);
+    expect(record).toHaveBeenCalledWith(makeTrack(77));
+    cbs.onTimeUpdate(11, 200);
+    cbs.onStateChange(false);
+    hoisted.mockAudioEngine.stop.mockImplementationOnce(() => cbs.onStateChange(false));
     await usePlayerStore.getState().playIndex(1, true);
-    expect(hoisted.mockTauriApi.neteaseScrobble).toHaveBeenCalledTimes(1);
-    expect(hoisted.mockTauriApi.neteaseScrobble).toHaveBeenCalledWith(77, 10, 32);
+    expect(record).toHaveBeenCalledTimes(1);
+
+    cbs.onStateChange(true);
+    for (let s = 1; s <= 5; s++) cbs.onTimeUpdate(s, 200);
+    cbs.onStateChange(false);
+    expect(record).toHaveBeenCalledTimes(1);
+    cbs.onEnded();
+    expect(record).toHaveBeenCalledTimes(2);
+    expect(record).toHaveBeenLastCalledWith(makeTrack(88));
   });
 
   it("stops playback and clears currentTrack when removing active track leaves only unplayable tracks", async () => {
@@ -916,7 +928,7 @@ describe("usePlayerStore resilience & lifecycle", () => {
     expect(new Set(visited).size).toBe(4);
   });
 
-  it("resets scrobble tracker and nonce across loopOne auto-replays so subsequent rounds scrobble", async () => {
+  it("records each loopOne playback once", async () => {
     hoisted.mockTauriApi.audioResolve.mockImplementation(async (t: Track) =>
       makeResolved(t.id)
     );
@@ -927,21 +939,19 @@ describe("usePlayerStore resilience & lifecycle", () => {
     const cbs = hoisted.getCallbacks()!;
     cbs.onStateChange(true);
 
-    // Round 1: listen 32s and finish -> scrobbles once
     for (let s = 1; s <= 32; s++) {
       cbs.onTimeUpdate(s, 200);
     }
     cbs.onEnded();
     await new Promise((r) => setTimeout(r, 0));
-    expect(hoisted.mockTauriApi.neteaseScrobble).toHaveBeenCalledTimes(1);
+    expect(hoisted.mockTauriApi.localHistoryRecord).toHaveBeenCalledTimes(1);
 
-    // Round 2 (auto-replayed in loopOne): listen 31s and finish -> must scrobble a second time
     for (let s = 1; s <= 31; s++) {
       cbs.onTimeUpdate(s, 200);
     }
     cbs.onEnded();
     await new Promise((r) => setTimeout(r, 0));
-    expect(hoisted.mockTauriApi.neteaseScrobble).toHaveBeenCalledTimes(2);
+    expect(hoisted.mockTauriApi.localHistoryRecord).toHaveBeenCalledTimes(2);
   });
 
   it("stops previous track before audioResolve and never skips on resolve failure in loopOne mode", async () => {
@@ -955,12 +965,12 @@ describe("usePlayerStore resilience & lifecycle", () => {
       .getState()
       .playTrackFromList([makeTrack(1), makeTrack(2)], 0);
 
-    hoisted.mockAudioEngine.stop.mockClear();
+    hoisted.mockAudioEngine.fadeOutAndStop.mockClear();
     hoisted.mockTauriApi.audioResolve.mockClear();
 
     await usePlayerStore.getState().playIndex(1, true);
 
-    expect(hoisted.mockAudioEngine.stop).toHaveBeenCalledTimes(1);
+    expect(hoisted.mockAudioEngine.fadeOutAndStop).toHaveBeenCalledTimes(1);
     expect(hoisted.mockTauriApi.audioResolve).toHaveBeenCalledTimes(1);
     expect(usePlayerStore.getState().currentTrack?.id).toBe(2);
     expect(usePlayerStore.getState().isPlaying).toBe(false);

@@ -1,3 +1,4 @@
+pub mod local_library;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
@@ -29,6 +30,8 @@ use crate::netease::parser::{is_valid_cookie_token, ESSENTIAL_AUTH_COOKIE_KEYS};
 use crate::netease::resolver::TrackResolver;
 
 pub struct AppState {
+    pub local_history: crate::domain::listening_history::LocalHistoryStore,
+    pub local_library: crate::domain::local_library::LocalLibraryStore,
     pub netease: NeteaseClient,
     pub resolver: Arc<dyn TrackResolver>,
     pub auth_store: AuthStore,
@@ -283,20 +286,6 @@ pub async fn netease_fm_trash(state: State<'_, AppState>, track_id: u64) -> Resu
 }
 
 #[tauri::command]
-pub async fn netease_scrobble(
-    state: State<'_, AppState>,
-    track_id: u64,
-    source_id: u64,
-    played_secs: u64,
-) -> Result<(), AppError> {
-    state
-        .netease
-        .scrobble(track_id, source_id, played_secs)
-        .await
-        .map_err(AppError::from)
-}
-
-#[tauri::command]
 pub async fn netease_subscribe_playlist(
     state: State<'_, AppState>,
     playlist_id: u64,
@@ -334,12 +323,19 @@ pub async fn netease_subscribe_album(
 }
 
 #[tauri::command]
-pub async fn netease_recent_songs(state: State<'_, AppState>) -> Result<Vec<Track>, AppError> {
-    state
-        .netease
-        .get_recent_songs(100)
+pub async fn local_history_get(state: State<'_, AppState>) -> Result<Vec<Track>, AppError> {
+    state.local_history.snapshot()
+}
+
+#[tauri::command]
+pub async fn local_history_record(
+    state: State<'_, AppState>,
+    track: Track,
+) -> Result<Vec<Track>, AppError> {
+    let history = state.local_history.clone();
+    tokio::task::spawn_blocking(move || history.record(track))
         .await
-        .map_err(AppError::from)
+        .map_err(|e| AppError::internal("记录听歌历史", e))?
 }
 
 #[tauri::command]

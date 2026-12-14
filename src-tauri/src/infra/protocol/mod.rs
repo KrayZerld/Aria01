@@ -15,8 +15,8 @@ const ALLOWED_ORIGINS: &[&str] = &[
     "http://tauri.localhost",
     "https://tauri.localhost",
     "tauri://localhost",
-    "http://localhost:1420",
-    "http://127.0.0.1:1420",
+    "http://localhost:1401",
+    "http://127.0.0.1:1401",
 ];
 
 #[cfg(not(debug_assertions))]

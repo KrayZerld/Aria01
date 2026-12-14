@@ -21,10 +21,13 @@ export interface IAudioEngine {
   play(): Promise<void>;
   pause(): void;
   stop(): void;
+  fadeOutAndStop(): Promise<void>;
   seek(seconds: number): void;
   setVolume(volume: number): void;
   setMuted(muted: boolean): void;
   setEqPreset(preset: EqPreset): void;
+  setTrackFadeEnabled(enabled: boolean): void;
+  setLoudnessNormalization(enabled: boolean): void;
   preload(url: string): void;
   clearPreload(): void;
   getCurrentTime(): number;
@@ -74,7 +77,36 @@ const EQ_PROFILES: Record<EqPreset, EqProfile> = {
 };
 
 const FADE_SECONDS = 0.16;
+const TRACK_FADE_OUT_SECONDS = 0.18;
+const TRACK_FADE_IN_SECONDS = 0.32;
 const RESUME_CONTEXT_TIMEOUT_MS = 250;
+
+interface LoudnessProfile {
+  threshold: number;
+  knee: number;
+  ratio: number;
+  attack: number;
+  release: number;
+  makeupGain: number;
+}
+
+const LOUDNESS_ACTIVE_PROFILE: LoudnessProfile = {
+  threshold: -18,
+  knee: 14,
+  ratio: 3.2,
+  attack: 0.012,
+  release: 0.22,
+  makeupGain: 1.26,
+};
+
+const LOUDNESS_BYPASS_PROFILE: LoudnessProfile = {
+  threshold: 0,
+  knee: 0,
+  ratio: 1,
+  attack: 0.003,
+  release: 0.25,
+  makeupGain: 1.0,
+};
 
 export class WebAudioEngine implements IAudioEngine {
   private audio: HTMLAudioElement;
@@ -85,14 +117,19 @@ export class WebAudioEngine implements IAudioEngine {
   private eqMidHigh: BiquadFilterNode | null = null;
   private eqHighShelf: BiquadFilterNode | null = null;
   private eqTrimNode: GainNode | null = null;
+  private compressorNode: DynamicsCompressorNode | null = null;
+  private normMakeupNode: GainNode | null = null;
   private analyserNode: AnalyserNode | null = null;
   private timeDomainScratch: Float32Array<ArrayBuffer> | null = null;
   private gainNode: GainNode | null = null;
   private volume = 0.78;
   private muted = false;
   private eqPreset: EqPreset = "flat";
+  private trackFadeEnabled = true;
+  private loudnessNormalization = false;
   private callbacks: AudioEngineCallbacks | null = null;
   private pauseTimer: ReturnType<typeof setTimeout> | null = null;
+  private trackFadeOutCleanup: (() => void) | null = null;
   private metadataWaitCleanup: (() => void) | null = null;
   private mediaElementSourceAttached = false;
   private disposed = false;
@@ -170,6 +207,14 @@ export class WebAudioEngine implements IAudioEngine {
       highShelf.frequency.value = 8000;
 
       const trimNode = ctx.createGain();
+
+      let compressorNode: DynamicsCompressorNode | null = null;
+      let normMakeupNode: GainNode | null = null;
+      if (typeof ctx.createDynamicsCompressor === "function") {
+        compressorNode = ctx.createDynamicsCompressor();
+        normMakeupNode = ctx.createGain();
+      }
+
       const gainNode = ctx.createGain();
       gainNode.gain.value = this.effectiveVolume();
 
@@ -179,15 +224,22 @@ export class WebAudioEngine implements IAudioEngine {
       midHigh.connect(highShelf);
       highShelf.connect(trimNode);
 
+      let postEqNode: AudioNode = trimNode;
+      if (compressorNode && normMakeupNode) {
+        trimNode.connect(compressorNode);
+        compressorNode.connect(normMakeupNode);
+        postEqNode = normMakeupNode;
+      }
+
       let analyser: AnalyserNode | null = null;
       if (typeof ctx.createAnalyser === "function") {
         analyser = ctx.createAnalyser();
         analyser.fftSize = 512;
         analyser.smoothingTimeConstant = 0.72;
-        trimNode.connect(analyser);
+        postEqNode.connect(analyser);
         analyser.connect(gainNode);
       } else {
-        trimNode.connect(gainNode);
+        postEqNode.connect(gainNode);
       }
       gainNode.connect(ctx.destination);
 
@@ -197,12 +249,15 @@ export class WebAudioEngine implements IAudioEngine {
       this.eqMidHigh = midHigh;
       this.eqHighShelf = highShelf;
       this.eqTrimNode = trimNode;
+      this.compressorNode = compressorNode;
+      this.normMakeupNode = normMakeupNode;
       this.analyserNode = analyser;
       this.timeDomainScratch = analyser
         ? new Float32Array(new ArrayBuffer(analyser.fftSize * 4))
         : null;
       this.gainNode = gainNode;
       this.applyEqImmediate();
+      this.applyLoudnessImmediate();
     } catch (err) {
       console.warn("WebAudio graph unavailable, falling back to HTMLAudioElement:", err);
       this.ctx = null;
@@ -211,6 +266,8 @@ export class WebAudioEngine implements IAudioEngine {
       this.eqMidHigh = null;
       this.eqHighShelf = null;
       this.eqTrimNode = null;
+      this.compressorNode = null;
+      this.normMakeupNode = null;
       this.analyserNode = null;
       this.timeDomainScratch = null;
       this.gainNode = null;
@@ -236,6 +293,22 @@ export class WebAudioEngine implements IAudioEngine {
     this.eqMidHigh.gain.setTargetAtTime(profile.midHighDb, now, 0.03);
     this.eqHighShelf.gain.setTargetAtTime(profile.highShelfDb, now, 0.03);
     this.eqTrimNode.gain.setTargetAtTime(profile.trimGain, now, 0.03);
+  }
+
+  private applyLoudnessImmediate() {
+    if (!this.ctx || !this.compressorNode || !this.normMakeupNode) {
+      return;
+    }
+    const profile = this.loudnessNormalization
+      ? LOUDNESS_ACTIVE_PROFILE
+      : LOUDNESS_BYPASS_PROFILE;
+    const now = this.ctx.currentTime;
+    this.compressorNode.threshold.setTargetAtTime(profile.threshold, now, 0.03);
+    this.compressorNode.knee.setTargetAtTime(profile.knee, now, 0.03);
+    this.compressorNode.ratio.setTargetAtTime(profile.ratio, now, 0.03);
+    this.compressorNode.attack.setTargetAtTime(profile.attack, now, 0.03);
+    this.compressorNode.release.setTargetAtTime(profile.release, now, 0.03);
+    this.normMakeupNode.gain.setTargetAtTime(profile.makeupGain, now, 0.03);
   }
 
   private effectiveVolume(): number {
@@ -272,6 +345,7 @@ export class WebAudioEngine implements IAudioEngine {
   };
 
   private readonly handlePlay = () => {
+    if (!this.activeUrl) return;
     this.emitPlayingState(true);
   };
 
@@ -317,6 +391,36 @@ export class WebAudioEngine implements IAudioEngine {
     }
   }
 
+  private clearTrackFadeOut() {
+    if (this.trackFadeOutCleanup) {
+      const cleanup = this.trackFadeOutCleanup;
+      this.trackFadeOutCleanup = null;
+      cleanup();
+    }
+  }
+
+  private waitTrackFadeOut(): Promise<void> {
+    this.clearTrackFadeOut();
+    return new Promise<void>((resolve) => {
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        this.trackFadeOutCleanup = null;
+        globalThis.clearTimeout(timer);
+        resolve();
+      };
+      const timer = globalThis.setTimeout(finish, TRACK_FADE_OUT_SECONDS * 1000);
+      this.trackFadeOutCleanup = () => {
+        globalThis.clearTimeout(timer);
+        if (!settled) {
+          settled = true;
+          resolve();
+        }
+      };
+    });
+  }
+
   private waitForMetadataBeforeStart(mySeq: number): Promise<void> {
     this.clearMetadataWait();
     if (this.audio.readyState >= 1) {
@@ -350,15 +454,32 @@ export class WebAudioEngine implements IAudioEngine {
 
   async load(url: string, autoPlay: boolean, startAtSec?: number): Promise<void> {
     this.ensureNotDisposed();
-    this.clearPauseTimer();
-    this.clearMetadataWait();
-    this.opSeq += 1;
-
     const mySeq = ++this.loadSeq;
+    this.opSeq += 1;
+    this.clearPauseTimer();
+    this.clearTrackFadeOut();
+    this.clearMetadataWait();
     const targetStart =
       typeof startAtSec === "number" && Number.isFinite(startAtSec) && startAtSec > 0
         ? startAtSec
         : null;
+
+    // Smoothly fade out the outgoing track before swapping src when track fade is enabled
+    const shouldFadeOut =
+      this.trackFadeEnabled &&
+      Boolean(this.activeUrl) &&
+      !this.audio.paused &&
+      Boolean(this.ctx && this.gainNode);
+
+    if (shouldFadeOut && this.ctx && this.gainNode) {
+      const now = this.ctx.currentTime;
+      this.gainNode.gain.cancelScheduledValues(now);
+      this.gainNode.gain.setValueAtTime(this.gainNode.gain.value, now);
+      this.gainNode.gain.linearRampToValueAtTime(0.0001, now + TRACK_FADE_OUT_SECONDS);
+      await this.waitTrackFadeOut();
+      if (this.loadSeq !== mySeq) return;
+    }
+
     this.activeUrl = url;
     this.pendingStartSec = targetStart;
     this.audio.pause();
@@ -380,7 +501,9 @@ export class WebAudioEngine implements IAudioEngine {
     }
 
     if (autoPlay && this.loadSeq === mySeq) {
-      await this.play();
+      await this.playInternal(
+        this.trackFadeEnabled ? TRACK_FADE_IN_SECONDS : FADE_SECONDS
+      );
     }
   }
 
@@ -407,12 +530,15 @@ export class WebAudioEngine implements IAudioEngine {
   }
 
   async play(): Promise<void> {
+    await this.playInternal(FADE_SECONDS);
+  }
+
+  private async playInternal(fadeInSeconds: number): Promise<void> {
     this.ensureNotDisposed();
     this.clearPauseTimer();
     const myOpSeq = ++this.opSeq;
 
     this.ensureAudioGraph();
-    const target = this.effectiveVolume();
 
     if (this.ctx && this.gainNode) {
       if (this.ctx.state !== "running" && this.ctx.state !== "closed") {
@@ -421,25 +547,29 @@ export class WebAudioEngine implements IAudioEngine {
           return;
         }
       }
+      const startTarget = this.effectiveVolume();
       const now = this.ctx.currentTime;
       this.gainNode.gain.cancelScheduledValues(now);
-      this.gainNode.gain.setValueAtTime(Math.min(0.001, target), now);
+      this.gainNode.gain.setValueAtTime(Math.min(0.001, startTarget), now);
       try {
         await this.audio.play();
         // If pause()/load()/dispose() happened while play() was pending, do not override its ramp
         if (this.opSeq !== myOpSeq || !this.ctx || !this.gainNode) {
           return;
         }
+        // Re-read effective volume after awaiting play() so mute/volume changes during buffering win
+        const latestTarget = this.effectiveVolume();
         const after = this.ctx.currentTime;
         this.gainNode.gain.cancelScheduledValues(after);
-        this.gainNode.gain.setValueAtTime(Math.min(0.001, target), after);
-        this.gainNode.gain.linearRampToValueAtTime(target, after + FADE_SECONDS);
+        this.gainNode.gain.setValueAtTime(Math.min(0.001, latestTarget), after);
+        this.gainNode.gain.linearRampToValueAtTime(latestTarget, after + fadeInSeconds);
       } catch (err) {
         if (this.opSeq === myOpSeq && this.ctx && this.gainNode) {
-          // Restore target gain so a failed or interrupted play() never leaves audio stuck muted
+          // Restore latest target gain so a failed or interrupted play() never leaves audio stuck muted
+          const latestTarget = this.effectiveVolume();
           const resetAt = this.ctx.currentTime;
           this.gainNode.gain.cancelScheduledValues(resetAt);
-          this.gainNode.gain.setValueAtTime(target, resetAt);
+          this.gainNode.gain.setValueAtTime(latestTarget, resetAt);
         }
         if (err instanceof DOMException && err.name === "AbortError") {
           return;
@@ -447,7 +577,7 @@ export class WebAudioEngine implements IAudioEngine {
         throw err;
       }
     } else {
-      this.audio.volume = target;
+      this.audio.volume = this.effectiveVolume();
       try {
         await this.audio.play();
       } catch (err) {
@@ -496,6 +626,7 @@ export class WebAudioEngine implements IAudioEngine {
     this.loadSeq += 1;
     this.opSeq += 1;
     this.clearPauseTimer();
+    this.clearTrackFadeOut();
     this.clearMetadataWait();
     this.activeUrl = "";
     this.pendingStartSec = null;
@@ -504,6 +635,46 @@ export class WebAudioEngine implements IAudioEngine {
     }
     this.suspendAudioContextIfRunning();
     this.emitPlayingState(false);
+  }
+
+  async fadeOutAndStop(): Promise<void> {
+    const shouldFadeOut =
+      this.trackFadeEnabled &&
+      Boolean(this.activeUrl) &&
+      !this.audio.paused &&
+      Boolean(this.ctx && this.gainNode);
+
+    if (!shouldFadeOut) {
+      this.stop();
+      return;
+    }
+
+    const myLoadSeq = ++this.loadSeq;
+    const myOpSeq = ++this.opSeq;
+    this.clearPauseTimer();
+    this.clearTrackFadeOut();
+    this.clearMetadataWait();
+    // Detach activeUrl immediately so outgoing track cannot emit timeupdate/ended/error
+    // for the incoming track while fading out.
+    this.activeUrl = "";
+    this.pendingStartSec = null;
+    this.emitPlayingState(false);
+
+    if (this.ctx && this.gainNode) {
+      const now = this.ctx.currentTime;
+      this.gainNode.gain.cancelScheduledValues(now);
+      this.gainNode.gain.setValueAtTime(this.gainNode.gain.value, now);
+      this.gainNode.gain.linearRampToValueAtTime(0.0001, now + TRACK_FADE_OUT_SECONDS);
+      await this.waitTrackFadeOut();
+      if (this.loadSeq !== myLoadSeq || this.opSeq !== myOpSeq) {
+        return;
+      }
+    }
+
+    if (!this.audio.paused) {
+      this.audio.pause();
+    }
+    this.suspendAudioContextIfRunning();
   }
 
   seek(seconds: number): void {
@@ -534,6 +705,15 @@ export class WebAudioEngine implements IAudioEngine {
     this.applyEqImmediate();
   }
 
+  setTrackFadeEnabled(enabled: boolean): void {
+    this.trackFadeEnabled = Boolean(enabled);
+  }
+
+  setLoudnessNormalization(enabled: boolean): void {
+    this.loudnessNormalization = Boolean(enabled);
+    this.applyLoudnessImmediate();
+  }
+
   private applyVolumeImmediate(): void {
     const target = this.effectiveVolume();
     if (this.ctx && this.gainNode) {
@@ -541,7 +721,7 @@ export class WebAudioEngine implements IAudioEngine {
       this.gainNode.gain.cancelScheduledValues(now);
       this.gainNode.gain.setTargetAtTime(target, now, 0.02);
     } else {
-      this.audio.volume = target;
+      this.audio.volume = this.effectiveVolume();
     }
   }
 
@@ -621,6 +801,7 @@ export class WebAudioEngine implements IAudioEngine {
     this.loadSeq += 1;
     this.opSeq += 1;
     this.clearPauseTimer();
+    this.clearTrackFadeOut();
     this.clearMetadataWait();
     this.unbindEvents();
     this.callbacks = null;
@@ -640,6 +821,8 @@ export class WebAudioEngine implements IAudioEngine {
       this.eqMidHigh = null;
       this.eqHighShelf = null;
       this.eqTrimNode = null;
+      this.compressorNode = null;
+      this.normMakeupNode = null;
       this.analyserNode = null;
       this.timeDomainScratch = null;
       this.gainNode = null;

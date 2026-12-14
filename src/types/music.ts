@@ -162,6 +162,8 @@ export interface AppSettings {
   followSystemProxy: boolean;
   minimizeToTray: boolean;
   eqPreset: EqPreset;
+  trackFadeEnabled: boolean;
+  loudnessNormalization: boolean;
   audioCacheLimitMb: number;
   coverCacheLimitMb: number;
   mcpBridgeEnabled: boolean;
@@ -237,6 +239,88 @@ export interface WakeupPayload {
   cachedProfile: UserProfile | null;
 }
 
+export interface LocalPlaylist {
+  id: string;
+  name: string;
+  description: string;
+  coverUrl: string;
+  tracks: Track[];
+  createdAt: number;
+  updatedAt: number;
+  cloudPlaylistId: number | null;
+  cloudOwnerUid?: number | null;
+  lastSyncedAt: number | null;
+  dirty: boolean;
+}
+
+export interface LocalAlbum {
+  album: AlbumSummary;
+  addedAt: number;
+  syncedToCloud: boolean;
+}
+
+export interface LocalLibrarySnapshot {
+  playlists: LocalPlaylist[];
+  albums: LocalAlbum[];
+  lastSyncAt: number | null;
+  albumSyncOwnerUid?: number | null;
+}
+
+export interface SyncOptions {
+  removeCloudExtras?: boolean;
+  playlistIds?: string[] | null;
+  syncAlbums?: boolean;
+  expectedPlanHash?: string | null;
+}
+
+export interface SyncPlaylistDiff {
+  localId: string;
+  name: string;
+  cloudPlaylistId: number | null;
+  willCreate: boolean;
+  tracksToAdd: number;
+  tracksToRemove: number;
+  metaChanged: boolean;
+}
+
+export interface SyncPreview {
+  planHash: string;
+  playlists: SyncPlaylistDiff[];
+  albumsToSubscribe: AlbumSummary[];
+  albumsToUnsubscribe: AlbumSummary[];
+}
+
+export interface SyncItemError {
+  kind: string;
+  targetId: string;
+  name: string;
+  message: string;
+}
+
+export interface SyncReport {
+  createdPlaylists: number;
+  updatedPlaylists: number;
+  addedTracks: number;
+  removedTracks: number;
+  subscribedAlbums: number;
+  unsubscribedAlbums: number;
+  errors: SyncItemError[];
+  snapshot: LocalLibrarySnapshot;
+}
+
+export interface CloudImportReport {
+  importedPlaylists: number;
+  updatedPlaylists: number;
+  importedAlbums: number;
+  errors: SyncItemError[];
+  snapshot: LocalLibrarySnapshot;
+}
+
+export interface LocalAlbumToggleResult {
+  saved: boolean;
+  snapshot: LocalLibrarySnapshot;
+}
+
 export type NavRoute =
   | { page: "daily" }
   | { page: "fm" }
@@ -244,6 +328,7 @@ export type NavRoute =
   | { page: "liked" }
   | { page: "recent" }
   | { page: "playlist"; id: number }
+  | { page: "localPlaylist"; id: string }
   | { page: "album"; id: number }
   | { page: "artist"; id: number }
   | { page: "search"; query: string }

@@ -1,25 +1,15 @@
-use std::fs;
 use std::path::PathBuf;
 
 use tracing::{info, warn};
 
-const SERVICE_NAME: &str = "com.aria01.player";
+const SERVICE_NAME: &str = "com.kray7erld.aria01";
 const ACCOUNT_NAME: &str = "netease_cookie";
 
 #[derive(Clone)]
 pub struct AuthStore;
 
 impl AuthStore {
-    pub fn new(app_data_dir: PathBuf) -> Self {
-        // Remove any legacy insecure fallback file from older versions
-        let legacy_path = app_data_dir.join("credentials.enc");
-        if legacy_path.exists() {
-            if let Err(err) = fs::remove_file(&legacy_path) {
-                warn!("Failed to remove legacy credentials file: {err}");
-            } else {
-                info!("Removed legacy credentials.enc file");
-            }
-        }
+    pub fn new(_app_data_dir: PathBuf) -> Self {
         Self
     }
 

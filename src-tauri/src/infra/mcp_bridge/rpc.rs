@@ -345,12 +345,12 @@ pub(crate) async fn handle_rpc(
                 .get("limit")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(30)
-                .clamp(1, 100) as u32;
-            let tracks = state
-                .netease
-                .get_recent_songs(limit)
-                .await
+                .clamp(1, 100) as usize;
+            let mut tracks = state
+                .local_history
+                .snapshot()
                 .map_err(|e| format!("获取最近播放失败: {e}"))?;
+            tracks.truncate(limit);
             Ok(json!({ "tracks": tracks }))
         }
 

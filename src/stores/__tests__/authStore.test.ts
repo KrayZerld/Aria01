@@ -147,6 +147,8 @@ describe("useAuthStore & useSettingsStore error handling", () => {
       followSystemProxy: false,
       minimizeToTray: true,
       eqPreset: "flat" as const,
+      trackFadeEnabled: true,
+      loudnessNormalization: false,
       audioCacheLimitMb: 1024,
       coverCacheLimitMb: 200,
       mcpBridgeEnabled: false,

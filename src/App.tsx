@@ -1,11 +1,13 @@
 import { useEffect, useRef } from "react";
-import { X } from "lucide-react";
 import { ConsoleBar } from "@/components/ConsoleBar";
 import { HeroPlayerOverlay } from "@/components/HeroPlayerOverlay";
 import { LoginModal } from "@/components/LoginModal";
 import { Masthead } from "@/components/Masthead";
 import { QueueDrawer } from "@/components/QueueDrawer";
-import { TooltipLayer } from "@/components/TooltipLayer";
+import { ToastViewport, TooltipLayer, getOverlayCount } from "@/shell";
+import { AddToLocalPlaylistModal } from "@/features/local-library/AddToLocalPlaylistModal";
+import { CloudSyncModal } from "@/features/local-library/CloudSyncModal";
+import { LocalPlaylistFormModal } from "@/features/local-library/LocalPlaylistFormModal";
 import { AboutPage } from "@/pages/AboutPage";
 import { ArchiveLibraryPage } from "@/pages/ArchiveLibraryPage";
 import { ArtistPage } from "@/pages/ArtistPage";
@@ -17,6 +19,8 @@ import { SettingsPage } from "@/pages/SettingsPage";
 import { audioEngine } from "@/services/audioEngine";
 import { tauriApi } from "@/services/tauriApi";
 import { useAuthStore } from "@/stores/useAuthStore";
+import { useLocalHistoryStore } from "@/stores/useLocalHistoryStore";
+import { useLocalLibraryStore } from "@/stores/useLocalLibraryStore";
 import { useNavStore } from "@/stores/useNavStore";
 import { useOverlayStore } from "@/stores/useOverlayStore";
 import { usePlaybackProgressStore } from "@/stores/usePlaybackProgressStore";
@@ -27,18 +31,17 @@ import {
 } from "@/stores/usePlayerStore";
 import { bindTauriMcpBridgeListener } from "@/stores/player/mcpBridge";
 import { useSettingsStore } from "@/stores/useSettingsStore";
-import { useToastStore } from "@/stores/useToastStore";
 
 export default function App() {
   const current = useNavStore((s) => s.current);
   const bootstrapAuth = useAuthStore((s) => s.bootstrap);
+  const loadLocalHistory = useLocalHistoryStore((s) => s.loadHistory);
+  const loadLocalLibrary = useLocalLibraryStore((s) => s.loadLibrary);
   const loadSettings = useSettingsStore((s) => s.loadSettings);
   const initPlayer = usePlayerStore((s) => s.initPlayer);
   const bindMediaControlListener = usePlayerStore(
     (s) => s.bindMediaControlListener
   );
-  const toastMessage = useToastStore((s) => s.toastMessage);
-  const dismissToast = useToastStore((s) => s.dismissToast);
   const mainScrollRef = useRef<HTMLElement | null>(null);
 
   // Ordered startup lifecycle (React StrictMode safe):
@@ -50,7 +53,13 @@ export default function App() {
     const mcpBinding = bindTauriMcpBridgeListener();
 
     void (async () => {
-      await Promise.all([binding.ready, mcpBinding.ready, loadSettings()]);
+      await Promise.all([
+        binding.ready,
+        mcpBinding.ready,
+        loadSettings(),
+        loadLocalLibrary(),
+        loadLocalHistory(),
+      ]);
       if (cancelled) return;
       await initPlayer();
       if (cancelled) return;
@@ -65,7 +74,14 @@ export default function App() {
       binding.dispose();
       mcpBinding.dispose();
     };
-  }, [bindMediaControlListener, bootstrapAuth, initPlayer, loadSettings]);
+  }, [
+    bindMediaControlListener,
+    bootstrapAuth,
+    initPlayer,
+    loadLocalHistory,
+    loadLocalLibrary,
+    loadSettings,
+  ]);
 
   // Reset main scroll position whenever navigating to a new route
   useEffect(() => {
@@ -104,7 +120,7 @@ export default function App() {
   // Left/Right (±5s Seek), Up/Down (±5% Volume), Ctrl/Cmd+Left/Right (Prev/Next Track)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.defaultPrevented) return;
+      if (e.defaultPrevented || getOverlayCount() > 0) return;
       const mod = e.ctrlKey || e.metaKey;
 
       if (mod && !e.altKey && e.key.toLowerCase() === "k") {
@@ -137,12 +153,18 @@ export default function App() {
         )
       );
 
+      if (
+        isInteractiveFormWidget &&
+        (e.code === "Space" || e.key === "Escape" || e.key.startsWith("Arrow"))
+      ) {
+        return;
+      }
+
       if (e.code === "Space" && !mod && !e.altKey) {
-        if (auth.loginModalOpen || isInteractiveFormWidget) return;
+        if (auth.loginModalOpen) return;
         e.preventDefault();
         void player.togglePlay();
       } else if (e.key === "Escape") {
-        if (isInteractiveFormWidget) return;
         if (auth.loginModalOpen) {
           auth.closeLoginModal();
         } else if (overlay.queueOpen) {
@@ -173,13 +195,13 @@ export default function App() {
         e.preventDefault();
         player.seek(Math.min(progress.durationSec, progress.currentTimeSec + 5));
       } else if (!mod && !e.altKey && !e.shiftKey && e.key === "ArrowUp") {
-        if (auth.loginModalOpen || isInteractiveFormWidget) return;
+        if (auth.loginModalOpen) return;
         e.preventDefault();
         player.setVolume(
           Math.min(1, Math.round((player.volume + 0.05) * 100) / 100)
         );
       } else if (!mod && !e.altKey && !e.shiftKey && e.key === "ArrowDown") {
-        if (auth.loginModalOpen || isInteractiveFormWidget) return;
+        if (auth.loginModalOpen) return;
         e.preventDefault();
         player.setVolume(
           Math.max(0, Math.round((player.volume - 0.05) * 100) / 100)
@@ -202,6 +224,7 @@ export default function App() {
       case "liked":
       case "recent":
       case "playlist":
+      case "localPlaylist":
       case "album":
         return <CollectionDetailPage route={current} />;
       case "artist":
@@ -249,28 +272,16 @@ export default function App() {
       {/* Layer 3: 68px Architectural Full-Width Console Bar */}
       <ConsoleBar />
 
-      {/* Minimal Selectable Toast Notification (bottom-right above 68px ConsoleBar) */}
-      {toastMessage && (
-        <div
-          role="status"
-          aria-live="polite"
-          className="toast-enter fixed bottom-[80px] right-4 z-50 max-w-[min(440px,90vw)] pl-3 pr-2 py-2 rounded-cover bg-elevated/95 backdrop-blur-md border border-strong text-body-sm text-ink-primary shadow-[0_10px_24px_-8px_rgba(0,0,0,0.52)] flex items-center gap-2.5"
-        >
-          <span className="w-1.5 h-1.5 rounded-full bg-signal shrink-0" />
-          <span className="select-text break-words">{toastMessage}</span>
-          <button
-            type="button"
-            onClick={dismissToast}
-            aria-label="关闭提示"
-            className="w-5 h-5 shrink-0 flex items-center justify-center rounded-control text-ink-muted hover:text-ink-primary hover:bg-white/[0.06] transition-colors"
-          >
-            <X className="w-3 h-3" />
-          </button>
-        </div>
-      )}
+      {/* Unified Swiss Toast Viewport (bottom-right above 68px ConsoleBar) */}
+      <ToastViewport bottomClassName="bottom-[80px]" />
 
       {/* Login Modal */}
       <LoginModal />
+
+      {/* Local-First Library & Manual Cloud Sync Modals */}
+      <LocalPlaylistFormModal />
+      <AddToLocalPlaylistModal />
+      <CloudSyncModal />
 
       {/* Global Zero-Wrapper Darkroom Tooltip Layer */}
       <TooltipLayer />

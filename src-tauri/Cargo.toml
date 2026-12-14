@@ -1,8 +1,8 @@
 [package]
 name = "aria01"
-version = "0.2.3"
+version = "0.3.0"
 description = "Aria01 — Minimalist Desktop Music Player"
-authors = ["Aria01"]
+authors = ["KrayZerld & Geminyan & Whispyrm"]
 edition = "2021"
 rust-version = "1.78"
 

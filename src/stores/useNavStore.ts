@@ -4,6 +4,7 @@ import type { NavRoute } from "@/types/music";
 function routesEqual(a: NavRoute, b: NavRoute): boolean {
   if (a.page !== b.page) return false;
   if (a.page === "playlist" && b.page === "playlist") return a.id === b.id;
+  if (a.page === "localPlaylist" && b.page === "localPlaylist") return a.id === b.id;
   if (a.page === "album" && b.page === "album") return a.id === b.id;
   if (a.page === "artist" && b.page === "artist") return a.id === b.id;
   if (a.page === "search" && b.page === "search") return a.query === b.query;
@@ -17,6 +18,7 @@ const VALID_PAGES = new Set<NavRoute["page"]>([
   "liked",
   "recent",
   "playlist",
+  "localPlaylist",
   "album",
   "artist",
   "search",
@@ -33,6 +35,10 @@ function isValidNavRoute(val: unknown): val is NavRoute {
   if (page === "playlist" || page === "album" || page === "artist") {
     const id = (val as { id?: unknown }).id;
     return typeof id === "number" && Number.isFinite(id);
+  }
+  if (page === "localPlaylist") {
+    const id = (val as { id?: unknown }).id;
+    return typeof id === "string" && id.length > 0;
   }
   if (page === "search") {
     const query = (val as { query?: unknown }).query;

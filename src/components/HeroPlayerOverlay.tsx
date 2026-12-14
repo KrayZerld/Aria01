@@ -357,11 +357,11 @@ export function HeroPlayerOverlay() {
           <div className="pb-5 border-b border-hairline shrink-0 space-y-2">
             <div className="flex items-center gap-2.5 text-body-sm text-ink-secondary">
               {resolvedAudio?.isTrial ? (
-                <span className="px-1.5 py-0.5 rounded-cover border border-signal/50 bg-signal-soft text-signal font-mono-num text-2xs">
+                <span className="px-1.5 py-0.5 rounded-control border border-signal/50 bg-signal-soft text-signal font-mono-num text-2xs">
                   试听
                 </span>
               ) : badge ? (
-                <span className="px-1.5 py-0.5 rounded-cover border border-strong text-ink-primary font-mono-num text-2xs tracking-[0.06em]">
+                <span className="px-1.5 py-0.5 rounded-control border border-strong text-ink-primary font-mono-num text-2xs tracking-[0.06em]">
                   {badge}
                 </span>
               ) : null}

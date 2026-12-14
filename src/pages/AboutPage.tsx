@@ -1,11 +1,13 @@
 import { useEffect, useRef, useState } from "react";
 import { Check, Globe, Mail } from "lucide-react";
+import { APP_META } from "@/app.meta";
 import aboutAvatar from "@/assets/about-avatar.webp";
+import { copyToClipboard } from "@/shell";
 import { useToastStore } from "@/stores/useToastStore";
-import { version as APP_VERSION } from "../../package.json";
 
-const HOMEPAGE_URL = "https://krayzerld.github.io/";
-const CONTACT_EMAIL = "Kray7erld@gmail.com";
+const APP_VERSION = APP_META.version;
+const HOMEPAGE_URL = APP_META.homepage;
+const CONTACT_EMAIL = APP_META.email;
 
 export function AboutPage() {
   const [copiedField, setCopiedField] = useState<"homepage" | "email" | null>(
@@ -24,24 +26,7 @@ export function AboutPage() {
   const showToast = useToastStore((s) => s.showToast);
 
   const copyValue = async (field: "homepage" | "email", value: string) => {
-    let copied = false;
-    try {
-      await navigator.clipboard.writeText(value);
-      copied = true;
-    } catch {
-      try {
-        const textarea = document.createElement("textarea");
-        textarea.value = value;
-        textarea.style.position = "fixed";
-        textarea.style.opacity = "0";
-        document.body.appendChild(textarea);
-        textarea.select();
-        copied = document.execCommand("copy");
-        document.body.removeChild(textarea);
-      } catch {
-        copied = false;
-      }
-    }
+    const copied = await copyToClipboard(value);
 
     if (!copied) {
       showToast("复制失败，请手动选中复制");
@@ -82,7 +67,7 @@ export function AboutPage() {
           <div className="w-[116px] h-[116px] shrink-0 rounded-cover overflow-hidden cover-frame bg-elevated">
             <img
               src={aboutAvatar}
-              alt="KrayZerld & Geminyan"
+              alt={APP_META.authors}
               className="w-full h-full object-cover"
             />
           </div>
@@ -101,7 +86,7 @@ export function AboutPage() {
             </div>
 
             <div className="text-[15px] font-medium text-ink-secondary">
-              KrayZerld &amp; Geminyan
+              {APP_META.authors}
             </div>
 
             <p className="font-mono-num text-label tracking-[0.04em] text-ink-muted">

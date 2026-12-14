@@ -16,11 +16,23 @@ const defaultSettings: AppSettings = {
   followSystemProxy: false,
   minimizeToTray: true,
   eqPreset: "flat",
+  trackFadeEnabled: true,
+  loudnessNormalization: false,
   audioCacheLimitMb: 1024,
   coverCacheLimitMb: 200,
   mcpBridgeEnabled: false,
   uiScale: 1,
 };
+
+function syncAudioSettings(settings: AppSettings) {
+  audioEngine.setEqPreset(settings.eqPreset);
+  if (typeof audioEngine.setTrackFadeEnabled === "function") {
+    audioEngine.setTrackFadeEnabled(settings.trackFadeEnabled);
+  }
+  if (typeof audioEngine.setLoudnessNormalization === "function") {
+    audioEngine.setLoudnessNormalization(settings.loudnessNormalization);
+  }
+}
 
 function normalizeEqPreset(val: string | undefined): EqPreset {
   if (val === "vocal" || val === "bass" || val === "lateNight") {
@@ -72,7 +84,7 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
         eqPreset: normalizeEqPreset(raw.eqPreset),
         uiScale: normalizeUiScale(raw.uiScale),
       };
-      audioEngine.setEqPreset(settings.eqPreset);
+      syncAudioSettings(settings);
       set({ settings });
     } catch (err) {
       console.warn("Failed loading persisted settings:", err);
@@ -87,7 +99,7 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
       eqPreset: normalizeEqPreset(patch.eqPreset ?? get().settings.eqPreset),
       uiScale: normalizeUiScale(patch.uiScale ?? get().settings.uiScale),
     };
-    audioEngine.setEqPreset(merged.eqPreset);
+    syncAudioSettings(merged);
     set({ settings: merged });
     try {
       const rawSaved = await tauriApi.settingsSave(merged);
@@ -99,7 +111,7 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
         eqPreset: normalizeEqPreset(rawSaved.eqPreset),
         uiScale: normalizeUiScale(rawSaved.uiScale),
       };
-      audioEngine.setEqPreset(saved.eqPreset);
+      syncAudioSettings(saved);
       set({ settings: saved });
       await Promise.all([get().refreshCacheStats(), get().refreshMcpStatus()]);
     } catch (err) {

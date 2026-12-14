@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState } from "react";
-import { Heart, ListStart, Pause, Play, Plus } from "lucide-react";
+import { Heart, ListPlus, ListStart, Pause, Play, Plus, Trash2 } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 import { CoverImage } from "@/components/CoverImage";
 import { useAuthStore } from "@/stores/useAuthStore";
+import { useLocalLibraryStore } from "@/stores/useLocalLibraryStore";
 import { useNavStore } from "@/stores/useNavStore";
 import { usePlayerStore } from "@/stores/usePlayerStore";
 import type { QualityLevel, Track } from "@/types/music";
@@ -16,6 +17,7 @@ const OVERSCAN = 12;
 interface TrackTableProps {
   tracks: Track[];
   emptyText?: string;
+  onRemoveTrack?: (track: Track) => void;
 }
 
 function qualitySpecTag(level: QualityLevel): { label: string; highRes: boolean } {
@@ -34,6 +36,7 @@ function qualitySpecTag(level: QualityLevel): { label: string; highRes: boolean 
 export function TrackTable({
   tracks,
   emptyText = "暂无曲目",
+  onRemoveTrack,
 }: TrackTableProps) {
   const {
     currentTrackId,
@@ -58,6 +61,7 @@ export function TrackTable({
       toggleLikeTrack: s.toggleLikeTrack,
     }))
   );
+  const openAddToPlaylist = useLocalLibraryStore((s) => s.openAddToPlaylist);
   const navigate = useNavStore((s) => s.navigate);
 
   const listRef = useRef<HTMLDivElement | null>(null);
@@ -144,7 +148,7 @@ export function TrackTable({
   return (
     <div className="w-full">
       {/* Swiss Grid Sticky Header */}
-      <div className="sticky top-0 z-10 grid grid-cols-[44px_minmax(0,1.5fr)_minmax(0,1fr)_64px_136px] xl:grid-cols-[48px_minmax(0,1.65fr)_minmax(0,1fr)_76px_152px] items-center h-9 px-3 bg-canvas/95 backdrop-blur-sm border-b border-hairline text-caption font-medium tracking-[0.06em] text-ink-muted select-none">
+      <div className="sticky top-0 z-10 grid grid-cols-[44px_minmax(0,1.5fr)_minmax(0,1fr)_64px_164px] xl:grid-cols-[48px_minmax(0,1.65fr)_minmax(0,1fr)_76px_184px] items-center h-9 px-3 bg-canvas/95 backdrop-blur-sm border-b border-hairline text-caption font-medium tracking-[0.06em] text-ink-muted select-none">
         <div className="text-center font-mono-num">#</div>
         <div className="pr-4">曲目</div>
         <div className="pr-4">专辑</div>
@@ -175,7 +179,7 @@ export function TrackTable({
             <div
               key={`${track.id}-${idx}`}
               onClick={handleRowClick}
-              className={`group relative grid grid-cols-[44px_minmax(0,1.5fr)_minmax(0,1fr)_64px_136px] xl:grid-cols-[48px_minmax(0,1.65fr)_minmax(0,1fr)_76px_152px] items-center h-[56px] px-3 transition-colors ${
+              className={`group relative grid grid-cols-[44px_minmax(0,1.5fr)_minmax(0,1fr)_64px_164px] xl:grid-cols-[48px_minmax(0,1.65fr)_minmax(0,1fr)_76px_184px] items-center h-[56px] px-3 transition-colors ${
                 !track.playable
                   ? "opacity-35 cursor-not-allowed"
                   : isCurrent
@@ -243,7 +247,7 @@ export function TrackTable({
                       {track.name}
                     </span>
                     {track.isVip && (
-                      <span className="shrink-0 px-1 py-[1px] rounded-cover border border-hairline text-[9px] font-mono-num leading-none text-ink-muted select-none">
+                      <span className="shrink-0 px-1 py-[1px] rounded-control border border-hairline text-[9px] font-mono-num leading-none text-ink-muted select-none">
                         VIP
                       </span>
                     )}
@@ -292,7 +296,7 @@ export function TrackTable({
               <div className="flex items-center justify-center select-none">
                 {spec.highRes ? (
                   <span
-                    className={`px-1.5 py-0.5 rounded-cover border font-mono-num text-2xs leading-none tracking-[0.06em] transition-colors ${
+                    className={`px-1.5 py-0.5 rounded-control border font-mono-num text-2xs leading-none tracking-[0.06em] transition-colors ${
                       isCurrent
                         ? "border-strong text-ink-primary"
                         : "border-hairline text-ink-muted group-hover:text-ink-secondary"
@@ -319,7 +323,7 @@ export function TrackTable({
                       }}
                       data-tooltip="下一首播放"
                       aria-label="下一首播放"
-                      className="text-ink-muted opacity-0 group-hover:opacity-100 hover:text-ink-primary transition-opacity"
+                      className="text-ink-muted opacity-0 group-hover:opacity-100 focus-visible:opacity-100 focus-visible:outline-none focus-visible:text-ink-primary hover:text-ink-primary transition-opacity"
                     >
                       <ListStart className="w-3.5 h-3.5" />
                     </button>
@@ -331,7 +335,7 @@ export function TrackTable({
                       }}
                       data-tooltip="加入播放队列"
                       aria-label="加入播放队列"
-                      className="text-ink-muted opacity-0 group-hover:opacity-100 hover:text-ink-primary transition-opacity"
+                      className="text-ink-muted opacity-0 group-hover:opacity-100 focus-visible:opacity-100 focus-visible:outline-none focus-visible:text-ink-primary hover:text-ink-primary transition-opacity"
                     >
                       <Plus className="w-3.5 h-3.5" />
                     </button>
@@ -341,14 +345,40 @@ export function TrackTable({
                   type="button"
                   onClick={(e) => {
                     e.stopPropagation();
+                    openAddToPlaylist(track);
+                  }}
+                  data-tooltip="收藏到本地歌单"
+                  aria-label="收藏到本地歌单"
+                  className="text-ink-muted opacity-0 group-hover:opacity-100 focus-visible:opacity-100 focus-visible:outline-none focus-visible:text-ink-primary hover:text-ink-primary transition-opacity"
+                >
+                  <ListPlus className="w-3.5 h-3.5" />
+                </button>
+                {onRemoveTrack && (
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onRemoveTrack(track);
+                    }}
+                    data-tooltip="从本地歌单移出"
+                    aria-label="从本地歌单移出"
+                    className="text-ink-muted opacity-0 group-hover:opacity-100 focus-visible:opacity-100 focus-visible:outline-none focus-visible:text-signal hover:text-signal transition-opacity"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
                     void toggleLikeTrack(track.id);
                   }}
                   data-tooltip={isLiked ? "取消喜欢" : "喜欢"}
                   aria-label={isLiked ? "取消喜欢" : "喜欢"}
-                  className={`transition-colors ${
+                  className={`transition-colors focus-visible:opacity-100 focus-visible:outline-none ${
                     isLiked
                       ? "text-signal"
-                      : "text-ink-muted opacity-0 group-hover:opacity-100 hover:text-ink-primary"
+                      : "text-ink-muted opacity-0 group-hover:opacity-100 focus-visible:text-ink-primary hover:text-ink-primary"
                   }`}
                 >
                   <Heart

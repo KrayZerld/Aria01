@@ -396,18 +396,21 @@ fn ensure_main_window_on_main_thread(app: &AppHandle, reveal: bool) {
     match builder.build() {
         Ok(window) => {
             state.hibernate.mark_hibernated(false);
-            let geom = state.state_store.get_window_geometry().or_else(|| {
-                state
-                    .last_normal_geometry
-                    .lock()
-                    .ok()
-                    .and_then(|g| g.clone())
-            });
-            // Never call maximize() while hidden (Win32 SW_MAXIMIZE forces the window visible).
-            // Defer maximize until reveal_existing_main_window runs.
-            let should_maximize = geom.as_ref().map(|g| g.maximized).unwrap_or(false);
-            state.hibernate.set_pending_maximize(should_maximize);
-            crate::restore_main_window_geometry(&window, geom.as_ref(), false);
+            #[cfg(desktop)]
+            {
+                let geom = state.state_store.get_window_geometry().or_else(|| {
+                    state
+                        .last_normal_geometry
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.clone())
+                });
+                // Never call maximize() while hidden (Win32 SW_MAXIMIZE forces the window visible).
+                // Defer maximize until reveal_existing_main_window runs.
+                let should_maximize = geom.as_ref().map(|g| g.maximized).unwrap_or(false);
+                state.hibernate.set_pending_maximize(should_maximize);
+                crate::restore_main_window_geometry(&window, geom.as_ref(), false);
+            }
             crate::apply_main_window_zoom(&window, state.state_store.get_settings().ui_scale);
             info!("Rebuilt main WebView on demand (reveal={reveal})");
 
