@@ -28,7 +28,6 @@ import { PreloadController } from "@/stores/player/preload";
 import {
   FM_MIN_UPCOMING_COUNT,
   createQueueKeys,
-  createSingleQueueKey,
   mergeAndTrimFmQueue,
   uniqueFmTracks,
 } from "@/stores/player/queueActions";
@@ -37,7 +36,6 @@ import { ListeningHistoryTracker } from "@/stores/player/history";
 import { restorePlayerSession } from "@/stores/player/sessionBootstrap";
 import { ShuffleDeck } from "@/stores/player/shuffle";
 import type {
-  DjPickMeta,
   LyricLine,
   PlayMode,
   PlaybackSnapshot,
@@ -66,16 +64,11 @@ interface PlayerState {
   playMode: PlayMode;
   showLyrics: boolean;
   lyrics: LyricLine[];
-  djPicks: Record<string, DjPickMeta>;
 
   initPlayer: () => Promise<void>;
   bindMediaControlListener: () => MediaControlBinding;
   showToast: (msg: string) => void;
-  playTrackFromList: (
-    tracks: Track[],
-    index: number,
-    djMeta?: DjPickMeta
-  ) => Promise<void>;
+  playTrackFromList: (tracks: Track[], index: number) => Promise<void>;
   startFmPlayback: (tracks: Track[], index?: number) => Promise<void>;
   trashCurrentFmTrack: () => Promise<void>;
   playIndex: (
@@ -93,22 +86,6 @@ interface PlayerState {
   cyclePlayMode: () => void;
   setPlayMode: (mode: PlayMode) => void;
   toggleShowLyrics: () => void;
-  setDjPickMeta: (trackId: number, meta: DjPickMeta) => void;
-  insertNextFromDj: (
-    track: Track,
-    djMeta: DjPickMeta,
-    options?: {
-      wakeAndPlay?: boolean;
-      breakLoopOne?: boolean;
-      isAutoDj?: boolean;
-    }
-  ) => Promise<{
-    inserted: boolean;
-    wokeAndPlayed: boolean;
-    brokeLoopOne: boolean;
-    skipped?: boolean;
-    skipReason?: string;
-  }>;
   insertNextInQueue: (track: Track) => void;
   appendToQueue: (track: Track) => void;
   reorderQueue: (fromIndex: number, toIndex: number) => void;
@@ -193,20 +170,18 @@ export function persistHibernateSnapshot(): void {
   });
 }
 
-function reportPlaybackStateSafe(playing: boolean): void {
-  void tauriApi.playbackReportState(playing).catch((err) => {
-    console.warn("Failed reporting playback state to backend:", err);
-  });
+function reportPlaybackStateSafe(
+  playing: boolean,
+  trackName?: string | null
+): void {
+  void tauriApi
+    .playbackReportState(playing, playing ? trackName ?? null : null)
+    .catch((err) => {
+      console.warn("Failed reporting playback state to backend:", err);
+    });
 }
 
 function snapshotFromState(state: PlayerState): PlaybackSnapshot {
-  const validIds = new Set(state.queue.map((t) => String(t.id)));
-  const prunedDjPicks: Record<string, DjPickMeta> = {};
-  for (const [k, meta] of Object.entries(state.djPicks)) {
-    if (validIds.has(k)) {
-      prunedDjPicks[k] = meta;
-    }
-  }
   return {
     queue: state.queue,
     currentIndex: state.currentIndex,
@@ -214,7 +189,6 @@ function snapshotFromState(state: PlayerState): PlaybackSnapshot {
     muted: state.muted,
     playMode: state.playMode,
     showLyrics: state.showLyrics,
-    djPicks: prunedDjPicks,
   };
 }
 
@@ -273,7 +247,6 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
       isPlaying: false,
       isLoadingTrack: false,
       lyrics: [],
-      ...(nextQueue.length === 0 ? { djPicks: {} } : {}),
     });
   };
 
@@ -430,8 +403,8 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
       },
       onStateChange: (playing) => {
         set({ isPlaying: playing });
-        reportPlaybackStateSafe(playing);
         const st = get();
+        reportPlaybackStateSafe(playing, st.currentTrack?.name ?? null);
         if (playing) {
           historyTracker.resume();
         } else {
@@ -499,7 +472,6 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
     playMode: "sequence",
     showLyrics: true,
     lyrics: [],
-    djPicks: {},
 
     showToast,
     dismissToast: () => useToastStore.getState().dismissToast(),
@@ -550,7 +522,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
       return initPlayerPromise;
     },
 
-    playTrackFromList: async (tracks, index, djMeta) => {
+    playTrackFromList: async (tracks, index) => {
       if (index < 0 || index >= tracks.length) return;
       const target = tracks[index];
       if (!target.playable) {
@@ -564,19 +536,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
       if (get().playMode === "shuffle") {
         shuffleDeck.sync(tracks, queueKeys, index);
       }
-      const nextDjPicks: Record<string, DjPickMeta> = {};
-      if (djMeta) {
-        for (const t of tracks) {
-          nextDjPicks[String(t.id)] = djMeta;
-        }
-      } else {
-        const prev = get().djPicks;
-        for (const t of tracks) {
-          const key = String(t.id);
-          if (prev[key]) nextDjPicks[key] = prev[key];
-        }
-      }
-      set({ queue: tracks, queueKeys, isFmMode: false, djPicks: nextDjPicks });
+      set({ queue: tracks, queueKeys, isFmMode: false });
       await get().playIndex(index, true, 0);
     },
 
@@ -923,113 +883,6 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
       }
       set({ playMode: mode });
       persistSession(true);
-    },
-
-    setDjPickMeta: (trackId, meta) => {
-      set((s) => ({
-        djPicks: {
-          ...s.djPicks,
-          [String(trackId)]: meta,
-        },
-      }));
-    },
-
-    insertNextFromDj: async (track, djMeta, options) => {
-      if (!track.playable) {
-        showToast("该曲目因版权限制暂不可播放");
-        return { inserted: false, wokeAndPlayed: false, brokeLoopOne: false };
-      }
-
-      const wakeAndPlay = options?.wakeAndPlay !== false;
-      const breakLoopOne = options?.breakLoopOne !== false;
-      const isAutoDj = Boolean(options?.isAutoDj);
-
-      const state = get();
-      if (
-        isAutoDj &&
-        state.currentIndex >= 0 &&
-        state.currentIndex + 1 < state.queue.length
-      ) {
-        const nextTrack = state.queue[state.currentIndex + 1];
-        if (nextTrack && state.djPicks[String(nextTrack.id)]) {
-          return {
-            inserted: false,
-            wokeAndPlayed: false,
-            brokeLoopOne: false,
-            skipped: true,
-            skipReason: "next_already_dj_pick",
-          };
-        }
-      }
-
-      let brokeLoopOne = false;
-      let effectiveMode = state.playMode;
-      if (breakLoopOne && state.playMode === "loopOne") {
-        effectiveMode = "sequence";
-        brokeLoopOne = true;
-        preloader.clear();
-        shuffleDeck.reset();
-      }
-
-      const nextDjPicks: Record<string, DjPickMeta> = {
-        ...state.djPicks,
-        [String(track.id)]: djMeta,
-      };
-
-      if (state.queue.length === 0 || state.currentIndex < 0) {
-        const queueKeys = createQueueKeys([track]);
-        set({
-          queue: [track],
-          queueKeys,
-          isFmMode: false,
-          playMode: effectiveMode,
-          djPicks: nextDjPicks,
-        });
-        if (wakeAndPlay) {
-          await get().playIndex(0, true, 0);
-          showToast(`✨ 已为你播起：${track.name}`);
-          persistSession(true);
-          return { inserted: true, wokeAndPlayed: true, brokeLoopOne };
-        }
-        persistSession(true);
-        showToast(`✨ 已加入队列：${track.name}`);
-        return { inserted: true, wokeAndPlayed: false, brokeLoopOne };
-      }
-
-      const insertAt = Math.min(state.currentIndex + 1, state.queue.length);
-      const nextQueue = [...state.queue];
-      const nextKeys = [...state.queueKeys];
-      const insertedKey = createSingleQueueKey(track);
-      nextQueue.splice(insertAt, 0, track);
-      nextKeys.splice(insertAt, 0, insertedKey);
-      preloader.clear();
-
-      if (effectiveMode === "shuffle") {
-        shuffleDeck.insertAfterCurrent(
-          nextQueue,
-          nextKeys,
-          state.currentIndex,
-          insertedKey
-        );
-      }
-
-      set({
-        queue: nextQueue,
-        queueKeys: nextKeys,
-        playMode: effectiveMode,
-        djPicks: nextDjPicks,
-      });
-
-      if (wakeAndPlay && !state.isPlaying) {
-        await get().playIndex(insertAt, true, 0);
-        showToast(`✨ 已为你播起：${track.name}`);
-        persistSession(true);
-        return { inserted: true, wokeAndPlayed: true, brokeLoopOne };
-      }
-
-      showToast(`✨ 已排入下一首：${track.name}`);
-      persistSession(true);
-      return { inserted: true, wokeAndPlayed: false, brokeLoopOne };
     },
 
     toggleShowLyrics: () => {

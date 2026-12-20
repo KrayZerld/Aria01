@@ -38,6 +38,8 @@ export interface ModalShellProps {
 
 /**
  * Standard Swiss modal container (`rounded-[6px]`, 1px hairline header, ESC & backdrop dismiss).
+ * Inputs marked with `data-escape-clear="true"` and a non-empty value handle the first `Escape`
+ * themselves (to clear search text) before a subsequent `Escape` dismisses the modal.
  */
 export function ModalShell({
   open,
@@ -73,6 +75,10 @@ export function ModalShell({
       if (!isTopOverlay(overlayId)) return;
 
       if (e.key === "Escape" && !e.isComposing && e.keyCode !== 229) {
+        const input = e.target;
+        if (input instanceof HTMLInputElement && input.dataset.escapeClear === "true" && input.value) {
+          return;
+        }
         e.preventDefault();
         e.stopImmediatePropagation();
         onCloseRef.current();

@@ -797,16 +797,23 @@ describe("usePlayerStore resilience & lifecycle", () => {
     );
   });
 
-  it("reports playback state transitions to Rust hibernate controller", async () => {
+  it("reports playback state transitions and active track name to Rust backend", async () => {
     await usePlayerStore.getState().initPlayer();
     const callbacks = hoisted.getCallbacks();
     expect(callbacks).not.toBeNull();
 
+    usePlayerStore.setState({ currentTrack: makeTrack(7) });
     callbacks!.onStateChange(true);
-    expect(hoisted.mockTauriApi.playbackReportState).toHaveBeenCalledWith(true);
+    expect(hoisted.mockTauriApi.playbackReportState).toHaveBeenCalledWith(
+      true,
+      "Song 7"
+    );
 
     callbacks!.onStateChange(false);
-    expect(hoisted.mockTauriApi.playbackReportState).toHaveBeenCalledWith(false);
+    expect(hoisted.mockTauriApi.playbackReportState).toHaveBeenCalledWith(
+      false,
+      null
+    );
     expect(hoisted.mockTauriApi.sessionSaveHibernate).toHaveBeenCalled();
   });
 
@@ -1011,74 +1018,5 @@ describe("usePlayerStore resilience & lifecycle", () => {
     // NaN volume must be ignored cleanly
     usePlayerStore.getState().setVolume(Number.NaN);
     expect(usePlayerStore.getState().volume).toBe(0.6);
-  });
-
-  it("insertNextFromDj breaks loopOne into sequence, records djPicks, and prevents auto-DJ stacking", async () => {
-    hoisted.mockTauriApi.audioResolve.mockImplementation(async (t: Track) =>
-      makeResolved(t.id)
-    );
-    usePlayerStore.setState({
-      queue: [makeTrack(1), makeTrack(2)],
-      queueKeys: ["q-1", "q-2"],
-      currentIndex: 0,
-      currentTrack: makeTrack(1),
-      isPlaying: true,
-      playMode: "loopOne",
-      djPicks: {},
-    });
-
-    const first = await usePlayerStore.getState().insertNextFromDj(
-      makeTrack(301),
-      { reason: "深夜写代码配乐", pickedAt: 1000, source: "auto-dj" },
-      { wakeAndPlay: true, breakLoopOne: true, isAutoDj: true }
-    );
-
-    expect(first.inserted).toBe(true);
-    expect(first.brokeLoopOne).toBe(true);
-    expect(first.wokeAndPlayed).toBe(false);
-    expect(usePlayerStore.getState().playMode).toBe("sequence");
-    expect(usePlayerStore.getState().queue[1]?.id).toBe(301);
-    expect(usePlayerStore.getState().djPicks["301"]?.reason).toBe(
-      "深夜写代码配乐"
-    );
-
-    // Next track is already an unplayed DJ pick -> auto-DJ must skip without stacking
-    const second = await usePlayerStore.getState().insertNextFromDj(
-      makeTrack(302),
-      { reason: "不应该堆叠", pickedAt: 2000, source: "auto-dj" },
-      { wakeAndPlay: true, breakLoopOne: true, isAutoDj: true }
-    );
-    expect(second.inserted).toBe(false);
-    expect(second.skipped).toBe(true);
-    expect(second.skipReason).toBe("next_already_dj_pick");
-    expect(usePlayerStore.getState().queue[1]?.id).toBe(301);
-  });
-
-  it("insertNextFromDj wakes and starts playing immediately when paused", async () => {
-    hoisted.mockTauriApi.audioResolve.mockImplementation(async (t: Track) =>
-      makeResolved(t.id)
-    );
-    usePlayerStore.setState({
-      queue: [makeTrack(10)],
-      queueKeys: ["q-10"],
-      currentIndex: 0,
-      currentTrack: makeTrack(10),
-      isPlaying: false,
-      playMode: "sequence",
-      djPicks: {},
-    });
-
-    const res = await usePlayerStore.getState().insertNextFromDj(
-      makeTrack(401),
-      { reason: "换个节奏提提神", pickedAt: 3000, source: "auto-dj" },
-      { wakeAndPlay: true, breakLoopOne: true, isAutoDj: true }
-    );
-
-    expect(res.inserted).toBe(true);
-    expect(res.wokeAndPlayed).toBe(true);
-    expect(usePlayerStore.getState().currentTrack?.id).toBe(401);
-    expect(usePlayerStore.getState().djPicks["401"]?.reason).toBe(
-      "换个节奏提提神"
-    );
   });
 });

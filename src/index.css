@@ -84,28 +84,8 @@
   --radius-cover: var(--radius-card);
 
   /* Architectural Shell Dimensions */
-  --masthead-h: 48px;
   --console-h: 68px;
   --page-min-h: calc(100vh - var(--masthead-h) - var(--console-h) - 80px);
-}
-
-@layer base {
-  html,
-  body,
-  #root {
-    overflow: hidden;
-  }
-
-  input,
-  textarea,
-  select {
-    user-select: text;
-  }
-
-  option {
-    background-color: var(--swiss-surface-alt);
-    color: var(--swiss-ink);
-  }
 }
 
 .font-mono-num {

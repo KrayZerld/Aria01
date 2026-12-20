@@ -40,11 +40,13 @@ export function ToastViewport({ bottomClassName = "bottom-4" }: ToastViewportPro
             aria-live="polite"
             className="toast-enter flex items-start justify-between gap-2.5 pl-3 pr-2 py-2 rounded-[4px] border text-[12.5px] swiss-float"
             style={{
-              backgroundColor: isError ? "var(--swiss-danger-soft)" : "var(--swiss-bg)",
+              backgroundColor: isError ? "var(--swiss-danger-soft)" : "var(--swiss-float-bg)",
               color: isError ? "var(--swiss-danger-ink)" : "var(--swiss-ink)",
               borderColor: isError
                 ? "color-mix(in srgb, var(--swiss-danger) 42%, transparent)"
-                : "var(--swiss-rule-strong)",
+                : "var(--swiss-float-border)",
+              backdropFilter: "blur(var(--swiss-float-blur))",
+              WebkitBackdropFilter: "blur(var(--swiss-float-blur))",
             }}
           >
             <span

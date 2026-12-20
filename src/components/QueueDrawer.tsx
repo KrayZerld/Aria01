@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { GripVertical, Trash2, X } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
-import { DjSparkleIcon } from "@/components/DjSparkleIcon";
 import { useAnimatedPresence } from "@/hooks/useAnimatedPresence";
 import { useOverlayStore } from "@/stores/useOverlayStore";
 import { usePlayerStore } from "@/stores/usePlayerStore";
@@ -26,7 +25,6 @@ export function QueueDrawer() {
     queueKeys,
     currentIndex,
     isPlaying,
-    djPicks,
     playIndex,
     reorderQueue,
     removeFromQueue,
@@ -37,7 +35,6 @@ export function QueueDrawer() {
       queueKeys: s.queueKeys,
       currentIndex: s.currentIndex,
       isPlaying: s.isPlaying,
-      djPicks: s.djPicks,
       playIndex: s.playIndex,
       reorderQueue: s.reorderQueue,
       removeFromQueue: s.removeFromQueue,
@@ -452,7 +449,6 @@ export function QueueDrawer() {
               {visibleQueue.map((track, localIdx) => {
                 const idx = startIdx + localIdx;
                 const active = idx === currentIndex;
-                const djPick = djPicks[String(track.id)];
                 const stableKey =
                   queueKeys[idx] ?? `fallback-${track.id}-${idx}`;
                 const isDraggingRow = dragIndex === idx;
@@ -529,15 +525,6 @@ export function QueueDrawer() {
                         >
                           {track.name}
                         </div>
-                        {djPick && (
-                          <span
-                            data-tooltip={djPick.reason || "星霓喵选曲"}
-                            aria-label={djPick.reason || "星霓喵选曲"}
-                            className="shrink-0 inline-flex items-center justify-center text-signal select-none"
-                          >
-                            <DjSparkleIcon className="w-[17px] h-[17px]" />
-                          </span>
-                        )}
                       </div>
                       <div className="text-caption text-ink-secondary truncate mt-0.5">
                         {track.artists.map((a) => a.name).join(" / ")}

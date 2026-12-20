@@ -7,7 +7,7 @@ import { usePlaybackProgressStore } from "@/stores/usePlaybackProgressStore";
 import { createQueueKeys } from "@/stores/player/queueActions";
 import type { ListeningHistoryTracker } from "@/stores/player/history";
 import type { ShuffleDeck } from "@/stores/player/shuffle";
-import type { DjPickMeta, LyricLine, PlayMode, Track } from "@/types/music";
+import type { LyricLine, PlayMode, Track } from "@/types/music";
 import { findActiveLyricIndex } from "@/utils/format";
 
 export interface BootstrapDeps {
@@ -24,7 +24,6 @@ export interface BootstrapDeps {
     playMode: PlayMode;
     showLyrics: boolean;
     isFmMode: boolean;
-    djPicks: Record<string, DjPickMeta>;
   }) => void;
   setLyrics: (lyrics: LyricLine[]) => void;
   onPendingAction: (action: string) => void;
@@ -87,16 +86,6 @@ export async function restorePlayerSession(deps: BootstrapDeps): Promise<void> {
       queueOpen: Boolean(hib?.queueOpen),
     });
 
-    const validIds = new Set(snap.queue.map((t) => String(t.id)));
-    const restoredDjPicks: Record<string, DjPickMeta> = {};
-    if (snap.djPicks && typeof snap.djPicks === "object") {
-      for (const [k, meta] of Object.entries(snap.djPicks)) {
-        if (validIds.has(k) && meta && typeof meta.reason === "string") {
-          restoredDjPicks[k] = meta;
-        }
-      }
-    }
-
     deps.applyState({
       queue: snap.queue,
       queueKeys,
@@ -107,7 +96,6 @@ export async function restorePlayerSession(deps: BootstrapDeps): Promise<void> {
       playMode: mode,
       showLyrics: snap.showLyrics,
       isFmMode: Boolean(hib?.isFmMode && currentTrack),
-      djPicks: restoredDjPicks,
     });
 
     if (wakeup?.cachedProfile) {

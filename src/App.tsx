@@ -2,12 +2,14 @@ import { useEffect, useRef } from "react";
 import { ConsoleBar } from "@/components/ConsoleBar";
 import { HeroPlayerOverlay } from "@/components/HeroPlayerOverlay";
 import { LoginModal } from "@/components/LoginModal";
-import { Masthead } from "@/components/Masthead";
+import { Masthead, PRIMARY_CHANNELS } from "@/components/Masthead";
 import { QueueDrawer } from "@/components/QueueDrawer";
-import { ToastViewport, TooltipLayer, getOverlayCount } from "@/shell";
-import { AddToLocalPlaylistModal } from "@/features/local-library/AddToLocalPlaylistModal";
-import { CloudSyncModal } from "@/features/local-library/CloudSyncModal";
-import { LocalPlaylistFormModal } from "@/features/local-library/LocalPlaylistFormModal";
+import {
+  ToastViewport,
+  TooltipLayer,
+  getOverlayCount,
+  useGlobalShortcuts,
+} from "@/shell";
 import { AboutPage } from "@/pages/AboutPage";
 import { ArchiveLibraryPage } from "@/pages/ArchiveLibraryPage";
 import { ArtistPage } from "@/pages/ArtistPage";
@@ -20,7 +22,6 @@ import { audioEngine } from "@/services/audioEngine";
 import { tauriApi } from "@/services/tauriApi";
 import { useAuthStore } from "@/stores/useAuthStore";
 import { useLocalHistoryStore } from "@/stores/useLocalHistoryStore";
-import { useLocalLibraryStore } from "@/stores/useLocalLibraryStore";
 import { useNavStore } from "@/stores/useNavStore";
 import { useOverlayStore } from "@/stores/useOverlayStore";
 import { usePlaybackProgressStore } from "@/stores/usePlaybackProgressStore";
@@ -29,14 +30,12 @@ import {
   persistHibernateSnapshot,
   usePlayerStore,
 } from "@/stores/usePlayerStore";
-import { bindTauriMcpBridgeListener } from "@/stores/player/mcpBridge";
 import { useSettingsStore } from "@/stores/useSettingsStore";
 
 export default function App() {
   const current = useNavStore((s) => s.current);
   const bootstrapAuth = useAuthStore((s) => s.bootstrap);
   const loadLocalHistory = useLocalHistoryStore((s) => s.loadHistory);
-  const loadLocalLibrary = useLocalLibraryStore((s) => s.loadLibrary);
   const loadSettings = useSettingsStore((s) => s.loadSettings);
   const initPlayer = usePlayerStore((s) => s.initPlayer);
   const bindMediaControlListener = usePlayerStore(
@@ -45,19 +44,16 @@ export default function App() {
   const mainScrollRef = useRef<HTMLElement | null>(null);
 
   // Ordered startup lifecycle (React StrictMode safe):
-  // Await media-control & MCP bridge listener registration BEFORE calling `appMainReady` so flushed
-  // tray media actions or wakeup MCP commands are never emitted before listeners are attached.
+  // Await media-control listener registration BEFORE calling `appMainReady` so flushed
+  // tray media actions are never emitted before listeners are attached.
   useEffect(() => {
     let cancelled = false;
     const binding = bindMediaControlListener();
-    const mcpBinding = bindTauriMcpBridgeListener();
 
     void (async () => {
       await Promise.all([
         binding.ready,
-        mcpBinding.ready,
         loadSettings(),
-        loadLocalLibrary(),
         loadLocalHistory(),
       ]);
       if (cancelled) return;
@@ -72,14 +68,12 @@ export default function App() {
     return () => {
       cancelled = true;
       binding.dispose();
-      mcpBinding.dispose();
     };
   }, [
     bindMediaControlListener,
     bootstrapAuth,
     initPlayer,
     loadLocalHistory,
-    loadLocalLibrary,
     loadSettings,
   ]);
 
@@ -114,6 +108,29 @@ export default function App() {
       document.removeEventListener("visibilitychange", onVisibilityChange);
     };
   }, []);
+
+  // Unified multi-channel & history shortcuts: Ctrl/Cmd+1..4, Ctrl/Cmd+,, Alt+Left/Right
+  useGlobalShortcuts({
+    onChannelIndex: (idx) => {
+      const target = PRIMARY_CHANNELS[idx];
+      if (!target) return;
+      useOverlayStore.getState().closeHero();
+      useNavStore.getState().navigate(target.route);
+    },
+    channelCount: PRIMARY_CHANNELS.length,
+    onSettings: () => {
+      useOverlayStore.getState().closeHero();
+      useNavStore.getState().navigate({ page: "settings" });
+    },
+    onBack: () => {
+      useOverlayStore.getState().closeHero();
+      useNavStore.getState().goBack();
+    },
+    onForward: () => {
+      useOverlayStore.getState().closeHero();
+      useNavStore.getState().goForward();
+    },
+  });
 
   // Curated minimal keyboard shortcuts:
   // Space (Play/Pause), Escape (Close Overlays), Ctrl/Cmd+K (Focus Search),
@@ -224,7 +241,6 @@ export default function App() {
       case "liked":
       case "recent":
       case "playlist":
-      case "localPlaylist":
       case "album":
         return <CollectionDetailPage route={current} />;
       case "artist":
@@ -277,11 +293,6 @@ export default function App() {
 
       {/* Login Modal */}
       <LoginModal />
-
-      {/* Local-First Library & Manual Cloud Sync Modals */}
-      <LocalPlaylistFormModal />
-      <AddToLocalPlaylistModal />
-      <CloudSyncModal />
 
       {/* Global Zero-Wrapper Darkroom Tooltip Layer */}
       <TooltipLayer />

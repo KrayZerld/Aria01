@@ -1,6 +1,6 @@
 [package]
 name = "aria01"
-version = "0.3.0"
+version = "0.3.1"
 description = "Aria01 — Minimalist Desktop Music Player"
 authors = ["KrayZerld & Geminyan & Whispyrm"]
 edition = "2021"
@@ -18,7 +18,7 @@ tauri = { version = "2", features = ["tray-icon", "image-png"] }
 tauri-plugin-single-instance = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "fs", "io-util", "time", "net"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "fs", "io-util", "time"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "gzip", "stream"] }
 futures-util = "0.3"
 async-trait = "0.1"

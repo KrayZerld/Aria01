@@ -4,7 +4,6 @@ import type { NavRoute } from "@/types/music";
 function routesEqual(a: NavRoute, b: NavRoute): boolean {
   if (a.page !== b.page) return false;
   if (a.page === "playlist" && b.page === "playlist") return a.id === b.id;
-  if (a.page === "localPlaylist" && b.page === "localPlaylist") return a.id === b.id;
   if (a.page === "album" && b.page === "album") return a.id === b.id;
   if (a.page === "artist" && b.page === "artist") return a.id === b.id;
   if (a.page === "search" && b.page === "search") return a.query === b.query;
@@ -18,7 +17,6 @@ const VALID_PAGES = new Set<NavRoute["page"]>([
   "liked",
   "recent",
   "playlist",
-  "localPlaylist",
   "album",
   "artist",
   "search",
@@ -35,10 +33,6 @@ function isValidNavRoute(val: unknown): val is NavRoute {
   if (page === "playlist" || page === "album" || page === "artist") {
     const id = (val as { id?: unknown }).id;
     return typeof id === "number" && Number.isFinite(id);
-  }
-  if (page === "localPlaylist") {
-    const id = (val as { id?: unknown }).id;
-    return typeof id === "string" && id.length > 0;
   }
   if (page === "search") {
     const query = (val as { query?: unknown }).query;
@@ -112,10 +106,27 @@ export const useNavStore = create<NavState>((set, get) => ({
   },
 
   restoreHistory: (history, index) => {
-    const valid = Array.isArray(history)
-      ? history.filter((item): item is NavRoute => isValidNavRoute(item))
-      : [];
+    if (!Array.isArray(history) || history.length === 0) return;
+    const rawTarget = Math.max(
+      0,
+      Math.min(Math.floor(Number.isFinite(index) ? index : 0), history.length - 1)
+    );
+    const valid: NavRoute[] = [];
+    let mappedIndex = -1;
+
+    for (let i = 0; i < history.length; i += 1) {
+      const item = history[i];
+      if (isValidNavRoute(item)) {
+        valid.push(item);
+        if (i <= rawTarget) {
+          mappedIndex = valid.length - 1;
+        }
+      }
+    }
+
     if (valid.length === 0) return;
+    if (mappedIndex < 0) mappedIndex = 0;
+
     const bounded =
       valid.length > MAX_NAV_HISTORY
         ? valid.slice(valid.length - MAX_NAV_HISTORY)
@@ -123,7 +134,7 @@ export const useNavStore = create<NavState>((set, get) => ({
     const trimmedCount = valid.length - bounded.length;
     const safeIndex = Math.max(
       0,
-      Math.min(Math.floor(index) - trimmedCount, bounded.length - 1)
+      Math.min(mappedIndex - trimmedCount, bounded.length - 1)
     );
     set({
       history: bounded,

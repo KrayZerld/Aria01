@@ -19,7 +19,6 @@ import {
 } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 import { CoverImage } from "@/components/CoverImage";
-import { DjSparkleIcon } from "@/components/DjSparkleIcon";
 import { useAuthStore } from "@/stores/useAuthStore";
 import { useNavStore } from "@/stores/useNavStore";
 import { useOverlayStore } from "@/stores/useOverlayStore";
@@ -299,7 +298,6 @@ export function ConsoleBar() {
     volume,
     muted,
     playMode,
-    djPicks,
     togglePlay,
     playNext,
     playPrev,
@@ -316,7 +314,6 @@ export function ConsoleBar() {
       volume: s.volume,
       muted: s.muted,
       playMode: s.playMode,
-      djPicks: s.djPicks,
       togglePlay: s.togglePlay,
       playNext: s.playNext,
       playPrev: s.playPrev,
@@ -348,8 +345,6 @@ export function ConsoleBar() {
       : playMode === "loopOne"
         ? "单曲循环"
         : "随机播放";
-
-  const currentDjPick = currentTrack ? djPicks[String(currentTrack.id)] : undefined;
 
   return (
     <footer
@@ -396,15 +391,6 @@ export function ConsoleBar() {
               <div className="text-title-sm font-medium text-ink-primary truncate leading-snug select-text">
                 {currentTrack ? currentTrack.name : "ARIA / 01"}
               </div>
-              {currentDjPick && (
-                <span
-                  data-tooltip={currentDjPick.reason || "星霓喵选曲"}
-                  aria-label={currentDjPick.reason || "星霓喵选曲"}
-                  className="shrink-0 inline-flex items-center justify-center text-signal select-none"
-                >
-                  <DjSparkleIcon className="w-[17px] h-[17px]" />
-                </span>
-              )}
             </div>
             <div className="text-body-sm text-ink-secondary truncate leading-snug select-text">
               {currentTrack ? (

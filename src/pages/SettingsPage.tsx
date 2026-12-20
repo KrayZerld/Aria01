@@ -1,9 +1,10 @@
 import { useEffect } from "react";
-import { LogIn, LogOut, RefreshCw, Trash2 } from "lucide-react";
+import { LogIn, LogOut, Trash2 } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 import { CoverImage } from "@/components/CoverImage";
 import { CustomSelect, type SelectOption } from "@/components/CustomSelect";
 import { AccountCardSkeleton } from "@/components/PageSkeletons";
+import { SwissSwitch, calcUsagePct } from "@/shell";
 import { useAuthStore } from "@/stores/useAuthStore";
 import { useSettingsStore } from "@/stores/useSettingsStore";
 import type { QualityLevel, UiScale } from "@/types/music";
@@ -32,37 +33,6 @@ const COVER_CACHE_LIMITS: SelectOption<number>[] = [
   { value: 500, label: "500 MB" },
 ];
 
-function SwissSwitch({
-  checked,
-  onToggle,
-}: {
-  checked: boolean;
-  onToggle: () => void;
-}) {
-  return (
-    <button
-      type="button"
-      role="switch"
-      aria-checked={checked}
-      onClick={onToggle}
-      className={`w-10 h-5 rounded-full p-0.5 transition-[background-color,filter] shrink-0 cursor-pointer hover:brightness-110 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--swiss-focus-ring)] focus-visible:ring-offset-1 focus-visible:ring-offset-surface ${
-        checked ? "bg-ink-primary" : "bg-white/[0.14]"
-      }`}
-    >
-      <div
-        className={`w-4 h-4 rounded-full bg-ink-inverse transition-transform ${
-          checked ? "translate-x-5" : "translate-x-0"
-        }`}
-      />
-    </button>
-  );
-}
-
-function calcUsagePct(usedBytes: number, limitMb: number): number {
-  if (limitMb <= 0 || usedBytes <= 0) return 0;
-  return Math.min(100, Math.round((usedBytes / (limitMb * 1024 * 1024)) * 100));
-}
-
 export function SettingsPage() {
   const { initialized, profile, openLoginModal, logout } = useAuthStore(
     useShallow((s) => ({
@@ -75,31 +45,24 @@ export function SettingsPage() {
   const {
     settings,
     cacheStats,
-    mcpStatus,
     loading,
     updateSettings,
     refreshCacheStats,
-    refreshMcpStatus,
-    rotateMcpToken,
     clearCache,
   } = useSettingsStore(
     useShallow((s) => ({
       settings: s.settings,
       cacheStats: s.cacheStats,
-      mcpStatus: s.mcpStatus,
       loading: s.loading,
       updateSettings: s.updateSettings,
       refreshCacheStats: s.refreshCacheStats,
-      refreshMcpStatus: s.refreshMcpStatus,
-      rotateMcpToken: s.rotateMcpToken,
       clearCache: s.clearCache,
     }))
   );
 
   useEffect(() => {
     void refreshCacheStats();
-    void refreshMcpStatus();
-  }, [refreshCacheStats, refreshMcpStatus]);
+  }, [refreshCacheStats]);
 
   return (
     <div className="w-full max-w-[1120px] mx-auto space-y-8">
@@ -206,6 +169,7 @@ export function SettingsPage() {
             </div>
           </div>
           <SwissSwitch
+            tone="ink"
             checked={settings.trackFadeEnabled}
             onToggle={() =>
               void updateSettings({
@@ -225,6 +189,7 @@ export function SettingsPage() {
             </div>
           </div>
           <SwissSwitch
+            tone="ink"
             checked={settings.loudnessNormalization}
             onToggle={() =>
               void updateSettings({
@@ -261,6 +226,7 @@ export function SettingsPage() {
             </div>
           </div>
           <SwissSwitch
+            tone="ink"
             checked={settings.minimizeToTray}
             onToggle={() =>
               void updateSettings({
@@ -280,6 +246,7 @@ export function SettingsPage() {
             </div>
           </div>
           <SwissSwitch
+            tone="ink"
             checked={settings.skipTrialTracks}
             onToggle={() =>
               void updateSettings({
@@ -299,6 +266,7 @@ export function SettingsPage() {
             </div>
           </div>
           <SwissSwitch
+            tone="ink"
             checked={settings.followSystemProxy}
             onToggle={() =>
               void updateSettings({
@@ -307,57 +275,6 @@ export function SettingsPage() {
             }
           />
         </div>
-      </section>
-
-      {/* Local MCP Bridge Block */}
-      <section className="rounded-cover bg-surface border border-hairline divide-y divide-hairline">
-        <div className="p-5 flex items-center justify-between gap-6">
-          <div className="min-w-0">
-            <div className="font-mono-num text-micro font-medium tracking-[0.12em] uppercase text-ink-muted mb-1">
-              MCP · 本地 AI 桥接
-            </div>
-            <div className="text-title-sm font-medium text-ink-primary">
-              启用本地 MCP 桥接
-            </div>
-            <div className="text-body-sm text-ink-secondary mt-0.5">
-              仅监听 127.0.0.1 回环端口并签发随机临时令牌
-            </div>
-          </div>
-          <SwissSwitch
-            checked={settings.mcpBridgeEnabled}
-            onToggle={() =>
-              void updateSettings({
-                mcpBridgeEnabled: !settings.mcpBridgeEnabled,
-              })
-            }
-          />
-        </div>
-
-        {settings.mcpBridgeEnabled && (
-          <div className="px-5 py-3.5 bg-elevated/60 flex items-center justify-between gap-4">
-            <div className="flex items-center gap-2.5 min-w-0 text-body-sm">
-              <span
-                className={`w-2 h-2 rounded-full shrink-0 ${
-                  mcpStatus?.running ? "bg-[var(--swiss-success)]" : "bg-ink-muted"
-                }`}
-              />
-              <span className="font-mono-num text-caption text-ink-secondary truncate">
-                {mcpStatus?.running && mcpStatus.port
-                  ? `LISTENING · 127.0.0.1:${mcpStatus.port}`
-                  : "STARTING · 正在启动本地桥接..."}
-              </span>
-            </div>
-            <button
-              type="button"
-              onClick={() => void rotateMcpToken()}
-              data-tooltip="立即吊销旧令牌并签发新随机令牌"
-              className="h-7 px-2.5 rounded-control border border-hairline hover:border-strong text-caption text-ink-secondary hover:text-ink-primary inline-flex items-center gap-1.5 transition-colors shrink-0"
-            >
-              <RefreshCw className="w-3 h-3" />
-              <span>重置令牌</span>
-            </button>
-          </div>
-        )}
       </section>
 
       {/* Local LRU Cache Block */}
@@ -385,10 +302,10 @@ export function SettingsPage() {
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
           {(() => {
             const audioPct = cacheStats
-              ? calcUsagePct(cacheStats.audioBytes, cacheStats.audioLimitMb)
+              ? calcUsagePct(cacheStats.audioBytes, cacheStats.audioLimitMb * 1024 * 1024)
               : 0;
             const coverPct = cacheStats
-              ? calcUsagePct(cacheStats.coverBytes, cacheStats.coverLimitMb)
+              ? calcUsagePct(cacheStats.coverBytes, cacheStats.coverLimitMb * 1024 * 1024)
               : 0;
             return (
               <>

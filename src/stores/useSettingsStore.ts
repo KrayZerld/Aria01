@@ -2,13 +2,7 @@ import { create } from "zustand";
 import { audioEngine } from "@/services/audioEngine";
 import { getErrorMessage, tauriApi } from "@/services/tauriApi";
 import { useToastStore } from "@/stores/useToastStore";
-import type {
-  AppSettings,
-  CacheStats,
-  EqPreset,
-  McpBridgeStatus,
-  UiScale,
-} from "@/types/music";
+import type { AppSettings, CacheStats, EqPreset, UiScale } from "@/types/music";
 
 const defaultSettings: AppSettings = {
   preferredQuality: "lossless",
@@ -20,7 +14,6 @@ const defaultSettings: AppSettings = {
   loudnessNormalization: false,
   audioCacheLimitMb: 1024,
   coverCacheLimitMb: 200,
-  mcpBridgeEnabled: false,
   uiScale: 1,
 };
 
@@ -51,13 +44,10 @@ function normalizeUiScale(val: number | undefined): UiScale {
 interface SettingsState {
   settings: AppSettings;
   cacheStats: CacheStats | null;
-  mcpStatus: McpBridgeStatus | null;
   loading: boolean;
   loadSettings: () => Promise<void>;
   updateSettings: (patch: Partial<AppSettings>) => Promise<void>;
   refreshCacheStats: () => Promise<void>;
-  refreshMcpStatus: () => Promise<void>;
-  rotateMcpToken: () => Promise<void>;
   clearCache: (target: "all" | "covers" | "audio") => Promise<void>;
 }
 
@@ -70,7 +60,6 @@ let settingsSaveSeq = 0;
 export const useSettingsStore = create<SettingsState>((set, get) => ({
   settings: defaultSettings,
   cacheStats: null,
-  mcpStatus: null,
   loading: false,
 
   loadSettings: async () => {
@@ -113,7 +102,7 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
       };
       syncAudioSettings(saved);
       set({ settings: saved });
-      await Promise.all([get().refreshCacheStats(), get().refreshMcpStatus()]);
+      await get().refreshCacheStats();
     } catch (err) {
       if (settingsSaveSeq !== mySeq) return;
       notify(`保存设置失败：${getErrorMessage(err)}`);
@@ -128,26 +117,6 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
       set({ cacheStats });
     } catch (err) {
       console.warn("Failed reading cache stats:", err);
-    }
-  },
-
-  refreshMcpStatus: async () => {
-    try {
-      if (typeof tauriApi.mcpGetStatus !== "function") return;
-      const mcpStatus = await tauriApi.mcpGetStatus();
-      set({ mcpStatus });
-    } catch (err) {
-      console.warn("Failed reading MCP bridge status:", err);
-    }
-  },
-
-  rotateMcpToken: async () => {
-    try {
-      const mcpStatus = await tauriApi.mcpRotateToken();
-      set({ mcpStatus });
-      notify("已重置本地 MCP 访问令牌");
-    } catch (err) {
-      notify(`重置令牌失败：${getErrorMessage(err)}`);
     }
   },
 

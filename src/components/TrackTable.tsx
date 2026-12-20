@@ -1,9 +1,8 @@
 import { useEffect, useRef, useState } from "react";
-import { Heart, ListPlus, ListStart, Pause, Play, Plus, Trash2 } from "lucide-react";
+import { Heart, ListStart, Pause, Play, Plus } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 import { CoverImage } from "@/components/CoverImage";
 import { useAuthStore } from "@/stores/useAuthStore";
-import { useLocalLibraryStore } from "@/stores/useLocalLibraryStore";
 import { useNavStore } from "@/stores/useNavStore";
 import { usePlayerStore } from "@/stores/usePlayerStore";
 import type { QualityLevel, Track } from "@/types/music";
@@ -17,7 +16,6 @@ const OVERSCAN = 12;
 interface TrackTableProps {
   tracks: Track[];
   emptyText?: string;
-  onRemoveTrack?: (track: Track) => void;
 }
 
 function qualitySpecTag(level: QualityLevel): { label: string; highRes: boolean } {
@@ -36,7 +34,6 @@ function qualitySpecTag(level: QualityLevel): { label: string; highRes: boolean 
 export function TrackTable({
   tracks,
   emptyText = "暂无曲目",
-  onRemoveTrack,
 }: TrackTableProps) {
   const {
     currentTrackId,
@@ -61,7 +58,6 @@ export function TrackTable({
       toggleLikeTrack: s.toggleLikeTrack,
     }))
   );
-  const openAddToPlaylist = useLocalLibraryStore((s) => s.openAddToPlaylist);
   const navigate = useNavStore((s) => s.navigate);
 
   const listRef = useRef<HTMLDivElement | null>(null);
@@ -340,32 +336,6 @@ export function TrackTable({
                       <Plus className="w-3.5 h-3.5" />
                     </button>
                   </>
-                )}
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    openAddToPlaylist(track);
-                  }}
-                  data-tooltip="收藏到本地歌单"
-                  aria-label="收藏到本地歌单"
-                  className="text-ink-muted opacity-0 group-hover:opacity-100 focus-visible:opacity-100 focus-visible:outline-none focus-visible:text-ink-primary hover:text-ink-primary transition-opacity"
-                >
-                  <ListPlus className="w-3.5 h-3.5" />
-                </button>
-                {onRemoveTrack && (
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onRemoveTrack(track);
-                    }}
-                    data-tooltip="从本地歌单移出"
-                    aria-label="从本地歌单移出"
-                    className="text-ink-muted opacity-0 group-hover:opacity-100 focus-visible:opacity-100 focus-visible:outline-none focus-visible:text-signal hover:text-signal transition-opacity"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                  </button>
                 )}
                 <button
                   type="button"

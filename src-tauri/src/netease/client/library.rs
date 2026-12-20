@@ -9,31 +9,6 @@ use crate::netease::parser::{
     ensure_api_ok, normalize_https, parse_album_summary, parse_playlist_summary, parse_track,
 };
 
-pub struct PagedResult<T> {
-    pub items: Vec<T>,
-    pub complete: bool,
-}
-
-// 只有明确到达末页且没有丢失条目，才能用于同步。
-// None 表示继续翻页。到达页数上限时，complete 保持初始值 false。
-fn page_status(data: &Value, full: bool, received: usize, unique: usize) -> Option<bool> {
-    let more = data
-        .get("hasMore")
-        .or_else(|| data.get("more"))
-        .and_then(Value::as_bool);
-    if more == Some(true) && full {
-        return None;
-    }
-    Some(
-        more == Some(false)
-            && received == unique
-            && data
-                .get("count")
-                .and_then(Value::as_u64)
-                .map_or(true, |count| count == unique as u64),
-    )
-}
-
 impl NeteaseClient {
     // -------------------------------------------------------------------------
     // Discovery (Daily Recommendations & Personal FM)
@@ -88,15 +63,6 @@ impl NeteaseClient {
     // -------------------------------------------------------------------------
 
     pub async fn get_user_playlists(&self, uid: u64) -> Result<Vec<PlaylistSummary>, NeteaseError> {
-        Ok(self.get_user_playlists_paged(uid).await?.items)
-    }
-
-    pub async fn get_user_playlists_paged(
-        &self,
-        uid: u64,
-    ) -> Result<PagedResult<PlaylistSummary>, NeteaseError> {
-        let mut complete = false;
-        let mut received = 0;
         let mut all_playlists = Vec::new();
         let mut seen_ids = HashSet::new();
         let limit: u32 = 100;
@@ -120,7 +86,6 @@ impl NeteaseClient {
             let Some(items) = data.get("playlist").and_then(Value::as_array) else {
                 break;
             };
-            received += items.len();
             for (idx, v) in items.iter().enumerate() {
                 let is_first = page == 0 && idx == 0;
                 if let Some(pl) = parse_playlist_summary(v, uid, is_first) {
@@ -130,21 +95,17 @@ impl NeteaseClient {
                 }
             }
 
-            if let Some(done) = page_status(
-                &data,
-                items.len() == limit as usize,
-                received,
-                all_playlists.len(),
-            ) {
-                complete = done;
+            let has_more = data
+                .get("more")
+                .or_else(|| data.get("hasMore"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if !has_more || items.len() < limit as usize {
                 break;
             }
         }
 
-        Ok(PagedResult {
-            items: all_playlists,
-            complete,
-        })
+        Ok(all_playlists)
     }
 
     pub async fn get_playlist_detail(&self, id: u64) -> Result<PlaylistDetail, NeteaseError> {
@@ -253,10 +214,6 @@ impl NeteaseClient {
                 .get("trackCount")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(tracks.len() as u64),
-            subscribed: playlist
-                .get("subscribed")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false),
             tracks,
             partial,
         })
@@ -319,14 +276,6 @@ impl NeteaseClient {
     }
 
     pub async fn get_subscribed_albums(&self) -> Result<Vec<AlbumSummary>, NeteaseError> {
-        Ok(self.get_subscribed_albums_paged().await?.items)
-    }
-
-    pub async fn get_subscribed_albums_paged(
-        &self,
-    ) -> Result<PagedResult<AlbumSummary>, NeteaseError> {
-        let mut complete = false;
-        let mut received = 0;
         if !self.has_session().await {
             return Err(NeteaseError::AuthRequired);
         }
@@ -353,7 +302,6 @@ impl NeteaseClient {
             let Some(items) = data.get("data").and_then(Value::as_array) else {
                 break;
             };
-            received += items.len();
             for item in items {
                 if let Some(album) = parse_album_summary(item) {
                     if seen_ids.insert(album.id) {
@@ -362,51 +310,16 @@ impl NeteaseClient {
                 }
             }
 
-            if let Some(done) = page_status(
-                &data,
-                items.len() == limit as usize,
-                received,
-                all_albums.len(),
-            ) {
-                complete = done;
+            let has_more = data
+                .get("hasMore")
+                .or_else(|| data.get("more"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if !has_more || items.len() < limit as usize {
                 break;
             }
         }
 
-        Ok(PagedResult {
-            items: all_albums,
-            complete,
-        })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn pagination_requires_an_explicit_consistent_end() {
-        assert_eq!(page_status(&json!({"hasMore":true}), true, 500, 500), None);
-        assert_eq!(
-            page_status(&json!({"more":true}), false, 102, 102),
-            Some(false)
-        );
-        assert_eq!(page_status(&json!({}), false, 0, 0), Some(false));
-        assert_eq!(
-            page_status(&json!({"hasMore":false,"count":4}), false, 3, 3),
-            Some(false)
-        );
-        assert_eq!(
-            page_status(&json!({"hasMore":false}), false, 3, 2),
-            Some(false)
-        );
-        assert_eq!(
-            page_status(&json!({"hasMore":false,"count":0}), false, 0, 0),
-            Some(true)
-        );
-        assert_eq!(
-            page_status(&json!({"more":false}), true, 100, 100),
-            Some(true)
-        );
+        Ok(all_albums)
     }
 }

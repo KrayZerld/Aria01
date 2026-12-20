@@ -48,8 +48,12 @@
 
   /* Restrained Elevation & Focus */
   --swiss-focus-ring: color-mix(in srgb, var(--brand-signal) 22%, transparent);
+  --swiss-float-bg: var(--swiss-bg);
+  --swiss-float-border: var(--swiss-rule-strong);
+  --swiss-float-blur: 0px;
   --swiss-shadow-float: 0 8px 20px -10px rgba(24, 25, 27, 0.14), 0 0 0 1px rgba(24, 25, 27, 0.06);
   --swiss-shadow-modal: 0 12px 26px -12px rgba(24, 25, 27, 0.16), 0 0 0 1px rgba(24, 25, 27, 0.06);
+  --masthead-h: 48px;
   accent-color: var(--swiss-accent);
 }
 
@@ -92,6 +96,7 @@
    ============================================================ */
 :root[data-theme="dark"][data-surface="darkroom"] {
   --swiss-bg: #09090b;
+  --swiss-darkroom: #070709;
   --swiss-surface: #111113;
   --swiss-surface-alt: #17171a;
   --swiss-hover: #1f1f23;
@@ -101,6 +106,9 @@
   --swiss-ink-muted: #82828e;
   --swiss-rule: rgba(255, 255, 255, 0.095);
   --swiss-rule-strong: rgba(255, 255, 255, 0.22);
+  --swiss-float-bg: rgba(13, 13, 17, 0.92);
+  --swiss-float-border: rgba(255, 255, 255, 0.14);
+  --swiss-float-blur: 12px;
 }
 
 @layer base {
@@ -111,6 +119,7 @@
     height: 100%;
     margin: 0;
     padding: 0;
+    overflow: hidden;
     background-color: var(--swiss-bg);
     color: var(--swiss-ink);
     font-family: var(--font-sans);
@@ -135,6 +144,17 @@
   select,
   textarea {
     font-family: inherit;
+  }
+
+  input,
+  textarea,
+  select {
+    user-select: text;
+  }
+
+  option {
+    background-color: var(--swiss-surface-alt);
+    color: var(--swiss-ink);
   }
 
   input:not([type="checkbox"]):not([type="radio"]):focus,
@@ -241,6 +261,86 @@
 
   .swiss-btn-secondary:active:not(:disabled) {
     transform: scale(0.985);
+  }
+
+  .swiss-toggle-btn {
+    color: var(--swiss-ink-secondary);
+    border-radius: var(--radius-control);
+    transition: background-color 130ms ease, color 130ms ease;
+  }
+
+  .swiss-toggle-btn:hover:not(:disabled) {
+    background-color: var(--swiss-hover);
+    color: var(--swiss-ink);
+  }
+
+  .swiss-toggle-btn[aria-pressed="true"],
+  .swiss-toggle-active {
+    background-color: var(--swiss-accent-soft);
+    color: var(--swiss-accent);
+  }
+
+  /* Darkroom Gallery & Surface Primitives */
+  .swiss-cover-frame {
+    border-radius: var(--radius-card);
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.14),
+      inset 0 0 0 1px rgba(255, 255, 255, 0.08),
+      0 8px 20px -8px rgba(0, 0, 0, 0.52);
+  }
+
+  .swiss-darkroom-card {
+    background: linear-gradient(
+      180deg,
+      rgba(255, 255, 255, 0.022) 0%,
+      rgba(255, 255, 255, 0) 42%
+    ), var(--swiss-surface);
+    border: 1px solid var(--swiss-rule);
+    border-radius: var(--radius-card);
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.05),
+      0 12px 30px -16px rgba(0, 0, 0, 0.62);
+  }
+
+  .swiss-masthead-darkroom {
+    background: linear-gradient(
+      180deg,
+      rgba(255, 255, 255, 0.028) 0%,
+      rgba(9, 9, 11, 0) 100%
+    ), var(--swiss-bg);
+    box-shadow: inset 0 -1px 0 var(--swiss-rule);
+  }
+
+  .swiss-scroll-fade-y {
+    mask-image: linear-gradient(
+      to bottom,
+      transparent 0%,
+      #000 10px,
+      #000 calc(100% - 18px),
+      transparent 100%
+    );
+    -webkit-mask-image: linear-gradient(
+      to bottom,
+      transparent 0%,
+      #000 10px,
+      #000 calc(100% - 18px),
+      transparent 100%
+    );
+  }
+
+  .swiss-scroll-fade-bottom {
+    mask-image: linear-gradient(
+      to bottom,
+      #000 0%,
+      #000 calc(100% - 22px),
+      transparent 100%
+    );
+    -webkit-mask-image: linear-gradient(
+      to bottom,
+      #000 0%,
+      #000 calc(100% - 22px),
+      transparent 100%
+    );
   }
 
   .no-scrollbar::-webkit-scrollbar {

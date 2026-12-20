@@ -8,8 +8,6 @@ const hoisted = vi.hoisted(() => ({
     neteaseLikedIds: vi.fn(),
     neteaseUserAlbums: vi.fn(),
     neteaseLikeTrack: vi.fn(),
-    neteaseSubscribePlaylist: vi.fn(),
-    neteaseSubscribeAlbum: vi.fn(),
     settingsSave: vi.fn(),
     settingsGet: vi.fn(),
     cacheGetStats: vi.fn(),
@@ -62,8 +60,10 @@ describe("useAuthStore & useSettingsStore error handling", () => {
       initialized: false,
       profile: { userId: 100, nickname: "Tester", avatarUrl: "", vipType: 1 },
       playlists: [],
+      playlistsLoaded: false,
+      playlistsLoading: false,
+      playlistsError: null,
       subscribedAlbums: [],
-      subscribedAlbumIds: new Set<number>(),
       albumsLoaded: false,
       albumsAttempted: false,
       albumsLoading: false,
@@ -151,7 +151,6 @@ describe("useAuthStore & useSettingsStore error handling", () => {
       loudnessNormalization: false,
       audioCacheLimitMb: 1024,
       coverCacheLimitMb: 200,
-      mcpBridgeEnabled: false,
       uiScale: 1 as const,
     };
     useSettingsStore.setState({ settings: baseSettings });
@@ -208,7 +207,6 @@ describe("useAuthStore & useSettingsStore error handling", () => {
         })
     );
     hoisted.mockTauriApi.neteaseLikedIds.mockResolvedValueOnce([11, 22]);
-    hoisted.mockTauriApi.neteaseUserAlbums.mockResolvedValueOnce([]);
 
     const refreshPromise = useAuthStore.getState().refreshLibrary(100);
     await useAuthStore.getState().logout();
@@ -221,7 +219,6 @@ describe("useAuthStore & useSettingsStore error handling", () => {
         trackCount: 2,
         creatorId: 100,
         creatorName: "Tester",
-        subscribed: false,
         isLikedPlaylist: true,
       },
     ]);
@@ -307,29 +304,6 @@ describe("useAuthStore & useSettingsStore error handling", () => {
     expect(afterRetry.subscribedAlbums).toHaveLength(1);
   });
 
-  it("deduplicates concurrent toggleSubscribeAlbum calls and ignores stale responses after logout", async () => {
-    let resolveSub!: () => void;
-    hoisted.mockTauriApi.neteaseSubscribeAlbum.mockImplementationOnce(
-      () =>
-        new Promise<void>((resolve) => {
-          resolveSub = resolve;
-        })
-    );
-    hoisted.mockTauriApi.neteaseUserAlbums.mockResolvedValue([]);
-
-    const p1 = useAuthStore.getState().toggleSubscribeAlbum(700, false);
-    const p2 = useAuthStore.getState().toggleSubscribeAlbum(700, false);
-    expect(hoisted.mockTauriApi.neteaseSubscribeAlbum).toHaveBeenCalledTimes(1);
-
-    // Logout mid-flight invalidates the pending subscribe action
-    await useAuthStore.getState().logout();
-    resolveSub();
-    const [r1, r2] = await Promise.all([p1, p2]);
-    expect(r1).toBe(false);
-    expect(r2).toBe(false);
-    expect(hoisted.mockTauriApi.neteaseUserAlbums).not.toHaveBeenCalled();
-  });
-
   it("marks initialized=true if setAuthenticated or logout supersedes an in-flight bootstrap", async () => {
     useAuthStore.setState({ initialized: false, profile: null });
     let resolveBootstrap!: (val: unknown) => void;
@@ -341,7 +315,6 @@ describe("useAuthStore & useSettingsStore error handling", () => {
     );
     hoisted.mockTauriApi.neteaseUserPlaylists.mockResolvedValueOnce([]);
     hoisted.mockTauriApi.neteaseLikedIds.mockResolvedValueOnce([]);
-    hoisted.mockTauriApi.neteaseUserAlbums.mockResolvedValueOnce([]);
 
     const bootstrapPromise = useAuthStore.getState().bootstrap(true);
 
@@ -381,7 +354,6 @@ describe("useAuthStore & useSettingsStore error handling", () => {
       );
     hoisted.mockTauriApi.neteaseUserPlaylists.mockResolvedValue([]);
     hoisted.mockTauriApi.neteaseLikedIds.mockResolvedValue([]);
-    hoisted.mockTauriApi.neteaseUserAlbums.mockResolvedValue([]);
 
     const first = useAuthStore.getState().bootstrap(true);
     await useAuthStore.getState().logout();
@@ -404,13 +376,123 @@ describe("useAuthStore & useSettingsStore error handling", () => {
     expect(useAuthStore.getState().profile?.userId).toBe(4242);
   });
 
-  it("syncLikedTrackState updates likedIds cleanly for external MCP like updates", () => {
-    useAuthStore.setState({ likedIds: new Set([101]) });
-    useAuthStore.getState().syncLikedTrackState(202, true);
-    expect(useAuthStore.getState().likedIds.has(202)).toBe(true);
-    expect(useAuthStore.getState().likedIds.has(101)).toBe(true);
+  it("preserves fetched playlists when likedIds fails and does not preload albums during refreshLibrary", async () => {
+    hoisted.mockTauriApi.neteaseUserPlaylists.mockResolvedValueOnce([
+      {
+        id: 10,
+        name: "Liked",
+        coverUrl: "",
+        trackCount: 5,
+        creatorId: 100,
+        creatorName: "Tester",
+        isLikedPlaylist: true,
+      },
+      {
+        id: 11,
+        name: "Focus",
+        coverUrl: "",
+        trackCount: 8,
+        creatorId: 100,
+        creatorName: "Tester",
+        isLikedPlaylist: false,
+      },
+    ]);
+    hoisted.mockTauriApi.neteaseLikedIds.mockRejectedValueOnce(
+      new Error("liked failed")
+    );
 
-    useAuthStore.getState().syncLikedTrackState(101, false);
-    expect(useAuthStore.getState().likedIds.has(101)).toBe(false);
+    await useAuthStore.getState().refreshLibrary(100);
+    const state = useAuthStore.getState();
+    expect(state.playlistsLoaded).toBe(true);
+    expect(state.playlistsLoading).toBe(false);
+    expect(state.playlistsError).toBeNull();
+    expect(state.playlists).toHaveLength(2);
+    expect(state.likedPlaylistId).toBe(10);
+    expect(hoisted.mockTauriApi.neteaseUserAlbums).not.toHaveBeenCalled();
+  });
+
+  it("exposes playlistsError when playlist fetch fails and never falls back likedPlaylistId to a normal playlist", async () => {
+    hoisted.mockTauriApi.neteaseUserPlaylists.mockRejectedValueOnce(
+      new Error("歌单接口超时")
+    );
+    hoisted.mockTauriApi.neteaseLikedIds.mockResolvedValueOnce([1, 2]);
+
+    await useAuthStore.getState().refreshLibrary(100);
+    expect(useAuthStore.getState().playlistsLoaded).toBe(false);
+    expect(useAuthStore.getState().playlistsError).toContain("歌单接口超时");
+    expect(useAuthStore.getState().likedIds.has(1)).toBe(true);
+
+    hoisted.mockTauriApi.neteaseUserPlaylists.mockResolvedValueOnce([
+      {
+        id: 99,
+        name: "Regular Playlist",
+        coverUrl: "",
+        trackCount: 3,
+        creatorId: 100,
+        creatorName: "Tester",
+        isLikedPlaylist: false,
+      },
+    ]);
+    hoisted.mockTauriApi.neteaseLikedIds.mockResolvedValueOnce([]);
+
+    await useAuthStore.getState().refreshLibrary(100);
+    expect(useAuthStore.getState().playlistsLoaded).toBe(true);
+    expect(useAuthStore.getState().playlistsError).toBeNull();
+    expect(useAuthStore.getState().likedPlaylistId).toBeNull();
+  });
+
+  it("atomically clears previous account library when switching accounts even if new fetch fails", async () => {
+    useAuthStore.setState({
+      initialized: true,
+      profile: { userId: 1, nickname: "AccountA", avatarUrl: "", vipType: 1 },
+      playlists: [
+        {
+          id: 9,
+          name: "A Playlist",
+          coverUrl: "",
+          trackCount: 1,
+          creatorId: 1,
+          creatorName: "AccountA",
+          isLikedPlaylist: false,
+        },
+      ],
+      playlistsLoaded: true,
+      subscribedAlbums: [
+        {
+          id: 3,
+          name: "A Album",
+          coverUrl: "",
+          artistName: "Artist",
+          publishTime: 0,
+          size: 5,
+        },
+      ],
+      albumsLoaded: true,
+      likedIds: new Set([42]),
+      likedPlaylistId: 9,
+    });
+
+    hoisted.mockTauriApi.neteaseUserPlaylists.mockRejectedValueOnce(
+      new Error("network down")
+    );
+    hoisted.mockTauriApi.neteaseLikedIds.mockRejectedValueOnce(
+      new Error("network down")
+    );
+
+    await useAuthStore.getState().setAuthenticated({
+      userId: 2,
+      nickname: "AccountB",
+      avatarUrl: "",
+      vipType: 0,
+    });
+
+    const after = useAuthStore.getState();
+    expect(after.profile?.userId).toBe(2);
+    expect(after.playlists).toHaveLength(0);
+    expect(after.subscribedAlbums).toHaveLength(0);
+    expect(after.likedIds.size).toBe(0);
+    expect(after.likedPlaylistId).toBeNull();
+    expect(after.playlistsLoaded).toBe(false);
+    expect(after.albumsLoaded).toBe(false);
   });
 });

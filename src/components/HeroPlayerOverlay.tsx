@@ -2,7 +2,6 @@ import { useEffect, useRef, useState } from "react";
 import { ChevronDown } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 import { CoverImage } from "@/components/CoverImage";
-import { DjSparkleIcon } from "@/components/DjSparkleIcon";
 import { SwissOscilloscope } from "@/components/SwissOscilloscope";
 import { useAnimatedPresence } from "@/hooks/useAnimatedPresence";
 import { useCoverColor } from "@/hooks/useCoverColor";
@@ -156,7 +155,6 @@ export function HeroPlayerOverlay() {
     isPlaying,
     muted,
     showLyrics,
-    djPicks,
     toggleShowLyrics,
   } = usePlayerStore(
     useShallow((s) => ({
@@ -165,7 +163,6 @@ export function HeroPlayerOverlay() {
       isPlaying: s.isPlaying,
       muted: s.muted,
       showLyrics: s.showLyrics,
-      djPicks: s.djPicks,
       toggleShowLyrics: s.toggleShowLyrics,
     }))
   );
@@ -188,7 +185,6 @@ export function HeroPlayerOverlay() {
   // Unmount overlay completely once exit transition finishes so hidden lyrics incur zero overhead
   if (!shouldRender || !currentTrack) return null;
 
-  const currentDjPick = djPicks[String(currentTrack.id)];
   const badge = resolvedAudio
     ? qualityShortBadge(resolvedAudio.qualityLevel)
     : qualityShortBadge(currentTrack.maxQuality);
@@ -329,18 +325,6 @@ export function HeroPlayerOverlay() {
               <div className="text-body-md text-ink-secondary truncate">
                 {currentTrack.artists.map((a) => a.name).join(" / ")}
               </div>
-              {currentDjPick?.reason && (
-                <div className="pt-1.5 inline-flex items-center gap-2 max-w-full text-caption text-ink-muted">
-                  <span
-                    aria-label="星霓喵选曲"
-                    data-tooltip="星霓喵选曲"
-                    className="shrink-0 inline-flex items-center justify-center text-signal select-none"
-                  >
-                    <DjSparkleIcon className="w-[18px] h-[18px]" />
-                  </span>
-                  <span className="truncate">{currentDjPick.reason}</span>
-                </div>
-              )}
             </div>
           )}
         </div>
@@ -404,19 +388,6 @@ export function HeroPlayerOverlay() {
                 </span>
               ))}
             </div>
-
-            {currentDjPick?.reason && (
-              <div className="pt-1.5 flex items-center gap-2 text-caption text-ink-muted min-w-0">
-                <span
-                  aria-label="星霓喵选曲"
-                  data-tooltip="星霓喵选曲"
-                  className="shrink-0 inline-flex items-center justify-center text-signal select-none"
-                >
-                  <DjSparkleIcon className="w-[18px] h-[18px]" />
-                </span>
-                <span className="truncate">{currentDjPick.reason}</span>
-              </div>
-            )}
           </div>
 
           {/* Full Scrollable Lyrics Stream */}

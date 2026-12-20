@@ -1,5 +1,4 @@
 use crate::infra::atomic_json::write_json_atomic;
-use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
 #[cfg(test)]
@@ -35,8 +34,6 @@ pub struct AppSettings {
     pub audio_cache_limit_mb: u64,
     #[serde(default = "default_cover_cache_mb")]
     pub cover_cache_limit_mb: u64,
-    #[serde(default)]
-    pub mcp_bridge_enabled: bool,
     #[serde(default = "default_ui_scale")]
     pub ui_scale: f64,
 }
@@ -90,22 +87,12 @@ impl Default for AppSettings {
             loudness_normalization: false,
             audio_cache_limit_mb: default_audio_cache_mb(),
             cover_cache_limit_mb: default_cover_cache_mb(),
-            mcp_bridge_enabled: false,
             ui_scale: default_ui_scale(),
         }
     }
 }
 
 pub use crate::shell::window_geometry::WindowGeometry;
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct DjPickMeta {
-    pub reason: String,
-    pub picked_at: u64,
-    #[serde(default)]
-    pub source: String,
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -116,8 +103,6 @@ pub struct PlaybackSnapshot {
     pub muted: bool,
     pub play_mode: String,
     pub show_lyrics: bool,
-    #[serde(default)]
-    pub dj_picks: HashMap<String, DjPickMeta>,
 }
 
 impl Default for PlaybackSnapshot {
@@ -129,7 +114,6 @@ impl Default for PlaybackSnapshot {
             muted: false,
             play_mode: "sequence".to_string(),
             show_lyrics: true,
-            dj_picks: HashMap::new(),
         }
     }
 }
@@ -293,10 +277,6 @@ pub fn sanitize_playback_snapshot(snapshot: &mut PlaybackSnapshot) {
         "sequence" | "loopOne" | "shuffle" => snapshot.play_mode.clone(),
         _ => "sequence".to_string(),
     };
-    for meta in snapshot.dj_picks.values_mut() {
-        meta.reason = meta.reason.trim().chars().take(200).collect();
-        meta.source = meta.source.trim().chars().take(40).collect();
-    }
 }
 
 /// Keeps at most `max_len` items in the persisted queue while preserving `current_index` within bounds.
@@ -304,7 +284,6 @@ pub fn clamp_playback_snapshot(snapshot: &mut PlaybackSnapshot, max_len: usize) 
     let total = snapshot.queue.len();
     if total == 0 {
         snapshot.current_index = -1;
-        snapshot.dj_picks.clear();
         return;
     }
 
@@ -333,9 +312,6 @@ pub fn clamp_playback_snapshot(snapshot: &mut PlaybackSnapshot, max_len: usize) 
     } else if snapshot.current_index < 0 || (snapshot.current_index as usize) >= total {
         snapshot.current_index = -1;
     }
-
-    let valid_ids: HashSet<String> = snapshot.queue.iter().map(|t| t.id.to_string()).collect();
-    snapshot.dj_picks.retain(|k, _| valid_ids.contains(k));
 }
 
 #[cfg(test)]
@@ -374,40 +350,6 @@ mod tests {
         assert_eq!(snap.queue.len(), 300);
         assert!(snap.current_index >= 0 && (snap.current_index as usize) < 300);
         assert_eq!(snap.queue[snap.current_index as usize].id, 380);
-    }
-
-    #[test]
-    fn clamp_prunes_stale_dj_picks_outside_queue() {
-        let mut dj_picks = HashMap::new();
-        dj_picks.insert(
-            "1".to_string(),
-            DjPickMeta {
-                reason: "  深夜氛围  ".into(),
-                picked_at: 1000,
-                source: "auto-dj".into(),
-            },
-        );
-        dj_picks.insert(
-            "999".to_string(),
-            DjPickMeta {
-                reason: "stale".into(),
-                picked_at: 1000,
-                source: "dj".into(),
-            },
-        );
-        let mut snap = PlaybackSnapshot {
-            queue: vec![make_track(1), make_track(2)],
-            current_index: 0,
-            dj_picks,
-            ..Default::default()
-        };
-
-        sanitize_playback_snapshot(&mut snap);
-        clamp_playback_snapshot(&mut snap, 300);
-
-        assert_eq!(snap.dj_picks.len(), 1);
-        assert_eq!(snap.dj_picks["1"].reason, "深夜氛围");
-        assert!(!snap.dj_picks.contains_key("999"));
     }
 
     #[test]
@@ -457,6 +399,33 @@ mod tests {
         assert!(parsed.track_fade_enabled);
         assert!(!parsed.loudness_normalization);
         assert_eq!(parsed.audio_cache_limit_mb, 2048);
+    }
+
+    #[test]
+    fn legacy_state_json_with_removed_mcp_and_dj_fields_deserializes_cleanly() {
+        let legacy = r#"{
+            "settings": {
+                "preferredQuality": "hires",
+                "mcpBridgeEnabled": true,
+                "uiScale": 1.1
+            },
+            "playback": {
+                "queue": [],
+                "currentIndex": -1,
+                "volume": 0.65,
+                "muted": false,
+                "playMode": "shuffle",
+                "showLyrics": true,
+                "djPicks": {
+                    "101": { "reason": "legacy dj", "pickedAt": 123, "source": "mcp" }
+                }
+            }
+        }"#;
+        let parsed: PersistedState = serde_json::from_str(legacy).unwrap();
+        assert_eq!(parsed.settings.preferred_quality, QualityLevel::Hires);
+        assert!((parsed.settings.ui_scale - 1.1).abs() < f64::EPSILON);
+        assert_eq!(parsed.playback.play_mode, "shuffle");
+        assert!((parsed.playback.volume - 0.65).abs() < f32::EPSILON);
     }
 
     #[test]

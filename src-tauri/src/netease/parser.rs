@@ -329,10 +329,6 @@ pub fn parse_playlist_summary(
             .and_then(|x| x.as_str())
             .unwrap_or("")
             .to_string(),
-        subscribed: v
-            .get("subscribed")
-            .and_then(|x| x.as_bool())
-            .unwrap_or(false),
         is_liked_playlist,
     })
 }

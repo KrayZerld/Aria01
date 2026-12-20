@@ -258,10 +258,15 @@ export function TooltipLayer() {
     <div
       ref={tipRef}
       role="tooltip"
-      className="tooltip-enter pointer-events-none fixed z-[120] max-w-[280px] px-2.5 py-1.5 rounded-[3px] border border-[var(--swiss-rule-strong)] bg-[var(--swiss-bg)] text-[11.5px] text-[var(--swiss-ink)] swiss-float flex items-center gap-2 leading-snug select-none"
+      className="tooltip-enter pointer-events-none fixed z-[120] max-w-[280px] px-2.5 py-1.5 rounded-[3px] border border-[var(--swiss-float-border)] bg-[var(--swiss-float-bg)] text-[11.5px] text-[var(--swiss-ink)] swiss-float flex items-center gap-2 leading-snug select-none"
       style={
         pos
-          ? { left: Math.round(pos.left), top: Math.round(pos.top) }
+          ? {
+              left: Math.round(pos.left),
+              top: Math.round(pos.top),
+              backdropFilter: "blur(var(--swiss-float-blur))",
+              WebkitBackdropFilter: "blur(var(--swiss-float-blur))",
+            }
           : { left: -9999, top: -9999, opacity: 0 }
       }
     >

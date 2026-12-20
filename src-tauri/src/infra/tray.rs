@@ -12,6 +12,9 @@ use crate::infra::hibernate::{
 use crate::shell::taskbar_theme::{is_light_taskbar, watch_taskbar_theme, TaskbarThemeWatcher};
 
 const TRAY_ID: &str = "aria01-tray";
+const DEFAULT_TRAY_TOOLTIP: &str = "Aria01";
+// Windows NOTIFYICONDATAW.szTip holds at most 127 UTF-16 code units plus NUL.
+const MAX_TRAY_TOOLTIP_UTF16_UNITS: usize = 127;
 const THEME_THREAD_NAME: &str = "aria01-tray-theme-watch";
 const MENU_SHOW: &str = "tray_show";
 const MENU_TOGGLE: &str = "tray_toggle";
@@ -33,6 +36,41 @@ fn load_adaptive_tray_icon(is_light_taskbar: bool) -> Option<Image<'static>> {
 
 pub fn show_and_focus_main_window(app: &AppHandle) {
     ensure_main_window(app, true);
+}
+
+pub(crate) fn format_tray_tooltip(playing: bool, track_name: Option<&str>) -> String {
+    if !playing {
+        return DEFAULT_TRAY_TOOLTIP.to_string();
+    }
+    let Some(trimmed) = track_name.map(str::trim).filter(|s| !s.is_empty()) else {
+        return DEFAULT_TRAY_TOOLTIP.to_string();
+    };
+    if trimmed.encode_utf16().count() <= MAX_TRAY_TOOLTIP_UTF16_UNITS {
+        return trimmed.to_string();
+    }
+    let mut out = String::new();
+    let mut units = 0usize;
+    let limit = MAX_TRAY_TOOLTIP_UTF16_UNITS - 1;
+    for ch in trimmed.chars() {
+        let ch_units = ch.len_utf16();
+        if units + ch_units > limit {
+            break;
+        }
+        out.push(ch);
+        units += ch_units;
+    }
+    out.push('…');
+    out
+}
+
+pub fn update_tray_tooltip(app: &AppHandle, playing: bool, track_name: Option<&str>) {
+    let tooltip = format_tray_tooltip(playing, track_name);
+    let app_for_main = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(tray) = app_for_main.tray_by_id(TRAY_ID) {
+            let _ = tray.set_tooltip(Some(tooltip));
+        }
+    });
 }
 
 fn toggle_main_window_visibility(app: &AppHandle) {
@@ -72,7 +110,7 @@ pub fn setup_tray(app: &App) -> Result<TaskbarThemeWatcher, Box<dyn std::error::
     )?;
 
     let mut builder = TrayIconBuilder::with_id(TRAY_ID)
-        .tooltip("Aria01")
+        .tooltip(DEFAULT_TRAY_TOOLTIP)
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id.as_ref() {
@@ -135,4 +173,27 @@ pub fn setup_tray(app: &App) -> Result<TaskbarThemeWatcher, Box<dyn std::error::
     });
 
     Ok(watcher)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tray_tooltip_defaults_to_aria01_when_not_playing_or_empty() {
+        assert_eq!(format_tray_tooltip(false, None), "Aria01");
+        assert_eq!(format_tray_tooltip(false, Some("晴天")), "Aria01");
+        assert_eq!(format_tray_tooltip(true, None), "Aria01");
+        assert_eq!(format_tray_tooltip(true, Some("   ")), "Aria01");
+    }
+
+    #[test]
+    fn tray_tooltip_shows_track_name_when_playing_and_truncates_safely() {
+        assert_eq!(format_tray_tooltip(true, Some("  夜曲  ")), "夜曲");
+
+        let long_name = "🎵".repeat(80);
+        let formatted = format_tray_tooltip(true, Some(&long_name));
+        assert!(formatted.ends_with('…'));
+        assert!(formatted.encode_utf16().count() <= MAX_TRAY_TOOLTIP_UTF16_UNITS);
+    }
 }

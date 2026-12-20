@@ -1,4 +1,3 @@
-pub mod local_library;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
@@ -16,9 +15,6 @@ use crate::infra::hibernate::{
 };
 pub use crate::infra::login_window::WEB_LOGIN_WINDOW_LABEL;
 use crate::infra::login_window::{open_or_focus_web_login_window, NETEASE_WEB_LOGIN_URL};
-use crate::infra::mcp_bridge::{
-    LivePlaybackState, McpBridgeController, McpBridgeStatus, McpCommandAck,
-};
 use crate::infra::state_store::{AppSettings, PlaybackSnapshot, StateStore, WindowGeometry};
 use crate::netease::client::NeteaseClient;
 use crate::netease::models::{
@@ -31,14 +27,12 @@ use crate::netease::resolver::TrackResolver;
 
 pub struct AppState {
     pub local_history: crate::domain::listening_history::LocalHistoryStore,
-    pub local_library: crate::domain::local_library::LocalLibraryStore,
     pub netease: NeteaseClient,
     pub resolver: Arc<dyn TrackResolver>,
     pub auth_store: AuthStore,
     pub cache: CacheManager,
     pub state_store: StateStore,
     pub hibernate: HibernateController,
-    pub mcp_bridge: McpBridgeController,
     pub last_normal_geometry: Arc<Mutex<Option<WindowGeometry>>>,
     pub settings_write_lock: Arc<tokio::sync::Mutex<()>>,
     pub is_quitting: Arc<AtomicBool>,
@@ -286,38 +280,12 @@ pub async fn netease_fm_trash(state: State<'_, AppState>, track_id: u64) -> Resu
 }
 
 #[tauri::command]
-pub async fn netease_subscribe_playlist(
-    state: State<'_, AppState>,
-    playlist_id: u64,
-    subscribe: bool,
-) -> Result<(), AppError> {
-    state
-        .netease
-        .subscribe_playlist(playlist_id, subscribe)
-        .await
-        .map_err(AppError::from)
-}
-
-#[tauri::command]
 pub async fn netease_user_albums(
     state: State<'_, AppState>,
 ) -> Result<Vec<AlbumSummary>, AppError> {
     state
         .netease
         .get_subscribed_albums()
-        .await
-        .map_err(AppError::from)
-}
-
-#[tauri::command]
-pub async fn netease_subscribe_album(
-    state: State<'_, AppState>,
-    album_id: u64,
-    subscribe: bool,
-) -> Result<(), AppError> {
-    state
-        .netease
-        .subscribe_album(album_id, subscribe)
         .await
         .map_err(AppError::from)
 }
@@ -522,37 +490,6 @@ pub async fn settings_save(
     .await
     .map_err(|e| AppError::internal("应用缓存容量上限", e))?;
 
-    if sanitized.mcp_bridge_enabled != prev_settings.mcp_bridge_enabled {
-        if let Err(err) = state
-            .mcp_bridge
-            .set_enabled(app.clone(), sanitized.mcp_bridge_enabled)
-            .await
-        {
-            if sanitized.follow_system_proxy != prev_settings.follow_system_proxy {
-                let _ = state
-                    .netease
-                    .set_follow_system_proxy(prev_settings.follow_system_proxy)
-                    .await;
-            }
-            if sanitized.cover_cache_limit_mb != prev_settings.cover_cache_limit_mb
-                || sanitized.audio_cache_limit_mb != prev_settings.audio_cache_limit_mb
-            {
-                let rollback_cache = state.cache.clone();
-                let prev_cover_mb = prev_settings.cover_cache_limit_mb;
-                let prev_audio_mb = prev_settings.audio_cache_limit_mb;
-                let _ = tokio::task::spawn_blocking(move || {
-                    rollback_cache.set_limits(prev_cover_mb, prev_audio_mb);
-                })
-                .await;
-            }
-            let rollback_store = state.state_store.clone();
-            let rollback_val = prev_settings;
-            let _ = tokio::task::spawn_blocking(move || rollback_store.save_settings(rollback_val))
-                .await;
-            return Err(AppError::internal("切换本地 MCP 桥接状态", err));
-        }
-    }
-
     if (sanitized.ui_scale - prev_settings.ui_scale).abs() > f64::EPSILON {
         let app_for_zoom = app.clone();
         let target_scale = sanitized.ui_scale;
@@ -591,8 +528,13 @@ pub async fn playback_report_state(
     app: AppHandle,
     state: State<'_, AppState>,
     playing: bool,
+    track_name: Option<String>,
 ) -> Result<(), AppError> {
     state.hibernate.set_playing(playing);
+    #[cfg(desktop)]
+    crate::infra::tray::update_tray_tooltip(&app, playing, track_name.as_deref());
+    #[cfg(not(desktop))]
+    let _ = &track_name;
     if playing {
         cancel_idle_hibernate(&app);
     } else {
@@ -618,42 +560,5 @@ pub async fn session_consume_wakeup(state: State<'_, AppState>) -> Result<Wakeup
 #[tauri::command]
 pub async fn app_main_ready(app: AppHandle) -> Result<(), AppError> {
     handle_main_ready(&app);
-    Ok(())
-}
-
-// -----------------------------------------------------------------------------
-// Local MCP Bridge Commands
-// -----------------------------------------------------------------------------
-
-#[tauri::command]
-pub async fn mcp_get_status(state: State<'_, AppState>) -> Result<McpBridgeStatus, AppError> {
-    let enabled = state.state_store.get_settings().mcp_bridge_enabled;
-    Ok(state.mcp_bridge.status(enabled).await)
-}
-
-#[tauri::command]
-pub async fn mcp_rotate_token(state: State<'_, AppState>) -> Result<McpBridgeStatus, AppError> {
-    state
-        .mcp_bridge
-        .rotate_token()
-        .await
-        .map_err(|e| AppError::internal("重置本地 MCP 令牌", e))
-}
-
-#[tauri::command]
-pub async fn mcp_sync_live_state(
-    state: State<'_, AppState>,
-    live_state: LivePlaybackState,
-) -> Result<(), AppError> {
-    state.mcp_bridge.update_live_state(live_state);
-    Ok(())
-}
-
-#[tauri::command]
-pub async fn mcp_command_ack(
-    state: State<'_, AppState>,
-    ack: McpCommandAck,
-) -> Result<(), AppError> {
-    state.mcp_bridge.resolve_command_ack(ack);
     Ok(())
 }

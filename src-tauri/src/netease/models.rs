@@ -77,7 +77,6 @@ pub struct PlaylistSummary {
     pub track_count: u64,
     pub creator_id: u64,
     pub creator_name: String,
-    pub subscribed: bool,
     pub is_liked_playlist: bool,
 }
 
@@ -91,7 +90,6 @@ pub struct PlaylistDetail {
     pub creator_id: u64,
     pub creator_name: String,
     pub track_count: u64,
-    pub subscribed: bool,
     pub tracks: Vec<Track>,
     #[serde(default)]
     pub partial: bool,

@@ -462,9 +462,6 @@ pub fn handle_main_ready(app: &AppHandle) {
         );
     }
 
-    // Flush any local MCP commands that arrived while main WebView was hibernated or starting up.
-    state.mcp_bridge.flush_pending_commands(app);
-
     if state.hibernate.take_reveal_on_ready() {
         let app_for_main = app.clone();
         if let Err(err) = app.run_on_main_thread(move || {

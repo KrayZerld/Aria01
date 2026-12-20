@@ -1,6 +1,5 @@
 mod catalog;
 mod library;
-pub(crate) use library::PagedResult;
 mod mutations;
 
 use std::collections::HashMap;
@@ -187,18 +186,6 @@ impl NeteaseClient {
     pub async fn clear_cookies(&self) {
         let mut guard = self.state.write().await;
         guard.cookies.clear();
-    }
-
-    // Keep every request in a multi-step operation on the account we verified.
-    pub(crate) async fn library_session(&self, uid: u64) -> Result<Self, NeteaseError> {
-        let client = Self {
-            state: Arc::new(RwLock::new(self.state.read().await.clone())),
-            proxy_update_lock: Arc::new(AsyncMutex::new(())),
-        };
-        if uid == 0 || client.get_account_info().await?.map(|p| p.user_id) != Some(uid) {
-            return Err(NeteaseError::AuthRequired);
-        }
-        Ok(client)
     }
 
     pub async fn has_session(&self) -> bool {

@@ -18,7 +18,6 @@ use crate::infra::cache::CacheManager;
 #[cfg(desktop)]
 use crate::infra::hibernate::cancel_idle_hibernate;
 use crate::infra::hibernate::{evaluate_idle_hibernate, HibernateController};
-use crate::infra::mcp_bridge::McpBridgeController;
 use crate::infra::protocol::handle_aria_request;
 use crate::infra::state_store::StateStore;
 #[cfg(desktop)]
@@ -156,12 +155,9 @@ pub fn run() {
 
             let local_history =
                 domain::listening_history::LocalHistoryStore::load(app_data_dir.clone());
-            let local_library =
-                domain::local_library::LocalLibraryStore::load(app_data_dir.clone());
             let state_store = StateStore::load(app_data_dir.clone());
             let settings = state_store.get_settings();
-            let auth_store = AuthStore::new(app_data_dir.clone());
-            let mcp_bridge = McpBridgeController::new(app_data_dir);
+            let auth_store = AuthStore::new(app_data_dir);
             let initial_cookie = auth_store.load_cookie();
 
             let device_id = state_store.get_or_init_device_id(generate_device_id);
@@ -188,35 +184,22 @@ pub fn run() {
             let is_quitting = Arc::new(AtomicBool::new(false));
             let is_quitting_for_flusher = Arc::clone(&is_quitting);
 
-            let initial_mcp_enabled = settings.mcp_bridge_enabled;
             let initial_ui_scale = settings.ui_scale;
-            let mcp_bridge_for_startup = mcp_bridge.clone();
-            let app_for_mcp = app.handle().clone();
 
             // Manage AppState BEFORE touching window geometry or spawning background tasks,
             // so window events (Resized/Moved/CloseRequested) and aria:// requests never race.
             app.manage(AppState {
                 local_history,
-                local_library,
                 netease,
                 resolver,
                 auth_store,
                 cache,
                 state_store,
                 hibernate,
-                mcp_bridge,
                 last_normal_geometry: Arc::new(Mutex::new(initial_geom.clone())),
                 settings_write_lock: Arc::new(tokio::sync::Mutex::new(())),
                 is_quitting,
             });
-
-            if initial_mcp_enabled {
-                tauri::async_runtime::spawn(async move {
-                    if let Err(err) = mcp_bridge_for_startup.start(app_for_mcp).await {
-                        warn!("Failed starting local MCP bridge on startup: {err}");
-                    }
-                });
-            }
 
             // Restore persisted normal-state window geometry if valid for current DPI and visible on a monitor
             if let Some(window) = app.get_webview_window("main") {
@@ -334,7 +317,6 @@ pub fn run() {
                             persist_window_and_cache_sync(&webview_window);
                         }
                         state.is_quitting.store(true, Ordering::SeqCst);
-                        state.mcp_bridge.shutdown_sync();
                         cancel_idle_hibernate(window.app_handle());
                         if let Some(login_win) = window
                             .app_handle()
@@ -350,16 +332,6 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::local_history_get,
             commands::local_history_record,
-            commands::local_library::local_library_get,
-            commands::local_library::local_playlist_create,
-            commands::local_library::local_playlist_update,
-            commands::local_library::local_playlist_delete,
-            commands::local_library::local_playlist_add_tracks,
-            commands::local_library::local_playlist_remove_tracks,
-            commands::local_library::local_album_toggle,
-            commands::local_library::local_library_sync_preview,
-            commands::local_library::local_library_sync_push,
-            commands::local_library::local_library_import_from_cloud,
             commands::auth_get_account,
             commands::auth_web_login_open,
             commands::auth_web_login_check,
@@ -373,9 +345,7 @@ pub fn run() {
             commands::netease_liked_ids,
             commands::netease_like_track,
             commands::netease_fm_trash,
-            commands::netease_subscribe_playlist,
             commands::netease_user_albums,
-            commands::netease_subscribe_album,
             commands::netease_search,
             commands::netease_album_detail,
             commands::netease_artist_detail,
@@ -391,10 +361,6 @@ pub fn run() {
             commands::session_save_hibernate,
             commands::session_consume_wakeup,
             commands::app_main_ready,
-            commands::mcp_get_status,
-            commands::mcp_rotate_token,
-            commands::mcp_sync_live_state,
-            commands::mcp_command_ack,
         ])
         .build(tauri::generate_context!());
     let app = match app {
@@ -419,7 +385,6 @@ pub fn run() {
                     api.prevent_exit();
                 } else {
                     state.is_quitting.store(true, Ordering::SeqCst);
-                    state.mcp_bridge.shutdown_sync();
                     if let Some(window) = app.get_webview_window("main") {
                         persist_window_and_cache_sync(&window);
                     } else {
