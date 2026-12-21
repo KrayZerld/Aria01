@@ -185,6 +185,7 @@ export function SwissOscilloscope({
     resizeObserver?.observe(canvas);
 
     if (!active || reducedMotion) {
+      audioEngine.setWaveformEnabled?.(false);
       drawFrame(0, true);
       return () => {
         resizeObserver?.disconnect();
@@ -255,11 +256,13 @@ export function SwissOscilloscope({
     const startLoop = () => {
       if (running || document.visibilityState !== "visible") return;
       running = true;
+      audioEngine.setWaveformEnabled?.(true);
       rafId = window.requestAnimationFrame(tick);
     };
 
     const stopLoop = () => {
       running = false;
+      audioEngine.setWaveformEnabled?.(false);
       if (rafId !== null) {
         window.cancelAnimationFrame(rafId);
         rafId = null;

@@ -26,7 +26,6 @@ const EAPI_UA: &str = "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.
 struct ClientState {
     api_http: reqwest::Client,
     stream_http: reqwest::Client,
-    audio_proxy_http: reqwest::Client,
     cover_http: reqwest::Client,
     follow_system_proxy: bool,
     cookies: HashMap<String, String>,
@@ -47,8 +46,7 @@ impl NeteaseClient {
         initial_cookie: Option<String>,
         device_id: Option<String>,
     ) -> Result<Self, NeteaseError> {
-        let (api_http, stream_http, audio_proxy_http, cover_http) =
-            build_http_clients(follow_system_proxy)?;
+        let (api_http, stream_http, cover_http) = build_http_clients(follow_system_proxy)?;
         let cookies = initial_cookie
             .map(|c| filter_essential_cookies(&parse_cookie_header(&c)))
             .unwrap_or_default();
@@ -61,7 +59,6 @@ impl NeteaseClient {
             state: Arc::new(RwLock::new(ClientState {
                 api_http,
                 stream_http,
-                audio_proxy_http,
                 cover_http,
                 follow_system_proxy,
                 cookies,
@@ -80,12 +77,11 @@ impl NeteaseClient {
         if !need_rebuild {
             return Ok(());
         }
-        let (api_http, stream_http, audio_proxy_http, cover_http) = build_http_clients(follow)?;
+        let (api_http, stream_http, cover_http) = build_http_clients(follow)?;
         let mut guard = self.state.write().await;
         guard.follow_system_proxy = follow;
         guard.api_http = api_http;
         guard.stream_http = stream_http;
-        guard.audio_proxy_http = audio_proxy_http;
         guard.cover_http = cover_http;
         Ok(())
     }
@@ -96,10 +92,6 @@ impl NeteaseClient {
 
     pub async fn stream_http_client(&self) -> reqwest::Client {
         self.state.read().await.stream_http.clone()
-    }
-
-    pub async fn audio_proxy_http_client(&self) -> reqwest::Client {
-        self.state.read().await.audio_proxy_http.clone()
     }
 
     pub async fn cover_http_client(&self) -> reqwest::Client {
@@ -421,25 +413,12 @@ fn audio_redirect_policy() -> Policy {
 
 fn build_http_clients(
     follow_system_proxy: bool,
-) -> Result<
-    (
-        reqwest::Client,
-        reqwest::Client,
-        reqwest::Client,
-        reqwest::Client,
-    ),
-    NeteaseError,
-> {
+) -> Result<(reqwest::Client, reqwest::Client, reqwest::Client), NeteaseError> {
     let mut api_builder = reqwest::Client::builder()
         .timeout(Duration::from_secs(18))
         .connect_timeout(Duration::from_secs(10));
 
     let mut stream_builder = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(10))
-        .redirect(audio_redirect_policy());
-
-    let mut audio_proxy_builder = reqwest::Client::builder()
-        .timeout(Duration::from_secs(25))
         .connect_timeout(Duration::from_secs(10))
         .redirect(audio_redirect_policy());
 
@@ -460,14 +439,12 @@ fn build_http_clients(
     if !follow_system_proxy {
         api_builder = api_builder.no_proxy();
         stream_builder = stream_builder.no_proxy();
-        audio_proxy_builder = audio_proxy_builder.no_proxy();
         cover_builder = cover_builder.no_proxy();
     }
 
     Ok((
         api_builder.build()?,
         stream_builder.build()?,
-        audio_proxy_builder.build()?,
         cover_builder.build()?,
     ))
 }

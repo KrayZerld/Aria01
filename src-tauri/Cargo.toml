@@ -1,10 +1,10 @@
 [package]
 name = "aria01"
-version = "0.3.1"
+version = "0.4.0"
 description = "Aria01 — Minimalist Desktop Music Player"
 authors = ["KrayZerld & Geminyan & Whispyrm"]
 edition = "2021"
-rust-version = "1.78"
+rust-version = "1.85"
 
 [lib]
 name = "aria01_lib"
@@ -22,6 +22,14 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "fs", 
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "gzip", "stream"] }
 futures-util = "0.3"
 async-trait = "0.1"
+
+# Native audio pipeline
+symphonia = { version = "=0.6.0", default-features = false, features = ["mp3", "flac", "ogg", "vorbis", "isomp4", "aac", "pcm", "wav"] }
+cpal = "=0.18.1"
+ringbuf = "=0.4.8"
+rubato = "=4.0.0"
+tokio-util = { version = "=0.7.20", features = ["rt"] }
+souvlaki = "0.8"
 
 # Crypto & hashing for Netease weapi/eapi & cache keys
 aes = "0.8"

@@ -1,4 +1,3 @@
-pub mod audio;
 pub mod cover;
 pub mod security;
 
@@ -112,23 +111,6 @@ pub async fn handle_aria_request(
     if path == "/cover" {
         return cover::handle_cover_request(uri.query(), is_head, cors_origin, netease, cache)
             .await;
-    }
-
-    if let Some(rest) = path.strip_prefix("/audio/") {
-        let range_header = request
-            .headers()
-            .get(header::RANGE)
-            .and_then(|v| v.to_str().ok())
-            .map(|s| s.to_string());
-        return audio::handle_audio_request(
-            rest,
-            range_header,
-            is_head,
-            cors_origin,
-            netease,
-            cache,
-        )
-        .await;
     }
 
     error_response(

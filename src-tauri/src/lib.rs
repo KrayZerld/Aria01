@@ -9,16 +9,20 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use tauri::{Manager, RunEvent, WebviewWindow, WindowEvent};
+use tauri::{Emitter, Manager, RunEvent, WebviewWindow, WindowEvent};
 use tracing::{info, warn};
 
 use crate::commands::AppState;
+use crate::infra::audio::background;
+use crate::infra::audio::types::{AudioCommand, AudioEvent, AudioPlaybackState, EqPreset};
+use crate::infra::audio::{NativeAudioBackend, NativeAudioEngine, ProgressiveSourceOpener};
 use crate::infra::auth_store::AuthStore;
 use crate::infra::cache::CacheManager;
 #[cfg(desktop)]
 use crate::infra::hibernate::cancel_idle_hibernate;
 use crate::infra::hibernate::{evaluate_idle_hibernate, HibernateController};
 use crate::infra::protocol::handle_aria_request;
+use crate::infra::smtc::{SmtcController, Timeline};
 use crate::infra::state_store::StateStore;
 #[cfg(desktop)]
 use crate::infra::tray::{setup_tray, show_and_focus_main_window};
@@ -174,6 +178,89 @@ pub fn run() {
                 settings.audio_cache_limit_mb,
             );
             let hibernate = HibernateController::new();
+            let active_track_name = Arc::new(Mutex::new(None::<String>));
+            let media_app = app.handle().clone();
+            let smtc = Arc::new(SmtcController::new(cache.clone(), move |action| {
+                background::handle_media_action(&media_app, action);
+            }));
+            let mut timeline = Timeline::default();
+            let media_progress = Arc::clone(&smtc);
+
+            let app_for_audio = app.handle().clone();
+            let hibernate_for_audio = hibernate.clone();
+            let track_name_for_audio = Arc::clone(&active_track_name);
+            let rt_handle = tauri::async_runtime::handle().inner().clone();
+            let opener =
+                ProgressiveSourceOpener::new(cache.clone(), netease.clone(), rt_handle.clone());
+            let backend = NativeAudioBackend::new(opener);
+            let audio = {
+                let _guard = rt_handle.enter();
+                NativeAudioEngine::new(backend, move |event| match event {
+                    AudioEvent::Waveform(waveform) => {
+                        let _ = app_for_audio.emit("aria://audio-waveform", &waveform);
+                    }
+                    AudioEvent::Progress(progress) => {
+                        if let Some(ms) = timeline.progress(&progress, &media_progress) {
+                            if let Some(state) = app_for_audio.try_state::<AppState>() {
+                                state.fill_track_duration(ms);
+                            }
+                        }
+                        if hibernate_for_audio.is_hibernated() {
+                            hibernate_for_audio.update_snapshot_time(progress.current_sec);
+                        }
+                        let _ = app_for_audio.emit("aria://audio-progress", &progress);
+                    }
+                    AudioEvent::State(state_evt) => {
+                        hibernate_for_audio.sync_audio_state(state_evt.state);
+                        if let Some(state) = app_for_audio.try_state::<AppState>() {
+                            state.sync_media_state(&mut timeline, &state_evt);
+                        }
+                        if state_evt.state != AudioPlaybackState::Ended
+                            || !background::handle_ended(&app_for_audio, state_evt.generation)
+                        {
+                            let _ = app_for_audio.emit("aria://audio-state", &state_evt);
+                        }
+                        #[cfg(desktop)]
+                        {
+                            let is_playing = matches!(
+                                state_evt.state,
+                                AudioPlaybackState::Playing | AudioPlaybackState::Draining
+                            );
+                            let name = track_name_for_audio.lock().ok().and_then(|g| g.clone());
+                            crate::infra::tray::update_tray_tooltip(
+                                &app_for_audio,
+                                is_playing,
+                                name.as_deref(),
+                            );
+                        }
+                        #[cfg(not(desktop))]
+                        let _ = &track_name_for_audio;
+                    }
+                })
+            };
+
+            let initial_playback = state_store.get_playback_snapshot();
+            let initial_volume = initial_playback.volume.clamp(0.0, 1.0);
+            let initial_muted = initial_playback.muted;
+            let initial_track_fade = settings.track_fade_enabled;
+            let initial_eq = match settings.eq_preset.as_str() {
+                "vocal" => EqPreset::Vocal,
+                "bass" => EqPreset::Bass,
+                "lateNight" => EqPreset::LateNight,
+                _ => EqPreset::Flat,
+            };
+            let initial_loudness = settings.loudness_normalization;
+            rt_handle.block_on(async {
+                let _ = audio.execute(AudioCommand::SetVolume(initial_volume)).await;
+                let _ = audio.execute(AudioCommand::SetMuted(initial_muted)).await;
+                let _ = audio
+                    .execute(AudioCommand::SetTrackFade(initial_track_fade))
+                    .await;
+                let _ = audio.execute(AudioCommand::SetEqPreset(initial_eq)).await;
+                let _ = audio
+                    .execute(AudioCommand::SetLoudnessNormalization(initial_loudness))
+                    .await;
+            });
 
             #[cfg(not(desktop))]
             let initial_geom = None;
@@ -196,6 +283,13 @@ pub fn run() {
                 cache,
                 state_store,
                 hibernate,
+                audio,
+                smtc,
+                active_resolved_audio: Arc::default(),
+                background: background::Coordinator::new(),
+                active_track_meta: Mutex::default(),
+                transport_lock: tokio::sync::Mutex::new(()),
+                active_track_name,
                 last_normal_geometry: Arc::new(Mutex::new(initial_geom.clone())),
                 settings_write_lock: Arc::new(tokio::sync::Mutex::new(())),
                 is_quitting,
@@ -351,13 +445,27 @@ pub fn run() {
             commands::netease_artist_detail,
             commands::netease_lyric,
             commands::audio_resolve,
+            commands::audio_load,
+            commands::audio_play,
+            commands::audio_pause,
+            commands::audio_stop,
+            commands::audio_fade_out_and_stop,
+            commands::audio_seek,
+            commands::audio_set_volume,
+            commands::audio_set_muted,
+            commands::audio_set_track_fade,
+            commands::audio_set_eq_preset,
+            commands::audio_set_loudness_normalization,
+            commands::audio_set_waveform_enabled,
+            commands::audio_preload,
+            commands::audio_clear_preload,
+            commands::audio_get_snapshot,
             commands::cache_get_stats,
             commands::cache_clear,
             commands::settings_get,
             commands::settings_save,
             commands::session_load,
             commands::session_save,
-            commands::playback_report_state,
             commands::session_save_hibernate,
             commands::session_consume_wakeup,
             commands::app_main_ready,
@@ -385,6 +493,15 @@ pub fn run() {
                     api.prevent_exit();
                 } else {
                     state.is_quitting.store(true, Ordering::SeqCst);
+                    state.smtc.shutdown();
+                    let audio = state.audio.clone();
+                    let _ = tauri::async_runtime::block_on(async move {
+                        tokio::time::timeout(
+                            Duration::from_millis(300),
+                            audio.execute(AudioCommand::Shutdown),
+                        )
+                        .await
+                    });
                     if let Some(window) = app.get_webview_window("main") {
                         persist_window_and_cache_sync(&window);
                     } else {
@@ -395,6 +512,9 @@ pub fn run() {
         }
         #[cfg(desktop)]
         RunEvent::Exit => {
+            if let Some(state) = app.try_state::<AppState>() {
+                state.smtc.shutdown();
+            }
             if let Some(state) = app.try_state::<TrayWatcherState>() {
                 let watcher = state
                     .0

@@ -1,5 +1,6 @@
 pub mod in_flight;
 pub mod namespace;
+pub mod progressive;
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -14,8 +15,8 @@ use tokio::sync::{Notify, Semaphore};
 use crate::netease::models::ResolvedTrackSource;
 
 pub use in_flight::{
-    InFlightAudio, IN_FLIGHT_COMMITTING, IN_FLIGHT_COMPLETED, IN_FLIGHT_DOWNLOADING,
-    IN_FLIGHT_FAILED,
+    DownloadError, DownloadPurpose, InFlightAudio, IN_FLIGHT_COMMITTING, IN_FLIGHT_COMPLETED,
+    IN_FLIGHT_DOWNLOADING, IN_FLIGHT_FAILED, IN_FLIGHT_RANGE_ONLY,
 };
 use namespace::{
     persist_index_bytes, remove_files_unlocked, sha256_hex, sweep_orphans_unlocked,
@@ -95,6 +96,7 @@ struct RegisteredStream {
 #[derive(Clone)]
 pub struct CacheManager {
     covers_dir: PathBuf,
+    audio_files: Arc<Mutex<()>>,
     audio_dir: PathBuf,
     covers: Arc<Mutex<NamespaceCache>>,
     audio: Arc<Mutex<NamespaceCache>>,
@@ -122,6 +124,7 @@ impl CacheManager {
 
         Self {
             covers_dir,
+            audio_files: Arc::default(),
             audio_dir,
             covers: Arc::new(Mutex::new(covers)),
             audio: Arc::new(Mutex::new(audio)),
@@ -151,6 +154,7 @@ impl CacheManager {
     /// without blocking the GUI main thread or holding mutexes during disk IO.
     pub fn run_startup_maintenance(&self) {
         self.maintain_namespace(&self.covers, &self.covers_dir, &HashSet::new());
+        let _files = self.audio_files.lock().unwrap_or_else(|e| e.into_inner());
         let protected = self.active_audio_temp_paths();
         self.maintain_namespace(&self.audio, &self.audio_dir, &protected);
         self.flush_dirty_indexes();
@@ -318,19 +322,43 @@ impl CacheManager {
     }
 
     pub fn get_audio(&self, key: &str) -> Option<(PathBuf, String)> {
-        let res = self.audio.lock().ok()?.get_path(key);
+        self.audio_entry(key).map(|(path, ct, _)| (path, ct))
+    }
+
+    pub fn audio_entry(&self, key: &str) -> Option<(PathBuf, String, u64)> {
+        let mut guard = self.audio.lock().ok()?;
+        let size = guard.entries.get(key)?.size_bytes;
+        let res = guard.get_path(key).map(|(path, ct)| (path, ct, size));
         if res.is_some() {
             self.mark_dirty_hint();
         }
         res
     }
 
-    pub fn remove_audio(&self, key: &str) {
-        let path = self.audio.lock().ok().and_then(|mut g| g.remove_entry(key));
-        if let Some(p) = path {
+    /// Invalidates a corrupted audio cache entry only if the index still points to `expected_path`.
+    /// Serialized with `audio_files` lock so stale readers never delete a concurrently committed version.
+    pub fn invalidate_audio_if_current(&self, key: &str, expected_path: &Path) -> bool {
+        let _file_guard = self.audio_files.lock().unwrap_or_else(|e| e.into_inner());
+        let removed = {
+            let Ok(mut guard) = self.audio.lock() else {
+                return false;
+            };
+            let matches_current = guard
+                .entries
+                .get(key)
+                .map(|entry| guard.dir.join(&entry.filename) == expected_path)
+                .unwrap_or(false);
+            if !matches_current {
+                return false;
+            }
+            guard.remove_entry(key)
+        };
+        if let Some(path) = removed {
             self.mark_dirty_hint();
-            let _ = fs::remove_file(p);
+            let _ = fs::remove_file(path);
+            return true;
         }
+        false
     }
 
     pub fn audio_temp_path(&self, key: &str) -> PathBuf {
@@ -357,24 +385,50 @@ impl CacheManager {
             return Err("cancelled before audio commit".to_string());
         }
 
-        let filename = format!("{}.bin", sha256_hex(key));
+        let _files = self
+            .audio_files
+            .lock()
+            .map_err(|_| "audio file lock poisoned")?;
+        let filename = format!("{}.{:032x}.bin", sha256_hex(key), rand::random::<u128>());
         let final_path = self.audio_dir.join(&filename);
         let size_bytes = fs::metadata(temp_path).map_err(|e| e.to_string())?.len();
 
+        if key.ends_with("_trial")
+            || size_bytes > progressive::MAX_AUDIO_CACHE_FILE_BYTES
+            || size_bytes == 0
+        {
+            return Err("uncacheable audio".into());
+        }
         fs::rename(temp_path, &final_path).map_err(|e| e.to_string())?;
 
-        let evictions = {
+        let (old, evictions) = {
+            let slots = self
+                .in_flight_audio
+                .lock()
+                .map_err(|_| "download lock poisoned")?;
             let mut guard = self
                 .audio
                 .lock()
                 .map_err(|_| "audio cache lock poisoned".to_string())?;
-            if tracker.is_some_and(InFlightAudio::is_cancelled) {
+            if tracker.is_some_and(|t| {
+                t.is_cancelled()
+                    || !slots
+                        .get(key)
+                        .is_some_and(|current| std::ptr::eq(current.as_ref(), t))
+            }) {
                 drop(guard);
+                drop(slots);
                 let _ = fs::remove_file(&final_path);
                 return Err("cancelled during audio commit".to_string());
             }
-            guard.record_entry(key, filename, size_bytes, content_type)
+            (
+                guard.remove_entry(key),
+                guard.record_entry(key, filename, size_bytes, content_type),
+            )
         };
+        if let Some(old) = old {
+            let _ = fs::remove_file(old);
+        }
         self.mark_dirty_hint();
 
         let busy = remove_files_unlocked(evictions);
@@ -387,38 +441,58 @@ impl CacheManager {
         Ok(final_path)
     }
 
-    /// Atomically returns an existing progressive download tracker or creates a new one.
-    /// Enforces a bounded active window (`MAX_ACTIVE_AUDIO_DOWNLOADS`): when exceeded,
-    /// cancels and removes the oldest active download(s) so rapid track skipping never saturates bandwidth/disk.
+    pub fn promote_audio(&self, key: &str) -> Option<Arc<InFlightAudio>> {
+        let map = self.in_flight_audio.lock().ok()?;
+        let t = map.get(key)?;
+        if t.is_cancelled() || t.status() == IN_FLIGHT_FAILED {
+            return None;
+        }
+        t.promote(DownloadPurpose::Playback);
+        Some(t.clone())
+    }
+    pub fn cancel_preload(&self, expected: &Arc<InFlightAudio>, generation: u64) {
+        if let Ok(map) = self.in_flight_audio.lock() {
+            if expected.preload_generation.load(Ordering::Acquire) == generation
+                && expected.purpose() == DownloadPurpose::Preload
+                && map.values().any(|t| Arc::ptr_eq(t, expected))
+            {
+                expected.cancel();
+            }
+        }
+    }
+    #[cfg(test)]
     pub fn get_or_begin_audio_download(
         &self,
         key: &str,
+        ct: &str,
+    ) -> Option<(Arc<InFlightAudio>, bool)> {
+        self.begin_download(key, ct, DownloadPurpose::Background)
+    }
+    pub fn begin_download(
+        &self,
+        key: &str,
         default_content_type: &str,
+        purpose: DownloadPurpose,
     ) -> Option<(Arc<InFlightAudio>, bool)> {
         let mut map = self.in_flight_audio.lock().ok()?;
+        map.retain(|_, t| {
+            !t.is_cancelled() && matches!(t.status(), IN_FLIGHT_DOWNLOADING | IN_FLIGHT_COMMITTING)
+        });
         if let Some(existing) = map.get(key) {
-            if !existing.is_cancelled() {
-                return Some((Arc::clone(existing), false));
+            if purpose == DownloadPurpose::Preload {
+                existing.preload_generation.fetch_add(1, Ordering::AcqRel);
             }
-            map.remove(key);
+            existing.promote(purpose);
+            return Some((existing.clone(), false));
         }
-
-        // Enforce bounded active download window by cancelling oldest downloads first
-        while map.len() >= MAX_ACTIVE_AUDIO_DOWNLOADS {
-            let oldest_key = map
+        if map.len() >= MAX_ACTIVE_AUDIO_DOWNLOADS {
+            let victim = map
                 .iter()
-                .min_by_key(|(_, tracker)| tracker.started_seq())
-                .map(|(k, _)| k.clone());
-            match oldest_key {
-                Some(evict_key) => {
-                    if let Some(old_tracker) = map.remove(&evict_key) {
-                        old_tracker.cancel();
-                    }
-                }
-                None => break,
-            }
+                .filter(|(_, t)| t.purpose() <= purpose)
+                .min_by_key(|(_, t)| (t.purpose(), t.started_seq()))
+                .map(|(k, _)| k.clone())?;
+            map.remove(&victim)?.cancel();
         }
-
         let seq = self.in_flight_audio_seq.fetch_add(1, Ordering::Relaxed);
         let temp_path = self.audio_temp_path(key);
         let tracker = Arc::new(InFlightAudio::new(
@@ -426,6 +500,7 @@ impl CacheManager {
             default_content_type.to_string(),
             seq,
         ));
+        tracker.promote(purpose);
         map.insert(key.to_string(), Arc::clone(&tracker));
         Some((tracker, true))
     }
@@ -545,6 +620,7 @@ impl CacheManager {
                 self.clear_namespace(&self.covers, &self.covers_dir, &empty);
             }
             CacheClearTarget::Audio => {
+                let _files = self.audio_files.lock().unwrap_or_else(|e| e.into_inner());
                 let protected = cancel_in_flight();
                 self.clear_namespace(&self.audio, &self.audio_dir, &protected);
                 if let Ok(mut reg) = self.stream_registry.lock() {
@@ -552,6 +628,7 @@ impl CacheManager {
                 }
             }
             CacheClearTarget::All => {
+                let _files = self.audio_files.lock().unwrap_or_else(|e| e.into_inner());
                 let protected = cancel_in_flight();
                 self.clear_namespace(&self.covers, &self.covers_dir, &empty);
                 self.clear_namespace(&self.audio, &self.audio_dir, &protected);
@@ -776,11 +853,12 @@ mod tests {
             let writer = Arc::clone(&tracker);
             let waiter = tokio::spawn(async move {
                 tracker
-                    .wait_until(Duration::from_millis(500), |t| t.downloaded_bytes() >= 1024)
+                    .wait_until(Duration::from_millis(500), |t| t.readable_bytes() >= 1024)
                     .await
             });
             tokio::task::yield_now().await;
-            writer.advance(1024);
+            writer.receive(1024);
+            writer.publish(1024);
             let ok = waiter.await.unwrap();
             assert!(ok, "wait_until should not lose wakeup");
         }

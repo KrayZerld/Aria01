@@ -1,3 +1,6 @@
+pub mod audio;
+pub use audio::*;
+
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
@@ -5,13 +8,14 @@ use tauri::{AppHandle, Manager, State, Url};
 use tracing::warn;
 
 use crate::error::{AppError, ErrorCode};
+use crate::infra::audio::NativeAudioEngine;
 use crate::infra::auth_store::AuthStore;
 use crate::infra::cache::{
     clamp_audio_limit_mb, clamp_cover_limit_mb, CacheClearTarget, CacheManager, CacheStats,
 };
 use crate::infra::hibernate::{
-    cancel_idle_hibernate, evaluate_idle_hibernate, handle_main_ready, HibernateController,
-    HibernateSnapshot, WakeupPayload, MAIN_WINDOW_LABEL,
+    evaluate_idle_hibernate, handle_main_ready, HibernateController, HibernateSnapshot,
+    WakeupPayload, MAIN_WINDOW_LABEL,
 };
 pub use crate::infra::login_window::WEB_LOGIN_WINDOW_LABEL;
 use crate::infra::login_window::{open_or_focus_web_login_window, NETEASE_WEB_LOGIN_URL};
@@ -33,6 +37,13 @@ pub struct AppState {
     pub cache: CacheManager,
     pub state_store: StateStore,
     pub hibernate: HibernateController,
+    pub audio: NativeAudioEngine,
+    pub smtc: Arc<crate::infra::smtc::SmtcController>,
+    pub active_resolved_audio: Arc<Mutex<Option<ResolvedAudio>>>,
+    pub background: crate::infra::audio::background::Coordinator,
+    pub active_track_meta: Mutex<ActiveTrack>,
+    pub transport_lock: tokio::sync::Mutex<()>,
+    pub active_track_name: Arc<Mutex<Option<String>>>,
     pub last_normal_geometry: Arc<Mutex<Option<WindowGeometry>>>,
     pub settings_write_lock: Arc<tokio::sync::Mutex<()>>,
     pub is_quitting: Arc<AtomicBool>,
@@ -508,6 +519,7 @@ pub async fn settings_save(
 
 #[tauri::command]
 pub async fn session_load(state: State<'_, AppState>) -> Result<PlaybackSnapshot, AppError> {
+    state.background.flush().await;
     Ok(state.state_store.get_playback_snapshot())
 }
 
@@ -524,26 +536,6 @@ pub async fn session_save(
 }
 
 #[tauri::command]
-pub async fn playback_report_state(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    playing: bool,
-    track_name: Option<String>,
-) -> Result<(), AppError> {
-    state.hibernate.set_playing(playing);
-    #[cfg(desktop)]
-    crate::infra::tray::update_tray_tooltip(&app, playing, track_name.as_deref());
-    #[cfg(not(desktop))]
-    let _ = &track_name;
-    if playing {
-        cancel_idle_hibernate(&app);
-    } else {
-        evaluate_idle_hibernate(&app);
-    }
-    Ok(())
-}
-
-#[tauri::command]
 pub async fn session_save_hibernate(
     state: State<'_, AppState>,
     snapshot: HibernateSnapshot,
@@ -554,7 +546,19 @@ pub async fn session_save_hibernate(
 
 #[tauri::command]
 pub async fn session_consume_wakeup(state: State<'_, AppState>) -> Result<WakeupPayload, AppError> {
-    Ok(state.hibernate.consume_wakeup())
+    state.background.flush().await;
+    let mut wakeup = state.hibernate.consume_wakeup();
+    wakeup.active_resolved_audio = state
+        .active_resolved_audio
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    wakeup.audio_snapshot = state
+        .audio
+        .execute(crate::infra::audio::types::AudioCommand::GetSnapshot)
+        .await
+        .ok();
+    Ok(wakeup)
 }
 
 #[tauri::command]

@@ -1,10 +1,6 @@
 import { create } from "zustand";
 import { audioEngine } from "@/services/audioEngine";
-import {
-  getAudioProxyUrl,
-  getErrorMessage,
-  tauriApi,
-} from "@/services/tauriApi";
+import { getErrorMessage, tauriApi } from "@/services/tauriApi";
 import { useAuthStore } from "@/stores/useAuthStore";
 import { useNavStore } from "@/stores/useNavStore";
 import { useOverlayStore } from "@/stores/useOverlayStore";
@@ -36,11 +32,14 @@ import { ListeningHistoryTracker } from "@/stores/player/history";
 import { restorePlayerSession } from "@/stores/player/sessionBootstrap";
 import { ShuffleDeck } from "@/stores/player/shuffle";
 import type {
+  AudioErrorCode,
+  AudioSourceRef,
   LyricLine,
   PlayMode,
   PlaybackSnapshot,
   ResolvedAudio,
   Track,
+  TrackMediaMeta,
 } from "@/types/music";
 import { findActiveLyricIndex } from "@/utils/format";
 import { computeNextQueueIndex, nextPlayMode } from "@/utils/queueLogic";
@@ -170,15 +169,32 @@ export function persistHibernateSnapshot(): void {
   });
 }
 
-function reportPlaybackStateSafe(
-  playing: boolean,
-  trackName?: string | null
-): void {
-  void tauriApi
-    .playbackReportState(playing, playing ? trackName ?? null : null)
-    .catch((err) => {
-      console.warn("Failed reporting playback state to backend:", err);
-    });
+function toAudioSourceRef(resolved: ResolvedAudio): AudioSourceRef {
+  return {
+    trackId: resolved.trackId,
+    qualityKey: resolved.qualityKey,
+    isTrial: resolved.isTrial,
+    trialStartMs: resolved.trialStartMs,
+    trialEndMs: resolved.trialEndMs,
+  };
+}
+
+function buildTrackMediaMeta(track: Track): TrackMediaMeta {
+  const artist = track.artists
+    .map((a) => a.name.trim())
+    .filter(Boolean)
+    .join(" / ");
+  const coverUrl = (track.coverUrl || track.album.coverUrl || "").trim();
+  return {
+    title: track.name,
+    artist: artist || null,
+    album: track.album.name.trim() || null,
+    coverUrl: coverUrl || null,
+    durationMs:
+      Number.isFinite(track.durationMs) && track.durationMs > 0
+        ? track.durationMs
+        : null,
+  };
 }
 
 function snapshotFromState(state: PlayerState): PlaybackSnapshot {
@@ -234,7 +250,6 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
     preloader.clear();
     shuffleDeck.reset();
     audioEngine.stop();
-    reportPlaybackStateSafe(false);
     usePlaybackProgressStore.getState().resetProgress(0, 0);
     useOverlayStore.getState().closeHero();
     set({
@@ -317,7 +332,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
       st.playMode === "loopOne" ||
       consecutiveErrorCount >= MAX_CONSECUTIVE_PLAYBACK_ERRORS
     ) {
-      set({ isPlaying: false, isLoadingTrack: false });
+      set({ isPlaying: false, isLoadingTrack: false, resolvedAudio: null });
       showToast(
         consecutiveErrorCount >= MAX_CONSECUTIVE_PLAYBACK_ERRORS
           ? `${message}（连续失败已暂停自动切歌）`
@@ -331,28 +346,44 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
     if (nextIdx >= 0 && nextIdx !== st.currentIndex) {
       void get().playIndex(nextIdx, true, consecutiveErrorCount);
     } else {
-      set({ isPlaying: false, isLoadingTrack: false });
+      set({ isPlaying: false, isLoadingTrack: false, resolvedAudio: null });
     }
   };
 
   const attemptSeamlessStreamRecovery = async (
     track: Track,
     resumeSec: number,
-    expectedNonce: number
+    expectedNonce: number,
+    shouldAutoPlay: boolean
   ): Promise<boolean> => {
     try {
-      const preferred = useSettingsStore.getState().settings.preferredQuality;
-      const resolved = await tauriApi.audioResolve(track, preferred);
+      const settings = useSettingsStore.getState().settings;
+      const resolved = await tauriApi.audioResolve(
+        track,
+        settings.preferredQuality
+      );
       if (requestNonce !== expectedNonce) return true;
 
+      if (resolved.isTrial && settings.skipTrialTracks) {
+        showToast(`已跳过 VIP 试听片段：${track.name}`);
+        const latest = get();
+        const next = resolveTargetIndex(latest, 1, false, false);
+        if (next >= 0 && next !== latest.currentIndex) {
+          void get().playIndex(next, shouldAutoPlay, 1);
+        } else {
+          set({ isLoadingTrack: false, isPlaying: false });
+        }
+        return true;
+      }
+
       resolvedAtMs = Date.now();
-      const refreshedUrl = getAudioProxyUrl(
-        resolved.trackId,
-        resolved.qualityKey,
-        resolvedAtMs
-      );
       set({ resolvedAudio: resolved, isLoadingTrack: false });
-      await audioEngine.load(refreshedUrl, true, resumeSec);
+      await audioEngine.load(
+        toAudioSourceRef(resolved),
+        shouldAutoPlay,
+        resumeSec,
+        buildTrackMediaMeta(track)
+      );
       return true;
     } catch (err) {
       console.warn("Seamless stream URL recovery failed:", err);
@@ -404,7 +435,6 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
       onStateChange: (playing) => {
         set({ isPlaying: playing });
         const st = get();
-        reportPlaybackStateSafe(playing, st.currentTrack?.name ?? null);
         if (playing) {
           historyTracker.resume();
         } else {
@@ -413,25 +443,46 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
           persistHibernateSnapshot();
         }
       },
-      onError: (message) => {
+      onError: (
+        message,
+        errorCode?: AudioErrorCode,
+        desiredPlaying?: boolean
+      ) => {
+        if (errorCode === "Cancelled" || errorCode === "Superseded") {
+          return;
+        }
+        if (errorCode === "DeviceLost" || errorCode === "DeviceUnavailable") {
+          // Rust releases the failed pipeline; clear resolvedAudio so manual play re-loads at saved progress
+          set({ isPlaying: false, isLoadingTrack: false, resolvedAudio: null });
+          showToast(message);
+          return;
+        }
+
         const st = get();
         const { currentTimeSec } = usePlaybackProgressStore.getState();
         const curNonce = requestNonce;
         const isStaleLink =
           resolvedAtMs > 0 &&
           Date.now() - resolvedAtMs > STREAM_STALE_THRESHOLD_MS;
+        const recoverableCode =
+          errorCode === "SourceExpired" ||
+          errorCode === "CacheCorrupted" ||
+          errorCode === "NetworkTimeout";
 
         if (
           st.currentTrack &&
           st.resolvedAudio &&
           recoveredNonce !== curNonce &&
-          (currentTimeSec > 1 || isStaleLink)
+          (recoverableCode || currentTimeSec > 1 || isStaleLink)
         ) {
           recoveredNonce = curNonce;
+          const shouldAutoPlay =
+            desiredPlaying ?? (st.isPlaying || st.isLoadingTrack);
           void attemptSeamlessStreamRecovery(
             st.currentTrack,
             currentTimeSec,
-            curNonce
+            curNonce,
+            shouldAutoPlay
           ).then((ok) => {
             if (!ok && requestNonce === curNonce) {
               handlePlaybackErrorFallback(message);
@@ -458,6 +509,45 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
     stopAndClearActiveTrack,
   });
 
+  const handleMediaControlAction = (action: string) => {
+    switch (action) {
+      case "toggle":
+        void get().togglePlay();
+        break;
+      case "play":
+        if (!get().isPlaying) {
+          void get().togglePlay();
+        }
+        break;
+      case "pause":
+        if (get().isPlaying || get().isLoadingTrack) {
+          audioEngine.pause();
+          if (get().isLoadingTrack) {
+            set({ isLoadingTrack: false, isPlaying: false });
+          }
+        }
+        break;
+      case "stop":
+        requestNonce += 1;
+        preloader.clear();
+        audioEngine.stop();
+        usePlaybackProgressStore.getState().resetProgress(0, 0);
+        set({
+          isPlaying: false,
+          isLoadingTrack: false,
+          resolvedAudio: null,
+        });
+        persistHibernateSnapshot();
+        break;
+      case "next":
+        void get().playNext(false);
+        break;
+      case "previous":
+        void get().playPrev();
+        break;
+    }
+  };
+
   return {
     queue: [],
     queueKeys: [],
@@ -477,20 +567,14 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
     dismissToast: () => useToastStore.getState().dismissToast(),
 
     bindMediaControlListener: () =>
-      bindTauriMediaControlListener(() => {
-        const st = get();
-        return {
-          onToggle: () => {
-            void st.togglePlay();
-          },
-          onNext: () => {
-            void st.playNext(false);
-          },
-          onPrevious: () => {
-            void st.playPrev();
-          },
-        };
-      }),
+      bindTauriMediaControlListener(() => ({
+        onToggle: () => handleMediaControlAction("toggle"),
+        onPlay: () => handleMediaControlAction("play"),
+        onPause: () => handleMediaControlAction("pause"),
+        onStop: () => handleMediaControlAction("stop"),
+        onNext: () => handleMediaControlAction("next"),
+        onPrevious: () => handleMediaControlAction("previous"),
+      })),
 
     initPlayer: () => {
       registerAudioCallbacks();
@@ -504,19 +588,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
         shuffleDeck,
         applyState: (patch) => set(patch),
         setLyrics: (lyrics) => set({ lyrics }),
-        onPendingAction: (action) => {
-          switch (action) {
-            case "toggle":
-              void get().togglePlay();
-              break;
-            case "next":
-              void get().playNext(false);
-              break;
-            case "previous":
-              void get().playPrev();
-              break;
-          }
-        },
+        onPendingAction: handleMediaControlAction,
       });
 
       return initPlayerPromise;
@@ -634,7 +706,9 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
       historyTracker.resetForTrack(safeStartSec);
       const fadeOutPromise = audioEngine.fadeOutAndStop();
       const myNonce = ++requestNonce;
-      preloader.clear();
+      const preferredQuality =
+        useSettingsStore.getState().settings.preferredQuality;
+      preloader.clearUnlessMatching(track.id, preferredQuality);
       resolvedAtMs = 0;
 
       usePlaybackProgressStore
@@ -687,18 +761,19 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
         }
 
         resolvedAtMs = Date.now();
-        const proxyUrl = getAudioProxyUrl(resolved.trackId, resolved.qualityKey);
         set({ resolvedAudio: resolved, isLoadingTrack: false });
 
         await audioEngine.load(
-          proxyUrl,
+          toAudioSourceRef(resolved),
           autoPlay,
-          safeStartSec > 0 ? safeStartSec : undefined
+          safeStartSec > 0 ? safeStartSec : undefined,
+          buildTrackMediaMeta(track)
         );
 
         const post = get();
         if (
           post.isFmMode &&
+          post.playMode !== "loopOne" &&
           post.currentIndex >= 0 &&
           post.queue.length - 1 - post.currentIndex < FM_MIN_UPCOMING_COUNT
         ) {
@@ -760,7 +835,8 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
           const ok = await attemptSeamlessStreamRecovery(
             state.currentTrack,
             latestTimeSec,
-            myNonce
+            myNonce,
+            true
           );
           if (ok || requestNonce !== myNonce) return;
         }
@@ -794,19 +870,8 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
         fromAutoEnd &&
         latest.resolvedAudio
       ) {
-        requestNonce += 1;
-        consecutiveErrorCount = 0;
-        historyTracker.resetForTrack(0);
-        usePlaybackProgressStore.getState().setProgress({
-          currentTimeSec: 0,
-          activeLyricIndex: findActiveLyricIndex(latest.lyrics, 0),
-        });
-        audioEngine.seek(0);
-        try {
-          await audioEngine.play();
-        } catch (err) {
-          showToast(getErrorMessage(err, "重新播放失败"));
-        }
+        // Native Rust engine releases the playback instance on Ended; reload cleanly from 0
+        await get().playIndex(nextIdx, true, 0, 0);
         return;
       }
 
@@ -838,7 +903,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
         ? Math.max(0, Math.min(seconds, maxSec))
         : 0;
       historyTracker.syncCursor(clamped);
-      audioEngine.seek(clamped);
+      void audioEngine.seek(clamped).catch(() => {});
       const activeLyricIndex = findActiveLyricIndex(st.lyrics, clamped * 1000);
       usePlaybackProgressStore
         .getState()

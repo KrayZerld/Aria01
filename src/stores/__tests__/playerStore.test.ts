@@ -1,19 +1,33 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { AudioEngineCallbacks } from "@/services/audioEngine";
-import type { ResolvedAudio, Track } from "@/types/music";
+import type {
+  AudioSourceRef,
+  ResolvedAudio,
+  Track,
+  TrackMediaMeta,
+} from "@/types/music";
 
 const hoisted = vi.hoisted(() => {
   let capturedCallbacks: AudioEngineCallbacks | null = null;
   const mockListen = vi.fn();
   const mockAudioEngine = {
     load: vi
-      .fn<(...args: [string, boolean, number?]) => Promise<void>>()
+      .fn<
+        (
+          ...args: [
+            AudioSourceRef,
+            boolean,
+            number?,
+            (TrackMediaMeta | string)?,
+          ]
+        ) => Promise<void>
+      >()
       .mockResolvedValue(undefined),
     play: vi.fn<() => Promise<void>>().mockResolvedValue(undefined),
     pause: vi.fn(),
     stop: vi.fn(),
     fadeOutAndStop: vi.fn<() => Promise<void>>().mockResolvedValue(undefined),
-    seek: vi.fn(),
+    seek: vi.fn<(sec: number) => Promise<void>>().mockResolvedValue(undefined),
     setVolume: vi.fn(),
     setMuted: vi.fn(),
     setEqPreset: vi.fn(),
@@ -21,6 +35,8 @@ const hoisted = vi.hoisted(() => {
     setLoudnessNormalization: vi.fn(),
     preload: vi.fn(),
     clearPreload: vi.fn(),
+    syncSnapshot: vi.fn().mockResolvedValue(null),
+    adoptSnapshot: vi.fn(),
     getCurrentTime: vi.fn(() => 0),
     getDuration: vi.fn(() => 0),
     setCallbacks: vi.fn((cbs: AudioEngineCallbacks) => {
@@ -37,7 +53,6 @@ const hoisted = vi.hoisted(() => {
     neteaseFmTrash: vi.fn().mockResolvedValue(undefined),
     localHistoryRecord: vi.fn(async (track: Track) => [track]),
     audioResolve: vi.fn(),
-    playbackReportState: vi.fn().mockResolvedValue(undefined),
     sessionSaveHibernate: vi.fn().mockResolvedValue(undefined),
     sessionConsumeWakeup: vi
       .fn()
@@ -62,10 +77,6 @@ vi.mock("@/services/audioEngine", () => ({
 
 vi.mock("@/services/tauriApi", () => ({
   tauriApi: hoisted.mockTauriApi,
-  getAudioProxyUrl: (id: number, key: string, bust?: number) =>
-    bust !== undefined
-      ? `http://aria.localhost/audio/${id}/${key}?r=${bust}`
-      : `http://aria.localhost/audio/${id}/${key}`,
   getCoverProxyUrl: (url: string, size?: number) =>
     url ? `http://aria.localhost/cover?url=${encodeURIComponent(url)}&size=${size ?? 0}` : "",
   getErrorMessage: (err: unknown) => (err instanceof Error ? err.message : String(err)),
@@ -83,6 +94,16 @@ import {
   usePlayerStore,
 } from "@/stores/usePlayerStore";
 import { useToastStore } from "@/stores/useToastStore";
+
+function makeMeta(id: number): TrackMediaMeta {
+  return {
+    title: `Song ${id}`,
+    artist: "Artist",
+    album: "Album",
+    coverUrl: null,
+    durationMs: 200_000,
+  };
+}
 
 function makeTrack(id: number): Track {
   return {
@@ -351,7 +372,18 @@ describe("usePlayerStore resilience & lifecycle", () => {
     });
     await usePlayerStore.getState().playNext(true);
     expect(api.neteasePersonalFm).not.toHaveBeenCalled();
-    expect(hoisted.mockAudioEngine.seek).toHaveBeenCalledWith(0);
+    expect(hoisted.mockAudioEngine.load).toHaveBeenCalledWith(
+      {
+        trackId: 1,
+        qualityKey: "lossless_flac",
+        isTrial: false,
+        trialStartMs: null,
+        trialEndMs: null,
+      },
+      true,
+      undefined,
+      makeMeta(1)
+    );
     expect(usePlayerStore.getState().currentTrack?.id).toBe(1);
     await usePlayerStore.getState().playNext(false);
     expect(usePlayerStore.getState().currentTrack?.id).toBe(2);
@@ -519,9 +551,16 @@ describe("usePlayerStore resilience & lifecycle", () => {
 
     expect(hoisted.mockTauriApi.audioResolve).toHaveBeenCalledTimes(1);
     expect(hoisted.mockAudioEngine.load).toHaveBeenCalledWith(
-      expect.stringContaining("http://aria.localhost/audio/10/lossless_flac?r="),
+      {
+        trackId: 10,
+        qualityKey: "lossless_flac",
+        isTrial: false,
+        trialStartMs: null,
+        trialEndMs: null,
+      },
       true,
-      42.5
+      42.5,
+      makeMeta(10)
     );
     expect(usePlayerStore.getState().currentTrack?.id).toBe(10);
   });
@@ -753,9 +792,16 @@ describe("usePlayerStore resilience & lifecycle", () => {
     // Resuming playback after hibernate wakeup must start at 84.5s instead of resetting to 0
     await usePlayerStore.getState().togglePlay();
     expect(hoisted.mockAudioEngine.load).toHaveBeenCalledWith(
-      "http://aria.localhost/audio/12/lossless_flac",
+      {
+        trackId: 12,
+        qualityKey: "lossless_flac",
+        isTrial: false,
+        trialStartMs: null,
+        trialEndMs: null,
+      },
       true,
-      84.5
+      84.5,
+      makeMeta(12)
     );
   });
 
@@ -791,30 +837,182 @@ describe("usePlayerStore resilience & lifecycle", () => {
 
     expect(usePlayerStore.getState().currentTrack?.id).toBe(22);
     expect(hoisted.mockAudioEngine.load).toHaveBeenCalledWith(
-      "http://aria.localhost/audio/22/lossless_flac",
+      {
+        trackId: 22,
+        qualityKey: "lossless_flac",
+        isTrial: false,
+        trialStartMs: null,
+        trialEndMs: null,
+      },
       true,
-      undefined
+      undefined,
+      makeMeta(22)
     );
   });
 
-  it("reports playback state transitions and active track name to Rust backend", async () => {
+  it("hot-adopts running native Rust playback across WebView hibernation without interrupting audio", async () => {
+    const t1 = makeTrack(21);
+    const t2 = makeTrack(22);
+    const resolved22 = makeResolved(22);
+    hoisted.mockAudioEngine.syncSnapshot.mockResolvedValueOnce({
+      requestId: 15,
+      generation: 5,
+      epoch: 1,
+      eventSeq: 88,
+      trackId: 22,
+      state: "Playing",
+      desiredPlaying: true,
+      currentSec: 61.5,
+      durationSec: 200,
+      seekable: true,
+      volume: 0.78,
+      muted: false,
+      waveformEnabled: false,
+      trackFadeEnabled: true,
+      eqPreset: "flat",
+      loudnessNormalization: false,
+    });
+    hoisted.mockTauriApi.sessionLoad.mockResolvedValueOnce({
+      queue: [t1, t2],
+      currentIndex: 1,
+      volume: 0.78,
+      muted: false,
+      playMode: "sequence",
+      showLyrics: true,
+    });
+    hoisted.mockTauriApi.sessionConsumeWakeup.mockResolvedValueOnce({
+      hibernateSnapshot: {
+        currentTimeSec: 10,
+        isFmMode: false,
+        heroOpen: true,
+        queueOpen: false,
+        navHistory: [{ page: "library" }],
+        navIndex: 0,
+      },
+      pendingMediaAction: null,
+      cachedProfile: null,
+      activeResolvedAudio: resolved22,
+    });
+
     await usePlayerStore.getState().initPlayer();
+
+    const st = usePlayerStore.getState();
+    expect(st.currentTrack?.id).toBe(22);
+    expect(st.isPlaying).toBe(true);
+    expect(st.resolvedAudio).toEqual(resolved22);
+    expect(usePlaybackProgressStore.getState().currentTimeSec).toBeCloseTo(61.5);
+    expect(hoisted.mockTauriApi.audioResolve).not.toHaveBeenCalled();
+    expect(hoisted.mockAudioEngine.load).not.toHaveBeenCalled();
+    expect(hoisted.mockAudioEngine.stop).not.toHaveBeenCalled();
+  });
+
+  it("prefers post-flush wakeup audioSnapshot when background coordinator advances track mid-wakeup", async () => {
+    const t1 = makeTrack(21);
+    const t2 = makeTrack(22);
+    const resolved22 = makeResolved(22);
+    // Initial syncSnapshot saw track 21 Draining right before background advanced to 22
+    hoisted.mockAudioEngine.syncSnapshot.mockResolvedValueOnce({
+      requestId: 15,
+      generation: 5,
+      epoch: 1,
+      eventSeq: 88,
+      trackId: 21,
+      state: "Draining",
+      desiredPlaying: true,
+      currentSec: 199.4,
+      durationSec: 200,
+      seekable: true,
+      volume: 0.78,
+      muted: false,
+      waveformEnabled: false,
+      trackFadeEnabled: true,
+      eqPreset: "flat",
+      loudnessNormalization: false,
+    });
+    const postFlushSnap = {
+      requestId: 16,
+      generation: 6,
+      epoch: 1,
+      eventSeq: 3,
+      trackId: 22,
+      state: "Playing" as const,
+      desiredPlaying: true,
+      currentSec: 0.4,
+      durationSec: 200,
+      seekable: true,
+      volume: 0.78,
+      muted: false,
+      waveformEnabled: false,
+      trackFadeEnabled: true,
+      eqPreset: "flat" as const,
+      loudnessNormalization: false,
+    };
+    hoisted.mockTauriApi.sessionConsumeWakeup.mockResolvedValueOnce({
+      hibernateSnapshot: null,
+      pendingMediaAction: null,
+      cachedProfile: null,
+      activeResolvedAudio: resolved22,
+      audioSnapshot: postFlushSnap,
+    });
+    hoisted.mockTauriApi.sessionLoad.mockResolvedValueOnce({
+      queue: [t1, t2],
+      currentIndex: 1,
+      volume: 0.78,
+      muted: false,
+      playMode: "sequence",
+      showLyrics: true,
+    });
+
+    await usePlayerStore.getState().initPlayer();
+
+    const st = usePlayerStore.getState();
+    expect(st.currentTrack?.id).toBe(22);
+    expect(st.isPlaying).toBe(true);
+    expect(st.resolvedAudio).toEqual(resolved22);
+    expect(hoisted.mockAudioEngine.adoptSnapshot).toHaveBeenCalledWith(
+      postFlushSnap
+    );
+    expect(usePlaybackProgressStore.getState().currentTimeSec).toBeCloseTo(0.4);
+  });
+
+  it("saves hibernate snapshot on pause and does not skip tracks on DeviceLost errors", async () => {
+    hoisted.mockTauriApi.audioResolve.mockImplementation(async (t: Track) =>
+      makeResolved(t.id)
+    );
+    await usePlayerStore.getState().initPlayer();
+    await usePlayerStore
+      .getState()
+      .playTrackFromList([makeTrack(7), makeTrack(8)], 0);
+
     const callbacks = hoisted.getCallbacks();
     expect(callbacks).not.toBeNull();
 
-    usePlayerStore.setState({ currentTrack: makeTrack(7) });
     callbacks!.onStateChange(true);
-    expect(hoisted.mockTauriApi.playbackReportState).toHaveBeenCalledWith(
-      true,
-      "Song 7"
-    );
-
     callbacks!.onStateChange(false);
-    expect(hoisted.mockTauriApi.playbackReportState).toHaveBeenCalledWith(
-      false,
-      null
-    );
     expect(hoisted.mockTauriApi.sessionSaveHibernate).toHaveBeenCalled();
+
+    // DeviceLost must pause, clear resolvedAudio without advancing queue, and allow manual resume at saved progress
+    usePlaybackProgressStore.getState().setProgress({ currentTimeSec: 52.5 });
+    hoisted.mockAudioEngine.load.mockClear();
+    callbacks!.onError("音频输出设备已断开", "DeviceLost", true);
+    expect(usePlayerStore.getState().currentTrack?.id).toBe(7);
+    expect(usePlayerStore.getState().isPlaying).toBe(false);
+    expect(usePlayerStore.getState().resolvedAudio).toBeNull();
+    expect(hoisted.mockAudioEngine.load).not.toHaveBeenCalled();
+
+    await usePlayerStore.getState().togglePlay();
+    expect(hoisted.mockAudioEngine.load).toHaveBeenCalledWith(
+      {
+        trackId: 7,
+        qualityKey: "lossless_flac",
+        isTrial: false,
+        trialStartMs: null,
+        trialEndMs: null,
+      },
+      true,
+      52.5,
+      makeMeta(7)
+    );
   });
 
   it("shares in-flight initPlayer() Promise under StrictMode so appMainReady never races ahead", async () => {
@@ -832,6 +1030,8 @@ describe("usePlayerStore resilience & lifecycle", () => {
       secondFinished = true;
     });
 
+    await Promise.resolve();
+    await Promise.resolve();
     await Promise.resolve();
     await Promise.resolve();
     // Second StrictMode caller must still be awaiting the in-flight init, not resolving early
@@ -881,9 +1081,16 @@ describe("usePlayerStore resilience & lifecycle", () => {
 
     expect(hoisted.mockTauriApi.audioResolve).toHaveBeenCalledTimes(1);
     expect(hoisted.mockAudioEngine.load).toHaveBeenCalledWith(
-      "http://aria.localhost/audio/401/lossless_flac",
+      {
+        trackId: 401,
+        qualityKey: "lossless_flac",
+        isTrial: false,
+        trialStartMs: null,
+        trialEndMs: null,
+      },
       true,
-      undefined
+      undefined,
+      makeMeta(401)
     );
     expect(usePlaybackProgressStore.getState().currentTimeSec).toBe(0);
   });
@@ -914,12 +1121,12 @@ describe("usePlayerStore resilience & lifecycle", () => {
     await new Promise((r) => setTimeout(r, 0));
 
     expect(hoisted.mockAudioEngine.preload).toHaveBeenCalledTimes(1);
-    const preloadedUrl = hoisted.mockAudioEngine.preload.mock.calls[0][0] as string;
+    const preloadedSource = hoisted.mockAudioEngine.preload.mock.calls[0][0] as AudioSourceRef;
 
     // Advancing must play the EXACT track that was preloaded
     await usePlayerStore.getState().playNext(true);
     const secondId = usePlayerStore.getState().currentTrack?.id;
-    expect(preloadedUrl).toContain(`/audio/${secondId}/`);
+    expect(preloadedSource.trackId).toBe(secondId);
 
     // Backtracking with playPrev (at <4s) must return to the first track (id=1)
     usePlaybackProgressStore.getState().setProgress({ currentTimeSec: 1 });
@@ -953,6 +1160,7 @@ describe("usePlayerStore resilience & lifecycle", () => {
     await new Promise((r) => setTimeout(r, 0));
     expect(hoisted.mockTauriApi.localHistoryRecord).toHaveBeenCalledTimes(1);
 
+    cbs.onStateChange(true);
     for (let s = 1; s <= 31; s++) {
       cbs.onTimeUpdate(s, 200);
     }

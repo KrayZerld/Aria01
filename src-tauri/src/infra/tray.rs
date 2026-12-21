@@ -6,9 +6,8 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent}
 use tauri::{App, AppHandle, Manager};
 
 use crate::commands::AppState;
-use crate::infra::hibernate::{
-    cancel_idle_hibernate, dispatch_tray_media_action, ensure_main_window, evaluate_idle_hibernate,
-};
+use crate::infra::audio::background::handle_media_action;
+use crate::infra::hibernate::{cancel_idle_hibernate, ensure_main_window, evaluate_idle_hibernate};
 use crate::shell::taskbar_theme::{is_light_taskbar, watch_taskbar_theme, TaskbarThemeWatcher};
 
 const TRAY_ID: &str = "aria01-tray";
@@ -115,9 +114,9 @@ pub fn setup_tray(app: &App) -> Result<TaskbarThemeWatcher, Box<dyn std::error::
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id.as_ref() {
             MENU_SHOW => show_and_focus_main_window(app),
-            MENU_TOGGLE => dispatch_tray_media_action(app, "toggle"),
-            MENU_PREV => dispatch_tray_media_action(app, "previous"),
-            MENU_NEXT => dispatch_tray_media_action(app, "next"),
+            MENU_TOGGLE => handle_media_action(app, "toggle"),
+            MENU_PREV => handle_media_action(app, "previous"),
+            MENU_NEXT => handle_media_action(app, "next"),
             MENU_QUIT => {
                 cancel_idle_hibernate(app);
                 if let Some(state) = app.try_state::<AppState>() {

@@ -18,8 +18,6 @@ vi.mock("@/services/tauriApi", () => ({
   tauriApi: hoisted.mockTauriApi,
   getErrorMessage: (err: unknown) =>
     err instanceof Error ? err.message : String(err),
-  getAudioProxyUrl: (id: number, key: string) =>
-    `http://aria.localhost/audio/${id}/${key}`,
 }));
 
 vi.mock("@/services/audioEngine", () => ({

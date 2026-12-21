@@ -4,10 +4,13 @@ import type {
   AlbumSummary,
   AppSettings,
   ArtistDetail,
+  AudioCommandResult,
+  AudioSourceRef,
   AuthImportResult,
   BackendErrorCode,
   BackendErrorPayload,
   CacheStats,
+  EqPreset,
   HibernateSnapshot,
   LyricLine,
   PlaybackSnapshot,
@@ -17,6 +20,7 @@ import type {
   ResolvedAudio,
   SearchResult,
   Track,
+  TrackMediaMeta,
   UserProfile,
   WakeupPayload,
   WebLoginCheckResult,
@@ -120,15 +124,6 @@ export function getCoverProxyUrl(rawUrl: string, size?: number): string {
   return `${getAriaOrigin()}/cover?url=${encodeURIComponent(target)}`;
 }
 
-export function getAudioProxyUrl(
-  trackId: number,
-  qualityKey: string,
-  cacheBust?: number
-): string {
-  const base = `${getAriaOrigin()}/audio/${trackId}/${encodeURIComponent(qualityKey)}`;
-  return cacheBust !== undefined ? `${base}?r=${cacheBust}` : base;
-}
-
 export const tauriApi = {
   // Auth
   authGetAccount: () => invokeTyped<UserProfile | null>("auth_get_account"),
@@ -184,6 +179,58 @@ export const tauriApi = {
   // Audio, Cache, Settings, Session & Hibernate Lifecycle
   audioResolve: (track: Track, quality?: QualityLevel) =>
     invokeTyped<ResolvedAudio>("audio_resolve", { track, quality }),
+  audioLoad: (
+    requestId: number,
+    source: AudioSourceRef,
+    autoPlay: boolean,
+    startMs: number,
+    trackName?: string | null,
+    trackMeta?: TrackMediaMeta | null
+  ) =>
+    invokeTyped<AudioCommandResult>("audio_load", {
+      requestId,
+      source,
+      trackName: trackName ?? trackMeta?.title ?? null,
+      trackMeta: trackMeta ?? null,
+      autoPlay,
+      startMs,
+    }),
+  audioPlay: (expectedGeneration: number) =>
+    invokeTyped<AudioCommandResult>("audio_play", { expectedGeneration }),
+  audioPause: (expectedGeneration: number) =>
+    invokeTyped<AudioCommandResult>("audio_pause", { expectedGeneration }),
+  audioStop: (expectedGeneration: number) =>
+    invokeTyped<AudioCommandResult>("audio_stop", { expectedGeneration }),
+  audioFadeOutAndStop: (expectedGeneration: number, durationMs: number) =>
+    invokeTyped<AudioCommandResult>("audio_fade_out_and_stop", {
+      expectedGeneration,
+      durationMs,
+    }),
+  audioSeek: (expectedGeneration: number, positionMs: number) =>
+    invokeTyped<AudioCommandResult>("audio_seek", {
+      expectedGeneration,
+      positionMs,
+    }),
+  audioSetVolume: (volume: number) =>
+    invokeTyped<AudioCommandResult>("audio_set_volume", { volume }),
+  audioSetMuted: (muted: boolean) =>
+    invokeTyped<AudioCommandResult>("audio_set_muted", { muted }),
+  audioSetTrackFade: (enabled: boolean) =>
+    invokeTyped<AudioCommandResult>("audio_set_track_fade", { enabled }),
+  audioSetEqPreset: (preset: EqPreset) =>
+    invokeTyped<AudioCommandResult>("audio_set_eq_preset", { preset }),
+  audioSetLoudnessNormalization: (enabled: boolean) =>
+    invokeTyped<AudioCommandResult>("audio_set_loudness_normalization", {
+      enabled,
+    }),
+  audioSetWaveformEnabled: (enabled: boolean) =>
+    invokeTyped<AudioCommandResult>("audio_set_waveform_enabled", { enabled }),
+  audioPreload: (source: AudioSourceRef) =>
+    invokeTyped<AudioCommandResult>("audio_preload", { source }),
+  audioClearPreload: () =>
+    invokeTyped<AudioCommandResult>("audio_clear_preload"),
+  audioGetSnapshot: () =>
+    invokeTyped<AudioCommandResult>("audio_get_snapshot"),
   cacheGetStats: () => invokeTyped<CacheStats>("cache_get_stats"),
   cacheClear: (target: "all" | "covers" | "audio") =>
     invokeTyped<CacheStats>("cache_clear", { target }),
@@ -193,11 +240,6 @@ export const tauriApi = {
   sessionLoad: () => invokeTyped<PlaybackSnapshot>("session_load"),
   sessionSave: (snapshot: PlaybackSnapshot) =>
     invokeTyped<void>("session_save", { snapshot }),
-  playbackReportState: (playing: boolean, trackName?: string | null) =>
-    invokeTyped<void>("playback_report_state", {
-      playing,
-      trackName: trackName ?? null,
-    }),
   sessionSaveHibernate: (snapshot: HibernateSnapshot) =>
     invokeTyped<void>("session_save_hibernate", { snapshot }),
   sessionConsumeWakeup: () =>

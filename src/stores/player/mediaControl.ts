@@ -2,6 +2,9 @@ import { listen } from "@tauri-apps/api/event";
 
 export interface MediaControlHandlers {
   onToggle: () => void;
+  onPlay?: () => void;
+  onPause?: () => void;
+  onStop?: () => void;
   onNext: () => void;
   onPrevious: () => void;
 }
@@ -30,6 +33,15 @@ export function bindTauriMediaControlListener(
       switch (action) {
         case "toggle":
           handlers.onToggle();
+          break;
+        case "play":
+          (handlers.onPlay ?? handlers.onToggle)();
+          break;
+        case "pause":
+          (handlers.onPause ?? handlers.onToggle)();
+          break;
+        case "stop":
+          (handlers.onStop ?? handlers.onPause ?? handlers.onToggle)();
           break;
         case "next":
           handlers.onNext();

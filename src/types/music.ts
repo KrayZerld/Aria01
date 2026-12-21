@@ -143,6 +143,99 @@ export interface ResolvedAudio {
   sourceName: string;
 }
 
+export type AudioErrorCode =
+  | "SourceExpired"
+  | "SourceUnavailable"
+  | "NetworkTimeout"
+  | "InvalidRange"
+  | "CacheCorrupted"
+  | "UnsupportedFormat"
+  | "DecodeFailed"
+  | "DeviceUnavailable"
+  | "DeviceLost"
+  | "SeekUnsupported"
+  | "Cancelled"
+  | "Superseded";
+
+export type AudioPlaybackState =
+  | "Idle"
+  | "Loading"
+  | "Buffering"
+  | "Playing"
+  | "Paused"
+  | "Seeking"
+  | "Draining"
+  | "Ended"
+  | "Stopping"
+  | "Error";
+
+export interface AudioSourceRef {
+  trackId: number;
+  qualityKey: string;
+  isTrial: boolean;
+  trialStartMs: number | null;
+  trialEndMs: number | null;
+}
+
+export interface TrackMediaMeta {
+  title: string;
+  artist: string | null;
+  album: string | null;
+  coverUrl: string | null;
+  durationMs: number | null;
+}
+
+export interface AudioProgressEvent {
+  requestId: number;
+  generation: number;
+  epoch: number;
+  eventSeq: number;
+  currentSec: number;
+  durationSec: number | null;
+}
+
+export interface AudioStateEvent {
+  requestId: number;
+  generation: number;
+  epoch: number;
+  eventSeq: number;
+  state: AudioPlaybackState;
+  errorCode: AudioErrorCode | null;
+  message: string | null;
+}
+
+export interface AudioSnapshot {
+  requestId: number;
+  generation: number;
+  epoch: number;
+  eventSeq: number;
+  trackId: number | null;
+  state: AudioPlaybackState;
+  desiredPlaying: boolean;
+  currentSec: number;
+  durationSec: number | null;
+  seekable: boolean;
+  volume: number;
+  muted: boolean;
+  waveformEnabled: boolean;
+  trackFadeEnabled: boolean;
+  eqPreset: EqPreset;
+  loudnessNormalization: boolean;
+}
+
+export interface AudioWaveformEvent {
+  active: boolean;
+  peak: number;
+  rms: number;
+  samples: number[];
+}
+
+export interface AudioCommandResult {
+  snapshot: AudioSnapshot | null;
+  errorCode: AudioErrorCode | null;
+  message: string | null;
+}
+
 export interface CacheStats {
   coverBytes: number;
   coverCount: number;
@@ -189,6 +282,8 @@ export interface WakeupPayload {
   hibernateSnapshot: HibernateSnapshot | null;
   pendingMediaAction: string | null;
   cachedProfile: UserProfile | null;
+  activeResolvedAudio?: ResolvedAudio | null;
+  audioSnapshot?: AudioSnapshot | null;
 }
 
 export type NavRoute =

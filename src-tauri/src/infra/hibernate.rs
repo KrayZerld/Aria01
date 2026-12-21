@@ -7,7 +7,8 @@ use tauri::{AppHandle, Emitter, Manager, WebviewWindowBuilder};
 use tracing::{info, warn};
 
 use crate::commands::{AppState, WEB_LOGIN_WINDOW_LABEL};
-use crate::netease::models::UserProfile;
+use crate::infra::audio::types::AudioPlaybackState;
+use crate::netease::models::{ResolvedAudio, UserProfile};
 
 pub const MAIN_WINDOW_LABEL: &str = "main";
 pub const HIBERNATE_IDLE_DELAY_SECS: u64 = 60;
@@ -35,6 +36,8 @@ pub struct HibernateSnapshot {
 pub struct WakeupPayload {
     pub hibernate_snapshot: Option<HibernateSnapshot>,
     pub pending_media_action: Option<String>,
+    pub active_resolved_audio: Option<ResolvedAudio>,
+    pub audio_snapshot: Option<crate::infra::audio::types::AudioSnapshot>,
     pub cached_profile: Option<UserProfile>,
 }
 
@@ -53,6 +56,7 @@ struct MainReadyState {
 
 #[derive(Clone)]
 pub struct HibernateController {
+    busy_transition: Arc<AtomicBool>,
     is_playing: Arc<AtomicBool>,
     generation: Arc<AtomicU64>,
     snapshot: Arc<Mutex<Option<HibernateSnapshot>>>,
@@ -73,6 +77,7 @@ impl Default for HibernateController {
 impl HibernateController {
     pub fn new() -> Self {
         Self {
+            busy_transition: Arc::default(),
             is_playing: Arc::new(AtomicBool::new(false)),
             generation: Arc::new(AtomicU64::new(0)),
             snapshot: Arc::new(Mutex::new(None)),
@@ -88,6 +93,42 @@ impl HibernateController {
         }
     }
 
+    pub fn sync_audio_state(&self, state: AudioPlaybackState) {
+        use AudioPlaybackState::*;
+        self.set_playing(matches!(state, Playing | Draining));
+        self.busy_transition.store(
+            matches!(state, Loading | Buffering | Seeking | Stopping),
+            Ordering::SeqCst,
+        );
+    }
+
+    fn can_destroy(&self) -> bool {
+        !self.busy_transition.load(Ordering::SeqCst)
+            && !self.is_creating_main.load(Ordering::Acquire)
+    }
+
+    fn begin_hibernation(&self) {
+        self.mark_hibernated(true);
+        self.mark_main_ready(false);
+        self.mark_reveal_on_ready(false);
+    }
+
+    pub fn is_fm_mode(&self) -> bool {
+        self.snapshot
+            .lock()
+            .ok()
+            .is_some_and(|s| s.as_ref().is_some_and(|s| s.is_fm_mode))
+    }
+
+    pub fn update_snapshot_time(&self, current_time_sec: f64) {
+        if let Ok(mut guard) = self.snapshot.lock() {
+            if let Some(snapshot) = guard.as_mut() {
+                snapshot.current_time_sec = current_time_sec;
+            }
+        }
+    }
+
+    #[cfg(test)]
     pub fn is_playing(&self) -> bool {
         self.is_playing.load(Ordering::SeqCst)
     }
@@ -185,6 +226,8 @@ impl HibernateController {
         WakeupPayload {
             hibernate_snapshot,
             pending_media_action,
+            active_resolved_audio: None,
+            audio_snapshot: None,
             cached_profile,
         }
     }
@@ -237,9 +280,6 @@ fn should_hibernate_now(app: &AppHandle, state: &AppState) -> bool {
     if !state.state_store.get_settings().minimize_to_tray {
         return false;
     }
-    if state.hibernate.is_playing() {
-        return false;
-    }
     if app.get_webview_window(WEB_LOGIN_WINDOW_LABEL).is_some() {
         return false;
     }
@@ -264,52 +304,51 @@ pub fn evaluate_idle_hibernate(app: &AppHandle) {
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(Duration::from_secs(HIBERNATE_IDLE_DELAY_SECS)).await;
 
-        let Some(state) = app_handle.try_state::<AppState>() else {
-            return;
-        };
-        if state.hibernate.current_generation() != expected_gen {
-            return;
-        }
-        if !should_hibernate_now(&app_handle, &state) {
-            return;
-        }
-
-        // Perform final verification and window destruction on the main event-loop thread
-        // so it strictly serializes against tray clicks and window show/hide actions.
-        let app_for_main = app_handle.clone();
-        if let Err(err) = app_handle.run_on_main_thread(move || {
-            let Some(state) = app_for_main.try_state::<AppState>() else {
-                return;
-            };
-            if state.hibernate.current_generation() != expected_gen {
-                return;
-            }
-            if !should_hibernate_now(&app_for_main, &state) {
-                return;
-            }
-            let Some(window) = app_for_main.get_webview_window(MAIN_WINDOW_LABEL) else {
-                return;
-            };
-
-            crate::persist_window_and_cache_async(&window);
-            let was_ready = state.hibernate.is_main_ready();
-            state.hibernate.mark_hibernated(true);
-            state.hibernate.mark_main_ready(false);
-            state.hibernate.mark_reveal_on_ready(false);
-            state.hibernate.set_playing(false);
-
-            match window.destroy() {
-                Ok(()) => {
-                    info!("Main WebView destroyed after idle grace period to release memory");
+        // Keep the original hidden deadline across brief seeks and buffering.
+        loop {
+            let (retry, wait) = tokio::sync::oneshot::channel();
+            // Perform final verification and window destruction on the main event-loop thread
+            // so it strictly serializes against tray clicks and window show/hide actions.
+            let app_for_main = app_handle.clone();
+            if let Err(err) = app_handle.run_on_main_thread(move || {
+                let Some(state) = app_for_main.try_state::<AppState>() else {
+                    return;
+                };
+                if state.hibernate.current_generation() != expected_gen {
+                    return;
                 }
-                Err(err) => {
-                    warn!("Failed destroying idle main WebView: {err}");
-                    state.hibernate.mark_hibernated(false);
-                    state.hibernate.mark_main_ready(was_ready);
+                if !should_hibernate_now(&app_for_main, &state) {
+                    return;
                 }
+                let Some(window) = app_for_main.get_webview_window(MAIN_WINDOW_LABEL) else {
+                    return;
+                };
+
+                if !state.hibernate.can_destroy() || !state.audio.disable_waveform() {
+                    let _ = retry.send(());
+                    return;
+                }
+                crate::persist_window_and_cache_async(&window);
+                let was_ready = state.hibernate.is_main_ready();
+                state.hibernate.begin_hibernation();
+
+                match window.destroy() {
+                    Ok(()) => {
+                        info!("Main WebView destroyed after idle grace period to release memory");
+                    }
+                    Err(err) => {
+                        warn!("Failed destroying idle main WebView: {err}");
+                        state.hibernate.mark_hibernated(false);
+                        state.hibernate.mark_main_ready(was_ready);
+                    }
+                }
+            }) {
+                warn!("Failed scheduling main-thread WebView hibernation: {err}");
             }
-        }) {
-            warn!("Failed scheduling main-thread WebView hibernation: {err}");
+            if wait.await.is_err() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
         }
     });
 }
@@ -383,7 +422,6 @@ fn ensure_main_window_on_main_thread(app: &AppHandle, reveal: bool) {
 
     state.hibernate.bump_generation();
     state.hibernate.mark_main_ready(false);
-    state.hibernate.set_playing(false);
 
     let builder = match WebviewWindowBuilder::from_config(app, &window_config) {
         Ok(b) => b.visible(false),
@@ -454,7 +492,7 @@ pub fn handle_main_ready(app: &AppHandle) {
     };
 
     // Atomically mark main WebView ready and drain any tray media action queued before ready
-    // so dispatch_tray_media_action() can never slip an action in between check and flush.
+    // so handle_media_action() can never slip an action in between check and flush.
     if let Some(action) = state.hibernate.mark_main_ready_and_take_pending() {
         let _ = app.emit(
             "aria://media-control",
@@ -476,30 +514,28 @@ pub fn handle_main_ready(app: &AppHandle) {
     }
 }
 
-/// Dispatches a tray media action (`"toggle"`, `"previous"`, `"next"`).
-/// If the main WebView is hibernated or still initializing, queues the action and silently rebuilds in background.
-pub fn dispatch_tray_media_action(app: &AppHandle, action: &str) {
-    let Some(state) = app.try_state::<AppState>() else {
-        return;
-    };
-
-    let has_window = app.get_webview_window(MAIN_WINDOW_LABEL).is_some();
-    if state
-        .hibernate
-        .queue_media_action_if_not_ready(has_window, action)
-    {
-        let _ = app.emit(
-            "aria://media-control",
-            serde_json::json!({ "action": action }),
-        );
-    } else {
-        ensure_main_window(app, false);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hibernation_preserves_playback_and_defers_transitions() {
+        use AudioPlaybackState::*;
+        let ctrl = HibernateController::new();
+        for state in [Loading, Seeking, Stopping, Buffering] {
+            ctrl.sync_audio_state(state);
+            assert!(!ctrl.can_destroy());
+        }
+        for state in [Idle, Error, Ended, Paused, Draining, Playing] {
+            ctrl.sync_audio_state(state);
+            assert!(ctrl.can_destroy());
+        }
+        ctrl.begin_hibernation();
+        assert!(ctrl.is_hibernated());
+        assert!(ctrl.is_playing());
+        let _creating = ctrl.try_begin_creating_main();
+        assert!(!ctrl.can_destroy());
+    }
 
     #[test]
     fn generation_bump_invalidates_prior_timers() {
@@ -524,6 +560,12 @@ mod tests {
             nav_index: 0,
         };
         ctrl.save_snapshot(snap.clone());
+        assert!(ctrl.is_fm_mode());
+        ctrl.update_snapshot_time(0.0);
+        let snap = HibernateSnapshot {
+            current_time_sec: 0.0,
+            ..snap
+        };
         ctrl.set_pending_media_action("toggle".into());
 
         let first = ctrl.consume_wakeup();
