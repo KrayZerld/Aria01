@@ -1,14 +1,24 @@
 //! One FIFO for native transports. Never await network or disk I/O in the audio sink.
 use rand::seq::SliceRandom;
-use std::{collections::HashSet, sync::atomic::Ordering};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::atomic::Ordering,
+};
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::{mpsc, oneshot};
 use tracing::warn;
 
-use super::types::{AudioCommand, AudioPlaybackState, AudioSnapshot, AudioSourceRef};
+use super::types::{
+    AudioCommand, AudioPlaybackState, AudioSnapshot, AudioSourceRef, AudioStateEvent,
+};
+use crate::error::AppError;
+use crate::infra::hibernate::{HibernateController, HibernateSnapshot, WakeupPayload};
 use crate::{
     commands::{AppState, TrackMediaMeta},
-    infra::{hibernate::MAIN_WINDOW_LABEL, state_store::PlaybackSnapshot},
+    infra::{
+        hibernate::MAIN_WINDOW_LABEL,
+        state_store::{PlaybackSnapshot, ShuffleSnapshot},
+    },
     netease::models::Track,
 };
 
@@ -28,7 +38,24 @@ enum Job {
     Barrier(oneshot::Sender<()>),
 }
 
-pub struct Coordinator(mpsc::UnboundedSender<Job>);
+enum Phase {
+    Background,
+    Adopting {
+        ended: Option<AudioStateEvent>,
+        saved: Option<HibernateSnapshot>,
+    },
+    Foreground,
+}
+
+struct Gate {
+    phase: Phase,
+    lifecycle: u64,
+}
+
+pub struct Coordinator {
+    jobs: mpsc::UnboundedSender<Job>,
+    gate: std::sync::Mutex<Gate>,
+}
 
 impl Coordinator {
     pub fn new() -> Self {
@@ -43,13 +70,132 @@ impl Coordinator {
                 }
             }
         });
-        Self(tx)
+        Self {
+            jobs: tx,
+            gate: std::sync::Mutex::new(Gate {
+                phase: Phase::Background,
+                lifecycle: 0,
+            }),
+        }
+    }
+
+    fn gate(&self) -> std::sync::MutexGuard<'_, Gate> {
+        self.gate.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    // Serialize admission and FIFO submission. Never hold this lock across an await.
+    fn route_ended(&self, event: &AudioStateEvent, enqueue: impl FnOnce(Action)) -> bool {
+        match &mut self.gate().phase {
+            Phase::Background => enqueue(Action::Ended(event.generation)),
+            Phase::Adopting { ended, .. } => *ended = Some(event.clone()),
+            Phase::Foreground => return false,
+        }
+        true
+    }
+
+    pub(crate) async fn consume_wakeup(&self, state: &AppState) -> Result<WakeupPayload, AppError> {
+        let lifecycle = {
+            let mut gate = self.gate();
+            if matches!(gate.phase, Phase::Adopting { .. }) {
+                return Err(AppError::invalid_input("主窗口正在接管播放"));
+            }
+            // Close admission before the barrier so no skip can slip behind it.
+            gate.phase = Phase::Adopting {
+                ended: None,
+                saved: None,
+            };
+            gate.lifecycle
+        };
+        self.flush().await;
+        loop {
+            let _transport = state.transport_lock.lock().await;
+            let audio = state.audio.execute(AudioCommand::GetSnapshot).await.ok();
+            {
+                let mut gate = self.gate();
+                if lifecycle != gate.lifecycle {
+                    return Err(AppError::invalid_input("主窗口已销毁"));
+                }
+                let Phase::Adopting { ended, saved } = &mut gate.phase else {
+                    return Err(AppError::invalid_input("播放交接已结束"));
+                };
+                // A snapshot already including Ended would cause the frontend to
+                // discard its replay by eventSeq. Finish that skip before adoption.
+                if let Some(s) = &audio {
+                    if ended
+                        .as_ref()
+                        .is_some_and(|e| e.generation != s.generation || e.epoch != s.epoch)
+                    {
+                        *ended = None;
+                    }
+                }
+                if !audio
+                    .as_ref()
+                    .is_some_and(|s| s.state == AudioPlaybackState::Ended && ended.is_some())
+                {
+                    let mut wakeup = state.hibernate.consume_wakeup();
+                    *saved = wakeup.hibernate_snapshot.clone();
+                    wakeup.playback_snapshot = Some(state.state_store.get_playback_snapshot());
+                    wakeup.active_resolved_audio = state
+                        .active_resolved_audio
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
+                    wakeup.audio_snapshot = audio;
+                    return Ok(wakeup);
+                }
+                *ended = None;
+            }
+            if let Some(snapshot) = audio {
+                advance(state, Action::Ended(snapshot.generation), &snapshot).await;
+            }
+        }
+    }
+
+    pub(crate) fn finish_adoption(&self, app: &AppHandle) {
+        if let Some(event) = self.foreground() {
+            if let Err(err) = app.emit("aria://audio-state", &event) {
+                warn!("Cannot replay Ended to main window: {err}");
+                self.enqueue(app, Action::Ended(event.generation));
+            }
+        }
+    }
+
+    fn foreground(&self) -> Option<AudioStateEvent> {
+        let mut gate = self.gate();
+        // A delayed ready from a destroyed WebView must not undo rollback.
+        if !matches!(gate.phase, Phase::Adopting { .. }) {
+            return None;
+        }
+        if let Phase::Adopting { ended, .. } = std::mem::replace(&mut gate.phase, Phase::Foreground)
+        {
+            return ended;
+        }
+        None
+    }
+
+    pub(crate) fn rollback(&self, app: &AppHandle, hibernate: &HibernateController) {
+        self.resume_background(hibernate, |action| self.enqueue(app, action));
+    }
+
+    fn resume_background(&self, hibernate: &HibernateController, enqueue: impl FnOnce(Action)) {
+        let mut gate = self.gate();
+        gate.lifecycle = gate.lifecycle.wrapping_add(1);
+        if let Phase::Adopting { ended, saved } =
+            std::mem::replace(&mut gate.phase, Phase::Background)
+        {
+            if let Some(snapshot) = saved {
+                hibernate.restore_if_missing(snapshot);
+            }
+            if let Some(event) = ended {
+                enqueue(Action::Ended(event.generation));
+            }
+        }
     }
 
     // Bootstrap must not read the old queue while an accepted skip is resolving.
     pub async fn flush(&self) {
         let (done, wait) = oneshot::channel();
-        if self.0.send(Job::Barrier(done)).is_ok() {
+        if self.jobs.send(Job::Barrier(done)).is_ok() {
             let _ = wait.await;
         }
     }
@@ -64,7 +210,7 @@ impl Coordinator {
     }
 
     fn submit(&self, task: impl std::future::Future<Output = ()> + Send + 'static) {
-        if self.0.send(Job::Transport(Box::pin(task))).is_err() {
+        if self.jobs.send(Job::Transport(Box::pin(task))).is_err() {
             warn!("Background playback coordinator unavailable");
         }
     }
@@ -74,15 +220,13 @@ fn background(app: &AppHandle, state: &AppState) -> bool {
     state.hibernate.is_hibernated() || app.get_webview_window(MAIN_WINDOW_LABEL).is_none()
 }
 
-pub fn handle_ended(app: &AppHandle, generation: u64) -> bool {
+pub fn handle_ended(app: &AppHandle, event: &AudioStateEvent) -> bool {
     let Some(state) = app.try_state::<AppState>() else {
         return false;
     };
-    if background(app, &state) || !state.hibernate.is_main_ready() {
-        state.background.enqueue(app, Action::Ended(generation));
-        return true;
-    }
-    false
+    state
+        .background
+        .route_ended(event, |action| state.background.enqueue(app, action))
 }
 
 pub fn handle_media_action(app: &AppHandle, action: &str) {
@@ -102,10 +246,13 @@ pub fn handle_media_action(app: &AppHandle, action: &str) {
         _ => return,
     };
     if background(app, &state) {
-        state.background.enqueue(app, command);
-    } else {
-        forward(app, &state, action);
+        let gate = state.background.gate();
+        if matches!(gate.phase, Phase::Background) {
+            state.background.enqueue(app, command);
+            return;
+        }
     }
+    forward(app, &state, action);
 }
 
 fn forward(app: &AppHandle, state: &AppState, action: &str) {
@@ -117,12 +264,117 @@ fn forward(app: &AppHandle, state: &AppState, action: &str) {
     }
 }
 
-fn candidates(s: &PlaybackSnapshot, action: Action, fm: bool) -> Vec<usize> {
+fn shuffle_candidates(
+    s: &mut PlaybackSnapshot,
+    current: Option<usize>,
+    previous: bool,
+    replay: bool,
+) -> Vec<usize> {
+    let n = s.queue.len();
+    let mut seen = HashSet::new();
+    if s.queue_keys.len() != n
+        || s.queue_keys
+            .iter()
+            .any(|key| key.is_empty() || !seen.insert(key))
+    {
+        s.queue_keys = (0..n).map(|i| format!("bg-{i}")).collect();
+        s.shuffle_state = None;
+    }
+    let playable: HashMap<_, _> = s
+        .queue_keys
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| s.queue[*i].playable)
+        .map(|(i, key)| (key, i))
+        .collect();
+    let current = current.filter(|&i| s.queue[i].playable);
+    let valid = s.shuffle_state.as_ref().filter(|deck| {
+        let mut unique = HashSet::new();
+        deck.order_keys.len() == playable.len()
+            && current.is_some_and(|i| deck.order_keys.get(deck.cursor) == Some(&s.queue_keys[i]))
+            && deck
+                .order_keys
+                .iter()
+                .all(|key| playable.contains_key(key) && unique.insert(key))
+    });
+    if let Some(deck) = valid {
+        let indices: Vec<_> = if previous {
+            deck.order_keys[..deck.cursor]
+                .iter()
+                .rev()
+                .map(|k| playable[k])
+                .collect()
+        } else {
+            deck.order_keys[deck.cursor + usize::from(!replay)..]
+                .iter()
+                .map(|k| playable[k])
+                .collect()
+        };
+        if !indices.is_empty() {
+            return indices;
+        }
+    }
+
+    // Anchor the first deck at the current track. At a round boundary all keys re-enter.
+    let anchor = current.filter(|_| valid.is_none());
+    let mut indices: Vec<_> = playable
+        .values()
+        .copied()
+        .filter(|&i| Some(i) != anchor)
+        .collect();
+    indices.shuffle(&mut rand::thread_rng());
+    if let Some(i) = current {
+        // Only constrain the first pick. Pinning the current key to the end
+        // would make the same track finish every subsequent round.
+        if let Some(pos) = indices
+            .iter()
+            .position(|&j| s.queue[j].id != s.queue[i].id)
+            .or_else(|| indices.iter().position(|&j| j != i))
+        {
+            indices.swap(0, pos);
+        }
+    }
+    let mut order_keys: Vec<_> = indices.iter().map(|&i| s.queue_keys[i].clone()).collect();
+    if let Some(i) = anchor {
+        order_keys.insert(0, s.queue_keys[i].clone());
+        if replay || indices.is_empty() {
+            indices.insert(0, i);
+        }
+    }
+    if previous {
+        order_keys.reverse();
+    }
+    s.shuffle_state = Some(ShuffleSnapshot {
+        order_keys,
+        cursor: 0,
+    });
+    indices
+}
+
+fn select_candidate(s: &mut PlaybackSnapshot, index: usize) {
+    s.current_index = index as i32;
+    if let Some(deck) = &mut s.shuffle_state {
+        if let Some(cursor) = deck
+            .order_keys
+            .iter()
+            .position(|key| Some(key) == s.queue_keys.get(index))
+        {
+            deck.cursor = cursor;
+        } else {
+            s.shuffle_state = None;
+        }
+    }
+}
+
+fn candidates(s: &mut PlaybackSnapshot, action: Action, fm: bool) -> Vec<usize> {
     let n = s.queue.len();
     let current = usize::try_from(s.current_index).ok().filter(|&i| i < n);
     let previous = action == Action::Previous;
     let replay = matches!(action, Action::Play | Action::Toggle)
         || (matches!(action, Action::Ended(_)) && s.play_mode == "loopOne");
+    if s.play_mode == "shuffle" {
+        return shuffle_candidates(s, current, previous, replay);
+    }
     let mut indices = Vec::new();
     if previous {
         let end = current.unwrap_or(n);
@@ -130,14 +382,8 @@ fn candidates(s: &PlaybackSnapshot, action: Action, fm: bool) -> Vec<usize> {
     } else {
         let start = current.map_or(0, |i| i + 1);
         indices.extend(start..n);
-        if !fm || s.play_mode == "shuffle" {
+        if !fm {
             indices.extend(0..start);
-        }
-        if s.play_mode == "shuffle" {
-            indices.shuffle(&mut rand::thread_rng());
-            if let Some(i) = current {
-                indices.sort_by_key(|&j| s.queue[j].id == s.queue[i].id);
-            }
         }
         if replay {
             if let Some(i) = current {
@@ -222,7 +468,13 @@ async fn advance(state: &AppState, action: Action, s: &AudioSnapshot) {
             warn!("Cannot record completed background track");
         }
     }
-    let mut pending = candidates(&playback, action, fm).into_iter();
+    let mut pending = candidates(&mut playback, action, fm).into_iter();
+    // A short tail can consist entirely of trials or failed resolutions.
+    // Allow one rollover, without resolving the same entries twice.
+    let mut rollover = playback.play_mode == "shuffle"
+        && pending.len() > 0
+        && pending.len() < playback.queue.iter().filter(|t| t.playable).count();
+    let mut attempted = HashSet::new();
     let mut trials = 0;
     let mut failures = 0;
     loop {
@@ -231,6 +483,12 @@ async fn advance(state: &AppState, action: Action, s: &AudioSnapshot) {
         }
         let index = match pending.next() {
             Some(i) => i,
+            None if rollover => {
+                rollover = false;
+                playback.shuffle_state = None;
+                pending = candidates(&mut playback, action, fm).into_iter();
+                continue;
+            }
             None if fm && action != Action::Previous => {
                 let Ok(fresh) = state.netease.get_personal_fm().await else {
                     return;
@@ -241,6 +499,9 @@ async fn advance(state: &AppState, action: Action, s: &AudioSnapshot) {
             }
             None => return,
         };
+        if !attempted.insert(index) {
+            continue;
+        }
         let track = &playback.queue[index];
         let mut resolved = match state
             .resolver
@@ -294,7 +555,7 @@ async fn advance(state: &AppState, action: Action, s: &AudioSnapshot) {
         }
         .cleaned(None);
         // Keep the current engine instance if the atomic disk write fails.
-        playback.current_index = index as i32;
+        select_candidate(&mut playback, index);
         let store = state.state_store.clone();
         if !matches!(
             tokio::task::spawn_blocking(move || store.save_playback_snapshot(playback)).await,
@@ -362,6 +623,38 @@ mod tests {
     }
 
     #[test]
+    fn shared_shuffle_steps_rewinds_and_reshuffles() {
+        let mut s = PlaybackSnapshot {
+            queue: (1..=4).map(track).collect(),
+            queue_keys: ["a", "b", "c", "d"].map(String::from).into(),
+            current_index: 0,
+            play_mode: "shuffle".into(),
+            shuffle_state: Some(ShuffleSnapshot {
+                order_keys: ["a", "d", "b", "c"].map(String::from).into(),
+                cursor: 0,
+            }),
+            ..Default::default()
+        };
+        for (action, index, cursor) in [
+            (Action::Next, 3, 1),
+            (Action::Ended(1), 1, 2),
+            (Action::Previous, 3, 1),
+            (Action::Next, 1, 2),
+            (Action::Next, 2, 3),
+        ] {
+            let chosen = candidates(&mut s, action, false)[0];
+            assert_eq!(chosen, index);
+            select_candidate(&mut s, chosen);
+            assert_eq!(s.shuffle_state.as_ref().unwrap().cursor, cursor);
+        }
+        let fresh = candidates(&mut s, Action::Next, false);
+        assert_ne!(fresh[0], 2);
+        assert_eq!(fresh.iter().collect::<HashSet<_>>().len(), 4);
+        select_candidate(&mut s, fresh[0]);
+        assert_eq!(s.shuffle_state.unwrap().cursor, 0);
+    }
+
+    #[test]
     fn modes_skip_unplayable_wrap_and_refill_without_duplicates() {
         let mut s = PlaybackSnapshot {
             queue: vec![track(1), track(2), track(3), track(1)],
@@ -369,14 +662,14 @@ mod tests {
             ..Default::default()
         };
         s.queue[1].playable = false;
-        assert_eq!(candidates(&s, Action::Next, false), [2, 3, 0]);
+        assert_eq!(candidates(&mut s, Action::Next, false), [2, 3, 0]);
         s.current_index = 3;
-        assert_eq!(candidates(&s, Action::Next, false)[0], 0);
-        assert!(candidates(&s, Action::Next, true).is_empty());
+        assert_eq!(candidates(&mut s, Action::Next, false)[0], 0);
+        assert!(candidates(&mut s, Action::Next, true).is_empty());
         s.play_mode = "loopOne".into();
-        assert_eq!(candidates(&s, Action::Ended(1), false)[0], 3);
+        assert_eq!(candidates(&mut s, Action::Ended(1), false)[0], 3);
         s.play_mode = "shuffle".into();
-        assert_eq!(candidates(&s, Action::Next, false)[0], 2);
+        assert_eq!(candidates(&mut s, Action::Next, false)[0], 2);
         assert_eq!(
             append_fm(&mut s.queue, vec![track(3), track(4), track(4)]),
             [4]
@@ -467,7 +760,9 @@ mod tests {
                         state.sync_media_state(&mut timeline, &e);
                         state.hibernate.sync_audio_state(e.state);
                         if e.state == AudioPlaybackState::Ended {
-                            submit(&state, Action::Ended(e.generation));
+                            state
+                                .background
+                                .route_ended(&e, |action| submit(&state, action));
                         }
                     }
                 });
@@ -475,6 +770,7 @@ mod tests {
                     local_history: LocalHistoryStore::load(dir.clone()),
                     netease: NeteaseClient::new(false, None, None).unwrap(),
                     resolver,
+                    auth: Default::default(),
                     auth_store: AuthStore::new(dir.clone()),
                     cache: CacheManager::new(dir.clone(), 64, 64),
                     state_store: store,
@@ -515,6 +811,110 @@ mod tests {
             .await;
             assert_eq!(self.snapshot().await.state, AudioPlaybackState::Playing);
             p
+        }
+    }
+
+    #[tokio::test]
+    async fn wakeup_keeps_full_shuffle_after_skip_beyond_disk_window() {
+        let mut rig = Rig::new(Default::default());
+        let keys: Vec<_> = (1..=500).map(|i| format!("k{i}")).collect();
+        let mut order = keys.clone();
+        order.swap(1, 499);
+        rig.state
+            .state_store
+            .save_playback_snapshot(PlaybackSnapshot {
+                queue: (1..=500).map(track).collect(),
+                current_index: 0,
+                queue_keys: keys,
+                play_mode: "shuffle".into(),
+                shuffle_state: Some(ShuffleSnapshot {
+                    order_keys: order,
+                    cursor: 0,
+                }),
+                ..Default::default()
+            })
+            .unwrap();
+        rig.key(Action::Play).await;
+        rig.ready().await;
+        assert_eq!(rig.key(Action::Next).await.track_id, Some(500));
+        let wake = rig
+            .state
+            .background
+            .consume_wakeup(&rig.state)
+            .await
+            .unwrap();
+        let json = serde_json::to_value(&wake).unwrap();
+        let snap = &json["playbackSnapshot"];
+        assert_eq!(snap["currentIndex"], 499);
+        assert_eq!(snap["queueKeys"][499], "k500");
+        assert_eq!(snap["shuffleState"]["orderKeys"][1], "k500");
+        assert_eq!(snap["shuffleState"]["cursor"], 1);
+        assert_eq!(json["pendingMediaActions"], serde_json::json!([]));
+    }
+
+    #[tokio::test]
+    async fn ended_during_flush_is_processed_before_snapshot() {
+        let mut rig = Rig::new(Default::default());
+        rig.key(Action::Play).await;
+        let pipeline = rig.ready().await;
+        let state = rig.state.clone();
+        let bg = &state.background;
+        let (release, wait) = oneshot::channel();
+        bg.submit(async move {
+            wait.await.unwrap();
+            pipeline.report(BackendEvent::Eof).await;
+            pipeline.report(BackendEvent::Drained).await;
+        });
+        // Poll adoption first, then let the already admitted job drain the track.
+        let (payload, ()) =
+            tokio::join!(biased; bg.consume_wakeup(&state), async { release.send(()).unwrap() });
+        let wakeup = payload.unwrap();
+        assert_eq!(wakeup.audio_snapshot.unwrap().track_id, Some(2));
+        assert_eq!(wakeup.playback_snapshot.unwrap().current_index, 1);
+        assert_eq!(wakeup.active_resolved_audio.unwrap().track_id, 2);
+        assert!(bg.foreground().is_none());
+    }
+
+    #[tokio::test]
+    async fn adoption_flushes_accepted_skip_then_replays_ended_once_or_rolls_back() {
+        for destroyed in [false, true] {
+            let mut rig = Rig::new(Default::default());
+            rig.key(Action::Play).await;
+            rig.ready().await;
+            submit(&rig.state, Action::Next);
+            let state = rig.state.clone();
+            let bg = &state.background;
+            let wakeup = bg.consume_wakeup(&state).await.unwrap();
+            let json = serde_json::to_value(&wakeup).unwrap();
+            assert_eq!(json["playbackSnapshot"]["queue"][1]["id"], 2);
+            let playback = wakeup.playback_snapshot.unwrap();
+            let audio = wakeup.audio_snapshot.unwrap();
+            assert_eq!(playback.queue[playback.current_index as usize].id, 2);
+            assert_eq!(audio.track_id, Some(2));
+            assert_eq!(wakeup.active_resolved_audio.unwrap().track_id, 2);
+            let p = rig.ready().await;
+            p.report(BackendEvent::Eof).await;
+            p.report(BackendEvent::Drained).await;
+            assert_eq!(rig.snapshot().await.state, AudioPlaybackState::Ended);
+            bg.flush().await;
+            assert_eq!(rig.snapshot().await.generation, audio.generation);
+            assert_eq!(state.state_store.get_playback_snapshot().current_index, 1);
+            if destroyed {
+                bg.resume_background(&state.hibernate, |action| submit(&state, action));
+                bg.flush().await;
+                assert_eq!(rig.snapshot().await.track_id, Some(3));
+                assert_eq!(state.state_store.get_playback_snapshot().current_index, 2);
+            } else {
+                let event = bg.foreground().unwrap();
+                assert_eq!(event.generation, audio.generation);
+                assert_eq!(event.state, AudioPlaybackState::Ended);
+                assert!(event.event_seq > audio.event_seq);
+                assert!(!bg.route_ended(&event, |_| panic!("foreground skip")));
+            }
+            assert!(bg.foreground().is_none());
+            if destroyed {
+                assert!(matches!(bg.gate().phase, Phase::Background));
+            }
         }
     }
 

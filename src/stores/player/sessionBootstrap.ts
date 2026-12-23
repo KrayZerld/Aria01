@@ -4,7 +4,7 @@ import { useAuthStore } from "@/stores/useAuthStore";
 import { useNavStore } from "@/stores/useNavStore";
 import { useOverlayStore } from "@/stores/useOverlayStore";
 import { usePlaybackProgressStore } from "@/stores/usePlaybackProgressStore";
-import { createQueueKeys } from "@/stores/player/queueActions";
+import { restoreQueueKeys } from "@/stores/player/queueActions";
 import type { ListeningHistoryTracker } from "@/stores/player/history";
 import type { ShuffleDeck } from "@/stores/player/shuffle";
 import type {
@@ -60,7 +60,9 @@ export async function restorePlayerSession(deps: BootstrapDeps): Promise<void> {
       typeof tauriApi.sessionConsumeWakeup === "function"
         ? await tauriApi.sessionConsumeWakeup().catch(() => null)
         : null;
-    const snap = await tauriApi.sessionLoad();
+    // Prefer the atomic playbackSnapshot bundled in WakeupPayload (P1-01) and only
+    // fall back to sessionLoad() when absent (e.g. cold boot or mock tests).
+    const snap = wakeup?.playbackSnapshot ?? (await tauriApi.sessionLoad());
     if (deps.getNonce() !== myNonce) return;
 
     // Prefer the post-flush wakeup audioSnapshot to avoid Draining -> Ended -> nextTrack races
@@ -136,10 +138,16 @@ export async function restorePlayerSession(deps: BootstrapDeps): Promise<void> {
       deps.historyTracker.resume();
     }
 
-    const queueKeys = createQueueKeys(snap.queue);
-    deps.shuffleDeck.reset();
+    const queueKeys = restoreQueueKeys(snap.queue, snap.queueKeys);
     if (mode === "shuffle" && snap.queue.length > 0) {
-      deps.shuffleDeck.sync(snap.queue, queueKeys, validIndex);
+      deps.shuffleDeck.restoreSnapshot(
+        snap.shuffleState,
+        snap.queue,
+        queueKeys,
+        validIndex
+      );
+    } else {
+      deps.shuffleDeck.reset();
     }
 
     usePlaybackProgressStore
@@ -199,9 +207,13 @@ export async function restorePlayerSession(deps: BootstrapDeps): Promise<void> {
         .catch(() => {});
     }
 
-    const pendingAction = wakeup?.pendingMediaAction;
-    if (pendingAction) {
-      deps.onPendingAction(pendingAction);
+    const pendingActions = Array.isArray(wakeup?.pendingMediaActions)
+      ? wakeup.pendingMediaActions
+      : wakeup?.pendingMediaAction
+        ? [wakeup.pendingMediaAction]
+        : [];
+    for (const action of pendingActions) {
+      deps.onPendingAction(action);
     }
   } catch (err) {
     console.warn("Session restore skipped:", err);

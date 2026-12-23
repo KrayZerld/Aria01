@@ -243,6 +243,19 @@ describe("RustAudioEngine", () => {
       true
     );
 
+    // Active-generation Cancelled must reset state and notify Store (P1-02)
+    onError.mockClear();
+    engine.handleStateEvent({
+      requestId: 1,
+      generation: 3,
+      epoch: 1,
+      eventSeq: 4,
+      state: "Error",
+      errorCode: "Cancelled",
+      message: "播放请求已取消",
+    });
+    expect(onError).toHaveBeenCalledWith("播放请求已取消", "Cancelled", false);
+
     engine.dispose();
   });
 
@@ -414,6 +427,109 @@ describe("RustAudioEngine", () => {
       samples,
     });
     expect(engine.sampleWaveform(out).active).toBe(false);
+
+    engine.dispose();
+  });
+
+  it("rejects stale initial syncSnapshot when newer events already arrived (P2-06)", async () => {
+    let resolveSnap!: (res: AudioCommandResult) => void;
+    apiMocks.audioGetSnapshot.mockImplementationOnce(
+      () =>
+        new Promise<AudioCommandResult>((resolve) => {
+          resolveSnap = resolve;
+        })
+    );
+
+    const engine = new RustAudioEngine();
+    const onStateChange = vi.fn();
+    engine.setCallbacks({
+      onTimeUpdate: vi.fn(),
+      onStateChange,
+      onEnded: vi.fn(),
+      onError: vi.fn(),
+    });
+
+    const syncPromise = engine.syncSnapshot();
+    await new Promise((r) => setTimeout(r, 0));
+    // Newer Playing event (gen=4, seq=12) arrives before initial snapshot (gen=4, seq=10) resolves
+    engine.handleStateEvent({
+      requestId: 3,
+      generation: 4,
+      epoch: 1,
+      eventSeq: 12,
+      state: "Playing",
+      errorCode: null,
+      message: null,
+    });
+    expect(onStateChange).toHaveBeenLastCalledWith(true);
+
+    resolveSnap(
+      okResult({
+        requestId: 3,
+        generation: 4,
+        eventSeq: 10,
+        state: "Paused",
+        desiredPlaying: false,
+      })
+    );
+    const snap = await syncPromise;
+    expect(snap).toBeNull();
+    // Must stay Playing without regressing to stale Paused snapshot
+    expect(onStateChange).toHaveBeenCalledTimes(1);
+
+    engine.dispose();
+  });
+
+  it("serializes pause and play IPC commands so slow pause never overtakes later play (P1-03)", async () => {
+    const engine = new RustAudioEngine();
+    const order: string[] = [];
+
+    apiMocks.audioLoad.mockResolvedValueOnce(
+      okResult({ requestId: 1, generation: 5, eventSeq: 1, state: "Playing" })
+    );
+    await engine.load(sampleSource, true);
+
+    let resolvePause!: (res: AudioCommandResult) => void;
+    apiMocks.audioPause.mockImplementationOnce(
+      () =>
+        new Promise<AudioCommandResult>((resolve) => {
+          order.push("pause:start");
+          resolvePause = resolve;
+        })
+    );
+    apiMocks.audioPlay.mockImplementationOnce(async () => {
+      order.push("play:start");
+      return okResult({
+        requestId: 1,
+        generation: 5,
+        eventSeq: 3,
+        state: "Playing",
+        desiredPlaying: true,
+      });
+    });
+
+    engine.pause();
+    const playPromise = engine.play();
+    await new Promise((r) => setTimeout(r, 0));
+
+    // audioPlay must not be dispatched until audioPause completes
+    expect(order).toEqual(["pause:start"]);
+    expect(apiMocks.audioPlay).not.toHaveBeenCalled();
+
+    resolvePause(
+      okResult({
+        requestId: 1,
+        generation: 5,
+        eventSeq: 2,
+        state: "Paused",
+        desiredPlaying: false,
+      })
+    );
+    await playPromise;
+
+    expect(order).toEqual(["pause:start", "play:start"]);
+    expect(apiMocks.audioPause).toHaveBeenCalledTimes(1);
+    expect(apiMocks.audioPlay).toHaveBeenCalledTimes(1);
 
     engine.dispose();
   });

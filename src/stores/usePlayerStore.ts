@@ -25,6 +25,7 @@ import {
   FM_MIN_UPCOMING_COUNT,
   createQueueKeys,
   mergeAndTrimFmQueue,
+  resetQueueKeyCounterForTest,
   uniqueFmTracks,
 } from "@/stores/player/queueActions";
 import { createQueueMutators } from "@/stores/player/queueMutations";
@@ -98,6 +99,9 @@ const shuffleDeck = new ShuffleDeck();
 const preloader = new PreloadController();
 
 let requestNonce = 0;
+let pendingAutoPlay = false;
+let pendingPlayIntent: boolean | null = null;
+let playIntentSeq = 0;
 let consecutiveErrorCount = 0;
 let initPlayerPromise: Promise<void> | null = null;
 const FM_RETRY_DELAY_MS = 10_000;
@@ -140,6 +144,7 @@ export function setShuffleRngForTest(rng: () => number): void {
 export function resetPlayerInternalsForTest(): void {
   resetPersistenceForTest();
   resetToastTimerForTest();
+  resetQueueKeyCounterForTest();
   historyTracker.resetAll();
   shuffleDeck.reset();
   shuffleDeck.setRngForTest(Math.random);
@@ -147,6 +152,9 @@ export function resetPlayerInternalsForTest(): void {
   usePlaybackProgressStore.getState().resetProgress(0, 0);
   useOverlayStore.getState().resetOverlays();
   requestNonce = 0;
+  pendingAutoPlay = false;
+  pendingPlayIntent = null;
+  playIntentSeq = 0;
   consecutiveErrorCount = 0;
   initPlayerPromise = null;
   fmSession = createFmSession();
@@ -200,6 +208,11 @@ function buildTrackMediaMeta(track: Track): TrackMediaMeta {
 function snapshotFromState(state: PlayerState): PlaybackSnapshot {
   return {
     queue: state.queue,
+    queueKeys: state.queueKeys,
+    shuffleState:
+      state.playMode === "shuffle"
+        ? shuffleDeck.exportSnapshot(state.queueKeys, state.currentIndex)
+        : null,
     currentIndex: state.currentIndex,
     volume: state.volume,
     muted: state.muted,
@@ -247,6 +260,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
     historyTracker.recordIfEligible(prev.currentTrack, durationSec, requestNonce, false);
     historyTracker.resetForTrack(0);
     requestNonce += 1;
+    pendingPlayIntent = null;
     preloader.clear();
     shuffleDeck.reset();
     audioEngine.stop();
@@ -433,6 +447,9 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
         void get().playNext(true);
       },
       onStateChange: (playing) => {
+        if (pendingPlayIntent === null || pendingPlayIntent === playing) {
+          pendingPlayIntent = null;
+        }
         set({ isPlaying: playing });
         const st = get();
         if (playing) {
@@ -448,11 +465,18 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
         errorCode?: AudioErrorCode,
         desiredPlaying?: boolean
       ) => {
-        if (errorCode === "Cancelled" || errorCode === "Superseded") {
+        if (errorCode === "Superseded") {
+          return;
+        }
+        if (errorCode === "Cancelled") {
+          // Active generation terminated cleanly (e.g. external cancellation): reset UI state without skipping
+          pendingPlayIntent = null;
+          set({ isPlaying: false, isLoadingTrack: false, resolvedAudio: null });
           return;
         }
         if (errorCode === "DeviceLost" || errorCode === "DeviceUnavailable") {
           // Rust releases the failed pipeline; clear resolvedAudio so manual play re-loads at saved progress
+          pendingPlayIntent = null;
           set({ isPlaying: false, isLoadingTrack: false, resolvedAudio: null });
           showToast(message);
           return;
@@ -512,23 +536,33 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
   const handleMediaControlAction = (action: string) => {
     switch (action) {
       case "toggle":
-        void get().togglePlay();
+        if (get().isLoadingTrack) {
+          pendingAutoPlay = !pendingAutoPlay;
+        } else {
+          void get().togglePlay();
+        }
         break;
       case "play":
-        if (!get().isPlaying) {
+        if (get().isLoadingTrack) {
+          pendingAutoPlay = true;
+        } else if (!(pendingPlayIntent ?? get().isPlaying)) {
           void get().togglePlay();
         }
         break;
       case "pause":
-        if (get().isPlaying || get().isLoadingTrack) {
+        if (get().isLoadingTrack) {
+          pendingAutoPlay = false;
           audioEngine.pause();
-          if (get().isLoadingTrack) {
-            set({ isLoadingTrack: false, isPlaying: false });
-          }
+        } else if (pendingPlayIntent ?? get().isPlaying) {
+          pendingPlayIntent = false;
+          playIntentSeq += 1;
+          audioEngine.pause();
         }
         break;
       case "stop":
         requestNonce += 1;
+        pendingAutoPlay = false;
+        pendingPlayIntent = null;
         preloader.clear();
         audioEngine.stop();
         usePlaybackProgressStore.getState().resetProgress(0, 0);
@@ -706,6 +740,8 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
       historyTracker.resetForTrack(safeStartSec);
       const fadeOutPromise = audioEngine.fadeOutAndStop();
       const myNonce = ++requestNonce;
+      pendingAutoPlay = autoPlay;
+      pendingPlayIntent = null;
       const preferredQuality =
         useSettingsStore.getState().settings.preferredQuality;
       preloader.clearUnlessMatching(track.id, preferredQuality);
@@ -752,7 +788,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
           if (skipGuard < Math.min(latest.queue.length, 6)) {
             const next = resolveTargetIndex(latest, 1, false, false);
             if (next >= 0 && next !== latest.currentIndex) {
-              await get().playIndex(next, autoPlay, skipGuard + 1);
+              await get().playIndex(next, pendingAutoPlay, skipGuard + 1);
               return;
             }
           }
@@ -761,11 +797,12 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
         }
 
         resolvedAtMs = Date.now();
+        const effectiveAutoPlay = pendingAutoPlay;
         set({ resolvedAudio: resolved, isLoadingTrack: false });
 
         await audioEngine.load(
           toAudioSourceRef(resolved),
-          autoPlay,
+          effectiveAutoPlay,
           safeStartSec > 0 ? safeStartSec : undefined,
           buildTrackMediaMeta(track)
         );
@@ -788,7 +825,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
         consecutiveErrorCount += 1;
         const latest = get();
         if (
-          autoPlay &&
+          pendingAutoPlay &&
           latest.playMode !== "loopOne" &&
           skipGuard <
             Math.min(latest.queue.length, MAX_CONSECUTIVE_PLAYBACK_ERRORS - 1) &&
@@ -796,7 +833,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
         ) {
           const next = resolveTargetIndex(latest, 1, false, false);
           if (next >= 0 && next !== latest.currentIndex) {
-            await get().playIndex(next, autoPlay, skipGuard + 1);
+            await get().playIndex(next, pendingAutoPlay, skipGuard + 1);
           }
         }
       }
@@ -806,7 +843,10 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
       const state = get();
       if (!state.currentTrack || state.isLoadingTrack) return;
 
-      if (state.isPlaying) {
+      const effectivePlaying = pendingPlayIntent ?? state.isPlaying;
+      if (effectivePlaying) {
+        pendingPlayIntent = false;
+        playIntentSeq += 1;
         audioEngine.pause();
         return;
       }
@@ -815,6 +855,8 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
       const { currentTimeSec } = usePlaybackProgressStore.getState();
 
       if (!state.resolvedAudio) {
+        pendingPlayIntent = null;
+        playIntentSeq += 1;
         await get().playIndex(
           state.currentIndex,
           true,
@@ -824,11 +866,14 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
         return;
       }
 
+      pendingPlayIntent = true;
+      const myIntentSeq = ++playIntentSeq;
       const myNonce = requestNonce;
       try {
         await audioEngine.play();
       } catch {
-        if (requestNonce !== myNonce) return;
+        if (requestNonce !== myNonce || playIntentSeq !== myIntentSeq) return;
+        pendingPlayIntent = null;
         const latestTimeSec = usePlaybackProgressStore.getState().currentTimeSec;
         if (latestTimeSec > 1 && recoveredNonce !== myNonce) {
           recoveredNonce = myNonce;

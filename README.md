@@ -4,7 +4,7 @@
 >
 > 基于 **Tauri V2 + Rust + React 19 + TypeScript + Tailwind CSS v4** 构建，零侧边栏干扰，专注聆听体验、排版质感与本地原生性能。
 
-[![Version](https://img.shields.io/badge/version-v0.4.0-ff3b1f?style=flat-square)](https://github.com/KrayZerld/Aria01/tree/v0.4.0)
+[![Version](https://img.shields.io/badge/version-v0.4.1-ff3b1f?style=flat-square)](https://github.com/KrayZerld/Aria01/tree/v0.4.1)
 [![Tauri](https://img.shields.io/badge/Tauri-v2-24C8D8?style=flat-square)](https://v2.tauri.app/)
 [![License](https://img.shields.io/badge/license-Apache--2.0-3f3f46?style=flat-square)](./LICENSE)
 
@@ -31,7 +31,7 @@
 
 ### 4. 桌面原生集成、SMTC 与真·零 WebView 后台听歌
 
-* **播放态休眠释放内存**：开启最小化至托盘后，隐藏窗口超过 60 秒无论暂停还是**正在播放**均可自动销毁主 WebView2 释放内存，仅留轻量纯 Rust 进程继续后台播歌、自动切歌（含单曲循环 / 随机 / FM 自动补货）与记录听歌历史；点击托盘图标重开窗口时无缝热接管播放进度与歌词，音乐全程零中断。
+* **播放态休眠释放内存**：开启最小化至托盘后，隐藏窗口超过 15 秒无论暂停还是**正在播放**均可自动销毁主 WebView2 释放内存，仅留轻量纯 Rust 进程继续后台播歌、自动切歌（含单曲循环 / 随机 / FM 自动补货）与记录听歌历史；点击托盘图标重开窗口时无缝热接管播放进度与歌词，音乐全程零中断。
 * **原生系统媒体控制（SMTC）与自适应托盘**：基于 `souvlaki` 与进程级独立隐藏 Win32 窗口接入 Windows SMTC，系统音量浮层与锁屏实时展示封面/歌名/歌手/专辑/进度，休眠态下实体多媒体键与托盘右键直接后台切歌/暂停而不唤醒 WebView；同时接入单实例保护、多屏混合 DPI 几何记忆与任务栏亮/暗色自适应托盘图标。
 
 ---
@@ -110,14 +110,14 @@ Aria01/
 
 ## 快速使用（Windows 绿色便携版）
 
-1. 在 [Releases](https://github.com/KrayZerld/Aria01/releases) 查找 `Aria01-v0.4.0-windows-x64-portable.zip`。如该版本仅提供[源码标签](https://github.com/KrayZerld/Aria01/tree/v0.4.0)，可按下方「本地开发与构建」步骤生成可执行文件。
+1. 在 [Releases](https://github.com/KrayZerld/Aria01/releases) 查找 `Aria01-v0.4.1-windows-x64-portable.zip`。如该版本仅提供[源码标签](https://github.com/KrayZerld/Aria01/tree/v0.4.1)，可按下方「本地开发与构建」步骤生成可执行文件。
 2. 解压后双击 `Aria01.exe` 即可运行。程序无需安装，播放设置和缓存仍会写入当前用户的数据目录。
 3. 运行环境为 Windows 10 / 11（x64），需安装 Microsoft Edge WebView2 Runtime。
 
 > 可通过同批次发布的 `SHA256SUMS.txt` 校验压缩包完整性：
 >
 > ```powershell
-> Get-FileHash .\Aria01-v0.4.0-windows-x64-portable.zip -Algorithm SHA256
+> Get-FileHash .\Aria01-v0.4.1-windows-x64-portable.zip -Algorithm SHA256
 > ```
 
 ---
@@ -140,7 +140,7 @@ Aria01/
 
 ### 环境前置
 
-* [Node.js](https://nodejs.org/) >= 18 & [pnpm](https://pnpm.io/) >= 9
+* [Node.js](https://nodejs.org/) >= 20（推荐 22 LTS / 24 LTS） & [pnpm](https://pnpm.io/) >= 9
 * [Rust](https://www.rust-lang.org/)（stable toolchain >= 1.85）
 * Windows 需安装 **Visual Studio 2022 Build Tools**（勾选「使用 C++ 的桌面开发」）与 WebView2 Runtime
 
@@ -195,6 +195,10 @@ pnpm tauri build --no-bundle
 
 ## 版本演进
 
+* **v0.4.1**
+  * **休眠唤醒与后台切歌事务加固**：将最小化至托盘后的 WebView2 休眠宽限期由 60 秒缩短至 15 秒；引入 `Background / Adopting / Foreground` 原子热接管事务、`audio_resolve` RAII 解析保护（含 3 秒接管窗口）及有界待处理媒体动作队列（保留 `stop` 重置语义），彻底消除休眠切歌中断、唤醒丢步与并发媒体键乱序。
+  * **全链路稳定性与队列/缓存边界修复**：分离运行时完整队列与磁盘 300 首截断存储并共享随机牌堆快照（含去重与队列键计数器恢复）；`CacheManager::clear` 保护活跃播放下载，封面清理与索引落盘加锁防竞态；`AuthCoordinator` 将密钥链提交、取消检查与回滚纳入同一事务锁；网络错误日志剥离敏感 URL 凭据；`audioEngine` 串行化传输命令并加固初始化监听与输入法/快捷键避让。
+  * **双端依赖安全审计清零**：升级 `serde_json 1.0.157`、`serde 1.0.230`、`ringbuf 0.6.0` 与 `vitest 4.1.12`，`cargo audit` 与 `pnpm audit` 均达成 0 漏洞。
 * **v0.4.0**
   * **纯 Rust 原生音频引擎（Phase 1）**：以 `symphonia + cpal + ringbuf + rubato` 全面替换 WebView2 `<audio>` 与 `aria://audio/` 代理，落地独立解码线程、固定设备采样率重采样、PCM 增益斜坡淡入淡出、设备热拔插恢复及基于短租约/下载优先级/有界 `RangeWindow` 的渐进缓存读取。
   * **纯 Rust 零分配 DSP 与无锁波形探针（Phase 2）**：在实时音频管线内落地 4 档立体声 Biquad EQ（18ms 交叉淡变）、立体声链接动态压缩响度归一化及按需启停的 128 点无锁示波器探针，完整恢复暗房页 4K 双轨示波器与调音体验。

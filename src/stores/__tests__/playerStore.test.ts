@@ -86,6 +86,7 @@ import { useAuthStore } from "@/stores/useAuthStore";
 import { useNavStore } from "@/stores/useNavStore";
 import { useOverlayStore } from "@/stores/useOverlayStore";
 import { usePlaybackProgressStore } from "@/stores/usePlaybackProgressStore";
+import { useSettingsStore } from "@/stores/useSettingsStore";
 import {
   dismissFmTrack,
   filterFmRecommendations,
@@ -975,6 +976,256 @@ describe("usePlayerStore resilience & lifecycle", () => {
     expect(usePlaybackProgressStore.getState().currentTimeSec).toBeCloseTo(0.4);
   });
 
+  it("consumes atomic wakeup.playbackSnapshot without issuing a second sessionLoad (P1-01)", async () => {
+    const t1 = makeTrack(31);
+    const t2 = makeTrack(32);
+    const resolved32 = makeResolved(32);
+    const atomicSnap = {
+      requestId: 20,
+      generation: 8,
+      epoch: 1,
+      eventSeq: 5,
+      trackId: 32,
+      state: "Playing" as const,
+      desiredPlaying: true,
+      currentSec: 18.2,
+      durationSec: 200,
+      seekable: true,
+      volume: 0.78,
+      muted: false,
+      waveformEnabled: false,
+      trackFadeEnabled: true,
+      eqPreset: "flat" as const,
+      loudnessNormalization: false,
+    };
+    hoisted.mockTauriApi.sessionConsumeWakeup.mockResolvedValueOnce({
+      hibernateSnapshot: null,
+      pendingMediaAction: null,
+      cachedProfile: null,
+      activeResolvedAudio: resolved32,
+      audioSnapshot: atomicSnap,
+      playbackSnapshot: {
+        queue: [t1, t2],
+        currentIndex: 1,
+        volume: 0.78,
+        muted: false,
+        playMode: "sequence",
+        showLyrics: true,
+      },
+    });
+    hoisted.mockTauriApi.sessionLoad.mockClear();
+
+    await usePlayerStore.getState().initPlayer();
+
+    expect(hoisted.mockTauriApi.sessionLoad).not.toHaveBeenCalled();
+    expect(usePlayerStore.getState().currentTrack?.id).toBe(32);
+    expect(usePlayerStore.getState().isPlaying).toBe(true);
+    expect(usePlayerStore.getState().resolvedAudio).toEqual(resolved32);
+  });
+
+  it("resets playing state and resolvedAudio on active-generation Cancelled error without skipping (P1-02)", async () => {
+    hoisted.mockTauriApi.audioResolve.mockImplementation(async (t: Track) =>
+      makeResolved(t.id)
+    );
+    await usePlayerStore.getState().initPlayer();
+    await usePlayerStore
+      .getState()
+      .playTrackFromList([makeTrack(41), makeTrack(42)], 0);
+
+    const callbacks = hoisted.getCallbacks()!;
+    callbacks.onStateChange(true);
+    hoisted.mockAudioEngine.load.mockClear();
+
+    callbacks.onError("播放请求已取消", "Cancelled", false);
+    expect(usePlayerStore.getState().currentTrack?.id).toBe(41);
+    expect(usePlayerStore.getState().isPlaying).toBe(false);
+    expect(usePlayerStore.getState().resolvedAudio).toBeNull();
+    expect(hoisted.mockAudioEngine.load).not.toHaveBeenCalled();
+  });
+
+  it("honors SMTC pause received mid-audioResolve so track loads paused instead of auto-playing (P1-04)", async () => {
+    let mediaHandler: ((event: { payload: { action: string } }) => void) | null =
+      null;
+    hoisted.mockListen.mockImplementationOnce(
+      async (
+        _event: string,
+        handler: (event: { payload: { action: string } }) => void
+      ) => {
+        mediaHandler = handler;
+        return () => {};
+      }
+    );
+
+    const binding = usePlayerStore.getState().bindMediaControlListener();
+    await binding.ready;
+
+    let resolveAudio!: (val: ResolvedAudio) => void;
+    hoisted.mockTauriApi.audioResolve.mockImplementationOnce(
+      () =>
+        new Promise<ResolvedAudio>((resolve) => {
+          resolveAudio = resolve;
+        })
+    );
+
+    const playPromise = usePlayerStore
+      .getState()
+      .playTrackFromList([makeTrack(61)], 0);
+    expect(usePlayerStore.getState().isLoadingTrack).toBe(true);
+
+    // User presses hardware/SMTC Pause while audioResolve is still in flight
+    mediaHandler!({ payload: { action: "pause" } });
+
+    resolveAudio(makeResolved(61));
+    await playPromise;
+
+    expect(hoisted.mockAudioEngine.load).toHaveBeenCalledWith(
+      {
+        trackId: 61,
+        qualityKey: "lossless_flac",
+        isTrial: false,
+        trialStartMs: null,
+        trialEndMs: null,
+      },
+      false,
+      undefined,
+      makeMeta(61)
+    );
+    binding.dispose();
+  });
+
+  it("propagates paused intent across VIP trial skip and stops auto-skip on resolve failure (P1-04)", async () => {
+    let mediaHandler: ((event: { payload: { action: string } }) => void) | null =
+      null;
+    hoisted.mockListen.mockImplementationOnce(
+      async (
+        _event: string,
+        handler: (event: { payload: { action: string } }) => void
+      ) => {
+        mediaHandler = handler;
+        return () => {};
+      }
+    );
+
+    const binding = usePlayerStore.getState().bindMediaControlListener();
+    await binding.ready;
+
+    // 1. Pause mid-resolve -> trial skip must load next track paused (autoPlay=false)
+    const prevSkipTrial = useSettingsStore.getState().settings.skipTrialTracks;
+    useSettingsStore.setState((s) => ({
+      settings: { ...s.settings, skipTrialTracks: true },
+    }));
+    let resolveTrial!: (val: ResolvedAudio) => void;
+    hoisted.mockTauriApi.audioResolve
+      .mockImplementationOnce(
+        () =>
+          new Promise<ResolvedAudio>((resolve) => {
+            resolveTrial = resolve;
+          })
+      )
+      .mockResolvedValueOnce(makeResolved(72));
+
+    const trialPlay = usePlayerStore
+      .getState()
+      .playTrackFromList([makeTrack(71), makeTrack(72)], 0);
+    mediaHandler!({ payload: { action: "pause" } });
+    resolveTrial({ ...makeResolved(71), isTrial: true });
+    await trialPlay;
+    useSettingsStore.setState((s) => ({
+      settings: { ...s.settings, skipTrialTracks: prevSkipTrial },
+    }));
+
+    expect(hoisted.mockAudioEngine.load).toHaveBeenLastCalledWith(
+      expect.objectContaining({ trackId: 72 }),
+      false,
+      undefined,
+      makeMeta(72)
+    );
+
+    // 2. Pause mid-resolve -> resolve failure must NOT auto-skip to next track
+    let rejectFirst!: (err: Error) => void;
+    hoisted.mockTauriApi.audioResolve.mockImplementationOnce(
+      () =>
+        new Promise<ResolvedAudio>((_, reject) => {
+          rejectFirst = reject;
+        })
+    );
+    hoisted.mockAudioEngine.load.mockClear();
+
+    const failPlay = usePlayerStore
+      .getState()
+      .playTrackFromList([makeTrack(81), makeTrack(82)], 0);
+    mediaHandler!({ payload: { action: "pause" } });
+    rejectFirst(new Error("网络请求超时"));
+    await failPlay;
+
+    expect(usePlayerStore.getState().currentTrack?.id).toBe(81);
+    expect(hoisted.mockAudioEngine.load).not.toHaveBeenCalled();
+
+    binding.dispose();
+  });
+
+  it("restores shared ShuffleSnapshot order across hibernation wakeup and backtracks accurately (P2-02)", async () => {
+    hoisted.mockTauriApi.audioResolve.mockImplementation(async (t: Track) =>
+      makeResolved(t.id)
+    );
+    const tracks = [makeTrack(1), makeTrack(2), makeTrack(3), makeTrack(4)];
+    const queueKeys = ["k-1", "k-2", "k-3", "k-4"];
+    hoisted.mockTauriApi.sessionConsumeWakeup.mockResolvedValueOnce({
+      hibernateSnapshot: null,
+      pendingMediaAction: null,
+      pendingMediaActions: [],
+      cachedProfile: null,
+      activeResolvedAudio: makeResolved(4),
+      audioSnapshot: {
+        requestId: 5,
+        generation: 2,
+        epoch: 1,
+        eventSeq: 10,
+        trackId: 4,
+        state: "Playing",
+        desiredPlaying: true,
+        currentSec: 2.0,
+        durationSec: 200,
+        seekable: true,
+        volume: 0.78,
+        muted: false,
+        waveformEnabled: false,
+        trackFadeEnabled: true,
+        eqPreset: "flat",
+        loudnessNormalization: false,
+      },
+      playbackSnapshot: {
+        queue: tracks,
+        queueKeys,
+        // Shared shuffle order: 1 -> 4 (current) -> 2 -> 3
+        shuffleState: {
+          orderKeys: ["k-1", "k-4", "k-2", "k-3"],
+          cursor: 1,
+        },
+        currentIndex: 3,
+        volume: 0.78,
+        muted: false,
+        playMode: "shuffle",
+        showLyrics: true,
+      },
+    });
+
+    await usePlayerStore.getState().initPlayer();
+    expect(usePlayerStore.getState().currentTrack?.id).toBe(4);
+
+    // Next must follow shared order -> track 2
+    await usePlayerStore.getState().playNext(false);
+    expect(usePlayerStore.getState().currentTrack?.id).toBe(2);
+
+    // Prev (<4s) must backtrack to track 4, then track 1
+    usePlaybackProgressStore.getState().setProgress({ currentTimeSec: 1 });
+    await usePlayerStore.getState().playPrev();
+    expect(usePlayerStore.getState().currentTrack?.id).toBe(4);
+    usePlaybackProgressStore.getState().setProgress({ currentTimeSec: 1 });
+    await usePlayerStore.getState().playPrev();
+    expect(usePlayerStore.getState().currentTrack?.id).toBe(1);
+  });
+
   it("saves hibernate snapshot on pause and does not skip tracks on DeviceLost errors", async () => {
     hoisted.mockTauriApi.audioResolve.mockImplementation(async (t: Track) =>
       makeResolved(t.id)
@@ -1226,5 +1477,121 @@ describe("usePlayerStore resilience & lifecycle", () => {
     // NaN volume must be ignored cleanly
     usePlayerStore.getState().setVolume(Number.NaN);
     expect(usePlayerStore.getState().volume).toBe(0.6);
+  });
+
+  it("advances queueKeyCounter past restored queueKeys and regenerates duplicate persisted keys", async () => {
+    hoisted.mockTauriApi.sessionLoad.mockResolvedValueOnce({
+      queue: [makeTrack(123), makeTrack(456)],
+      queueKeys: ["q-1-123", "q-10-456"],
+      currentIndex: 0,
+      volume: 0.78,
+      muted: false,
+      playMode: "sequence",
+      showLyrics: true,
+    });
+
+    await usePlayerStore.getState().initPlayer();
+    usePlayerStore.getState().appendToQueue(makeTrack(123));
+
+    const keys = usePlayerStore.getState().queueKeys;
+    expect(keys).toEqual(["q-1-123", "q-10-456", "q-11-123"]);
+    expect(new Set(keys).size).toBe(3);
+
+    // Duplicate persisted keys must be rejected and regenerated uniquely
+    resetPlayerInternalsForTest();
+    hoisted.mockTauriApi.sessionLoad.mockResolvedValueOnce({
+      queue: [makeTrack(123), makeTrack(123)],
+      queueKeys: ["q-1-123", "q-1-123"],
+      currentIndex: 0,
+      volume: 0.78,
+      muted: false,
+      playMode: "sequence",
+      showLyrics: true,
+    });
+
+    await usePlayerStore.getState().initPlayer();
+    const regenerated = usePlayerStore.getState().queueKeys;
+    expect(regenerated).toHaveLength(2);
+    expect(new Set(regenerated).size).toBe(2);
+  });
+
+  it("preserves final playback intent across consecutive pendingMediaActions toggles on hot-adopted playback", async () => {
+    const t1 = makeTrack(701);
+    hoisted.mockTauriApi.sessionConsumeWakeup.mockResolvedValueOnce({
+      hibernateSnapshot: null,
+      pendingMediaAction: "toggle",
+      pendingMediaActions: ["toggle", "toggle"],
+      cachedProfile: null,
+      audioSnapshot: {
+        generation: 7,
+        seq: 12,
+        trackId: 701,
+        state: "Playing",
+        currentSec: 32,
+        durationSec: 200,
+        bufferedSec: 80,
+        volume: 0.8,
+        muted: false,
+        errorCode: null,
+        errorMessage: null,
+      },
+      activeResolvedAudio: makeResolved(701),
+      playbackSnapshot: {
+        queue: [t1],
+        queueKeys: ["q-5-701"],
+        currentIndex: 0,
+        volume: 0.8,
+        muted: false,
+        playMode: "sequence",
+        showLyrics: true,
+      },
+    });
+
+    await usePlayerStore.getState().initPlayer();
+
+    // First toggle pauses, second toggle resumes instead of reading stale isPlaying === true
+    expect(hoisted.mockAudioEngine.pause).toHaveBeenCalledTimes(1);
+    expect(hoisted.mockAudioEngine.play).toHaveBeenCalledTimes(1);
+    expect(hoisted.mockAudioEngine.pause.mock.invocationCallOrder[0]).toBeLessThan(
+      hoisted.mockAudioEngine.play.mock.invocationCallOrder[0]
+    );
+
+    // Intermediate Paused callback from the first toggle must NOT clear pendingPlayIntent === true
+    hoisted.getCallbacks()?.onStateChange(false);
+    expect(usePlayerStore.getState().isPlaying).toBe(false);
+
+    // Another toggle while pendingPlayIntent is still true must pause (not issue a duplicate play)
+    await usePlayerStore.getState().togglePlay();
+    expect(hoisted.mockAudioEngine.pause).toHaveBeenCalledTimes(2);
+    expect(hoisted.mockAudioEngine.play).toHaveBeenCalledTimes(1);
+  });
+
+  it("deduplicates persisted shuffleSnapshot orderKeys on restore (P2-02)", async () => {
+    const t1 = makeTrack(801);
+    const t2 = makeTrack(802);
+    const t3 = makeTrack(803);
+
+    hoisted.mockTauriApi.sessionLoad.mockResolvedValueOnce({
+      queue: [t1, t2, t3],
+      queueKeys: ["q-1-801", "q-2-802", "q-3-803"],
+      currentIndex: 0,
+      volume: 0.8,
+      muted: false,
+      playMode: "shuffle",
+      showLyrics: true,
+      shuffleState: {
+        orderKeys: ["q-1-801", "q-1-801", "q-2-802", "q-3-803"],
+        cursor: 0,
+      },
+    });
+    hoisted.mockTauriApi.audioResolve.mockImplementation(async (t: Track) =>
+      makeResolved(t.id)
+    );
+
+    await usePlayerStore.getState().initPlayer();
+    await usePlayerStore.getState().playNext(false);
+
+    // Must advance to t2 instead of repeating t1 due to duplicate key in snapshot
+    expect(usePlayerStore.getState().currentTrack?.id).toBe(802);
   });
 });

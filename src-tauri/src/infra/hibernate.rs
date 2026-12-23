@@ -1,6 +1,7 @@
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, WebviewWindowBuilder};
@@ -11,7 +12,7 @@ use crate::infra::audio::types::AudioPlaybackState;
 use crate::netease::models::{ResolvedAudio, UserProfile};
 
 pub const MAIN_WINDOW_LABEL: &str = "main";
-pub const HIBERNATE_IDLE_DELAY_SECS: u64 = 60;
+pub const HIBERNATE_IDLE_DELAY_SECS: u64 = 15;
 #[cfg(target_os = "windows")]
 pub const WEBVIEW2_LOGIN_BROWSER_ARGS: &str =
     "--disable-features=msWebOOUI,msPdfOOUI,HardwareMediaKeyHandling,MediaSessionService";
@@ -34,8 +35,11 @@ pub struct HibernateSnapshot {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WakeupPayload {
+    pub playback_snapshot: Option<crate::infra::state_store::PlaybackSnapshot>,
     pub hibernate_snapshot: Option<HibernateSnapshot>,
     pub pending_media_action: Option<String>,
+    #[serde(default)]
+    pub pending_media_actions: Vec<String>,
     pub active_resolved_audio: Option<ResolvedAudio>,
     pub audio_snapshot: Option<crate::infra::audio::types::AudioSnapshot>,
     pub cached_profile: Option<UserProfile>,
@@ -49,13 +53,42 @@ impl Drop for CreatingMainGuard {
     }
 }
 
+const MAX_PENDING_ACTIONS: usize = 8;
+const RESOLVE_HANDOFF: Duration = Duration::from_secs(3);
+
+#[derive(Default)]
+struct ResolveState {
+    active: usize,
+    handoff_until: Option<Instant>,
+}
+
+pub(crate) struct ResolveGuard<'a>(&'a Mutex<ResolveState>);
+
+impl ResolveGuard<'_> {
+    pub(crate) fn succeeded(self) {
+        // A loading event can belong to an older track. Let the deadline expire
+        // independently so overlapping resolves cannot cancel each other's handoff.
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .handoff_until = Some(Instant::now() + RESOLVE_HANDOFF);
+    }
+}
+
+impl Drop for ResolveGuard<'_> {
+    fn drop(&mut self) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).active -= 1;
+    }
+}
+
 struct MainReadyState {
     ready: bool,
-    pending_media_action: Option<String>,
+    pending_media_actions: VecDeque<String>,
 }
 
 #[derive(Clone)]
 pub struct HibernateController {
+    resolving: Arc<Mutex<ResolveState>>,
     busy_transition: Arc<AtomicBool>,
     is_playing: Arc<AtomicBool>,
     generation: Arc<AtomicU64>,
@@ -77,13 +110,14 @@ impl Default for HibernateController {
 impl HibernateController {
     pub fn new() -> Self {
         Self {
+            resolving: Arc::default(),
             busy_transition: Arc::default(),
             is_playing: Arc::new(AtomicBool::new(false)),
             generation: Arc::new(AtomicU64::new(0)),
             snapshot: Arc::new(Mutex::new(None)),
             main_ready_state: Arc::new(Mutex::new(MainReadyState {
                 ready: false,
-                pending_media_action: None,
+                pending_media_actions: VecDeque::new(),
             })),
             cached_profile: Arc::new(Mutex::new(None)),
             reveal_on_ready: Arc::new(AtomicBool::new(false)),
@@ -102,8 +136,21 @@ impl HibernateController {
         );
     }
 
+    pub(crate) fn begin_resolve(&self) -> ResolveGuard<'_> {
+        self.resolving
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .active += 1;
+        ResolveGuard(&self.resolving)
+    }
+
     fn can_destroy(&self) -> bool {
-        !self.busy_transition.load(Ordering::SeqCst)
+        let state = self.resolving.lock().unwrap_or_else(|e| e.into_inner());
+        state.active == 0
+            && state
+                .handoff_until
+                .is_none_or(|until| Instant::now() >= until)
+            && !self.busy_transition.load(Ordering::SeqCst)
             && !self.is_creating_main.load(Ordering::Acquire)
     }
 
@@ -176,24 +223,25 @@ impl HibernateController {
 
     #[cfg(test)]
     pub fn set_pending_media_action(&self, action: String) {
-        if let Ok(mut guard) = self.main_ready_state.lock() {
-            guard.pending_media_action = Some(action);
-        }
+        self.queue_media_action_if_not_ready(false, &action);
     }
 
-    pub fn take_pending_media_action(&self) -> Option<String> {
+    fn take_pending_media_actions(&self) -> Vec<String> {
         self.main_ready_state
             .lock()
-            .ok()
-            .and_then(|mut g| g.pending_media_action.take())
+            .map(|mut g| g.pending_media_actions.drain(..).collect())
+            .unwrap_or_default()
     }
 
-    /// Atomically marks main WebView ready and drains any pending tray media action.
-    pub fn mark_main_ready_and_take_pending(&self) -> Option<String> {
-        self.main_ready_state.lock().ok().and_then(|mut g| {
-            g.ready = true;
-            g.pending_media_action.take()
-        })
+    /// Atomically mark the WebView ready and drain actions received after wakeup.
+    pub fn mark_main_ready_and_take_pending(&self) -> Vec<String> {
+        self.main_ready_state
+            .lock()
+            .map(|mut g| {
+                g.ready = true;
+                g.pending_media_actions.drain(..).collect()
+            })
+            .unwrap_or_default()
     }
 
     /// Atomically checks readiness and queues a tray media action when not ready.
@@ -203,7 +251,15 @@ impl HibernateController {
             if has_window && guard.ready {
                 return true;
             }
-            guard.pending_media_action = Some(action.to_string());
+            let queue = &mut guard.pending_media_actions;
+            let intent = |a: &str| matches!(a, "play" | "pause");
+            if intent(action) && queue.back().is_some_and(|last| intent(last)) {
+                queue.pop_back();
+            }
+            if queue.len() == MAX_PENDING_ACTIONS {
+                queue.pop_front();
+            }
+            queue.push_back(action.to_owned());
             return false;
         }
         false
@@ -221,15 +277,24 @@ impl HibernateController {
 
     pub fn consume_wakeup(&self) -> WakeupPayload {
         let hibernate_snapshot = self.snapshot.lock().ok().and_then(|mut g| g.take());
-        let pending_media_action = self.take_pending_media_action();
+        let pending_media_actions = self.take_pending_media_actions();
         let cached_profile = self.cached_profile();
         WakeupPayload {
+            playback_snapshot: None,
             hibernate_snapshot,
-            pending_media_action,
+            pending_media_action: pending_media_actions.last().cloned(),
+            pending_media_actions,
             active_resolved_audio: None,
             audio_snapshot: None,
             cached_profile,
         }
+    }
+
+    pub(crate) fn restore_if_missing(&self, saved: HibernateSnapshot) {
+        self.snapshot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert(saved);
     }
 
     pub fn mark_reveal_on_ready(&self, reveal: bool) {
@@ -334,6 +399,7 @@ pub fn evaluate_idle_hibernate(app: &AppHandle) {
 
                 match window.destroy() {
                     Ok(()) => {
+                        state.background.rollback(&app_for_main, &state.hibernate);
                         info!("Main WebView destroyed after idle grace period to release memory");
                     }
                     Err(err) => {
@@ -493,7 +559,7 @@ pub fn handle_main_ready(app: &AppHandle) {
 
     // Atomically mark main WebView ready and drain any tray media action queued before ready
     // so handle_media_action() can never slip an action in between check and flush.
-    if let Some(action) = state.hibernate.mark_main_ready_and_take_pending() {
+    for action in state.hibernate.mark_main_ready_and_take_pending() {
         let _ = app.emit(
             "aria://media-control",
             serde_json::json!({ "action": action }),
@@ -517,6 +583,47 @@ pub fn handle_main_ready(app: &AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolve_guards_release_on_failure_and_unwind() {
+        let ctrl = HibernateController::new();
+        let first = ctrl.begin_resolve();
+        assert!(!ctrl.can_destroy());
+        assert!(std::panic::catch_unwind(|| {
+            let _second = ctrl.begin_resolve();
+            panic!("resolve failed");
+        })
+        .is_err());
+        assert!(!ctrl.can_destroy());
+        drop(first);
+        assert!(ctrl.can_destroy());
+    }
+
+    #[test]
+    fn successful_resolve_defers_destroy_until_handoff_expires() {
+        let ctrl = HibernateController::new();
+        ctrl.begin_resolve().succeeded();
+        drop(ctrl.begin_resolve());
+        assert!(!ctrl.can_destroy());
+        ctrl.sync_audio_state(AudioPlaybackState::Loading);
+        ctrl.resolving.lock().unwrap().handoff_until = Some(Instant::now());
+        assert!(!ctrl.can_destroy());
+        ctrl.sync_audio_state(AudioPlaybackState::Playing);
+        assert!(ctrl.can_destroy());
+    }
+
+    #[test]
+    fn pending_play_preserves_stop_but_replaces_pause() {
+        let ctrl = HibernateController::new();
+        for action in ["stop", "play"] {
+            ctrl.queue_media_action_if_not_ready(false, action);
+        }
+        assert_eq!(ctrl.take_pending_media_actions(), ["stop", "play"]);
+        for action in ["pause", "play"] {
+            ctrl.queue_media_action_if_not_ready(false, action);
+        }
+        assert_eq!(ctrl.take_pending_media_actions(), ["play"]);
+    }
 
     #[test]
     fn hibernation_preserves_playback_and_defers_transitions() {
@@ -578,7 +685,29 @@ mod tests {
     }
 
     #[test]
-    fn pending_media_action_keeps_latest_request_only() {
+    fn pending_actions_preserve_skips_merge_intents_and_bound_backlog() {
+        let ctrl = HibernateController::new();
+        for action in ["next", "next", "play", "pause", "previous"] {
+            assert!(!ctrl.queue_media_action_if_not_ready(true, action));
+        }
+        let payload = ctrl.consume_wakeup();
+        assert_eq!(
+            payload.pending_media_actions,
+            ["next", "next", "pause", "previous"]
+        );
+        assert_eq!(payload.pending_media_action.as_deref(), Some("previous"));
+        assert!(ctrl.consume_wakeup().pending_media_actions.is_empty());
+        for _ in 0..10 {
+            ctrl.queue_media_action_if_not_ready(true, "next");
+        }
+        ctrl.queue_media_action_if_not_ready(true, "previous");
+        let actions = ctrl.mark_main_ready_and_take_pending();
+        assert_eq!(actions.len(), 8);
+        assert_eq!(actions[7], "previous");
+    }
+
+    #[test]
+    fn legacy_pending_media_action_keeps_latest_request() {
         let ctrl = HibernateController::new();
         ctrl.set_pending_media_action("toggle".into());
         ctrl.set_pending_media_action("next".into());
@@ -633,8 +762,11 @@ mod tests {
 
         // Action arrives between session_consume_wakeup and app_main_ready
         ctrl.set_pending_media_action("next".into());
-        assert_eq!(ctrl.take_pending_media_action().as_deref(), Some("next"));
-        assert!(ctrl.take_pending_media_action().is_none());
+        assert_eq!(
+            ctrl.take_pending_media_actions().last().map(String::as_str),
+            Some("next")
+        );
+        assert!(ctrl.take_pending_media_actions().is_empty());
     }
 
     #[test]
@@ -664,17 +796,19 @@ mod tests {
         let ctrl = HibernateController::new();
         assert!(!ctrl.queue_media_action_if_not_ready(true, "toggle"));
         assert_eq!(
-            ctrl.mark_main_ready_and_take_pending().as_deref(),
+            ctrl.mark_main_ready_and_take_pending()
+                .last()
+                .map(String::as_str),
             Some("toggle")
         );
         assert!(ctrl.is_main_ready());
         // Once ready with an existing window, action should emit immediately instead of queueing
         assert!(ctrl.queue_media_action_if_not_ready(true, "next"));
-        assert!(ctrl.take_pending_media_action().is_none());
+        assert!(ctrl.take_pending_media_actions().is_empty());
         // If window is missing even when ready flag was set, must queue safely
         assert!(!ctrl.queue_media_action_if_not_ready(false, "previous"));
         assert_eq!(
-            ctrl.take_pending_media_action().as_deref(),
+            ctrl.take_pending_media_actions().last().map(String::as_str),
             Some("previous")
         );
     }

@@ -1,4 +1,4 @@
-import type { Track } from "@/types/music";
+import type { ShuffleSnapshot, Track } from "@/types/music";
 
 /**
  * Deterministic Fisher-Yates shuffle deck keyed by stable `queueKeys`.
@@ -17,6 +17,41 @@ export class ShuffleDeck {
 
   reset(): void {
     this.orderKeys = [];
+  }
+
+  exportSnapshot(
+    queueKeys: string[],
+    currentIndex: number
+  ): ShuffleSnapshot | null {
+    if (this.orderKeys.length === 0) return null;
+    const currentKey =
+      currentIndex >= 0 && currentIndex < queueKeys.length
+        ? queueKeys[currentIndex]
+        : null;
+    const cursor = currentKey ? Math.max(0, this.orderKeys.indexOf(currentKey)) : 0;
+    return {
+      orderKeys: [...this.orderKeys],
+      cursor,
+    };
+  }
+
+  restoreSnapshot(
+    snapshot: ShuffleSnapshot | null | undefined,
+    queue: Track[],
+    queueKeys: string[],
+    currentIndex: number
+  ): void {
+    if (
+      snapshot &&
+      Array.isArray(snapshot.orderKeys) &&
+      snapshot.orderKeys.length > 0
+    ) {
+      this.orderKeys = [...new Set(snapshot.orderKeys)];
+      this.sync(queue, queueKeys, currentIndex);
+      return;
+    }
+    this.orderKeys = [];
+    this.sync(queue, queueKeys, currentIndex);
   }
 
   setRngForTest(rng: () => number): void {

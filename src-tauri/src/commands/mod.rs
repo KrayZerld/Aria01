@@ -1,7 +1,7 @@
 pub mod audio;
 pub use audio::*;
 
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tauri::{AppHandle, Manager, State, Url};
@@ -26,10 +26,47 @@ use crate::netease::models::{
     PlaylistSummary, QualityLevel, ResolvedAudio, SearchResult, Track, UserProfile,
     WebLoginCheckResult,
 };
-use crate::netease::parser::{is_valid_cookie_token, ESSENTIAL_AUTH_COOKIE_KEYS};
+use crate::netease::parser::{
+    filter_essential_cookies, format_cookie_map, is_valid_cookie_token, ESSENTIAL_AUTH_COOKIE_KEYS,
+};
 use crate::netease::resolver::TrackResolver;
 
+#[derive(Default)]
+pub struct AuthCoordinator {
+    generation: Arc<AtomicU64>,
+    web_generation: AtomicU64,
+    commit_lock: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl AuthCoordinator {
+    fn current(&self) -> u64 {
+        self.generation.load(Ordering::SeqCst)
+    }
+
+    fn invalidate(&self) -> u64 {
+        self.generation
+            .fetch_add(1, Ordering::SeqCst)
+            .wrapping_add(1)
+    }
+
+    fn cancelled() -> AppError {
+        AppError::new(
+            ErrorCode::AuthRequired,
+            "登录流程已取消或已被新的认证操作取代",
+        )
+    }
+
+    async fn commit(&self, flow_gen: u64) -> Result<tokio::sync::OwnedMutexGuard<()>, AppError> {
+        let guard = self.commit_lock.clone().lock_owned().await;
+        if self.current() != flow_gen {
+            return Err(Self::cancelled());
+        }
+        Ok(guard)
+    }
+}
+
 pub struct AppState {
+    pub auth: AuthCoordinator,
     pub local_history: crate::domain::listening_history::LocalHistoryStore,
     pub netease: NeteaseClient,
     pub resolver: Arc<dyn TrackResolver>,
@@ -53,19 +90,156 @@ pub struct AppState {
 // Authentication Commands
 // -----------------------------------------------------------------------------
 
+trait LoginStore: Send + 'static {
+    fn snapshot(&self) -> Result<Option<String>, String>;
+    fn replace(&mut self, cookie: Option<&str>) -> Result<(), String>;
+}
+
+impl LoginStore for AuthStore {
+    fn snapshot(&self) -> Result<Option<String>, String> {
+        // AuthStore::load_cookie conflates read failures with an empty slot.
+        // Keep this entry in sync with infra::auth_store until it exposes a fallible read.
+        let entry = keyring::Entry::new("com.kray7erld.aria01", "netease_cookie")
+            .map_err(|e| e.to_string())?;
+        match entry.get_password() {
+            Ok(cookie) => Ok(Some(cookie)),
+            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(err) => Err(err.to_string()),
+        }
+    }
+
+    fn replace(&mut self, cookie: Option<&str>) -> Result<(), String> {
+        match cookie {
+            Some(cookie) => self.save_cookie(cookie),
+            None => self.clear_cookie(),
+        }
+    }
+}
+
+impl AuthCoordinator {
+    async fn logout(
+        &self,
+        client: &NeteaseClient,
+        hibernate: &HibernateController,
+        clear: impl FnOnce() -> Result<(), String> + Send + 'static,
+    ) -> Result<(), AppError> {
+        let _guard = self.commit_lock.lock().await;
+        self.invalidate();
+        hibernate.set_cached_profile(None);
+        client.clear_cookies().await;
+        tokio::task::spawn_blocking(clear)
+            .await
+            .map_err(|e| AppError::internal("清理登录凭证", e))?
+            .map_err(|err| AppError::storage("清理系统密钥链凭证", err))
+    }
+
+    async fn commit_login(
+        &self,
+        flow_gen: u64,
+        client: &NeteaseClient,
+        hibernate: &HibernateController,
+        profile: UserProfile,
+        verified_cookies: std::collections::HashMap<String, String>,
+        mut store: impl LoginStore,
+    ) -> Result<AuthImportResult, AppError> {
+        let guard = self.commit(flow_gen).await?;
+        let generation = self.generation.clone();
+        let client = client.clone();
+        let hibernate = hibernate.clone();
+        // Keep serialization through rollback even if the IPC future is dropped.
+        tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            let exported = format_cookie_map(&filter_essential_cookies(&verified_cookies), false);
+            let previous = store.snapshot();
+            if generation.load(Ordering::SeqCst) != flow_gen {
+                return Err(Self::cancelled());
+            }
+            let saved = previous.and_then(|old| store.replace(Some(&exported)).map(|()| old));
+
+            // This CAS decides cancellation vs commit. Never expose tentative
+            // cookies or a tentative profile to other requests.
+            if generation
+                .compare_exchange(
+                    flow_gen,
+                    flow_gen.wrapping_add(1),
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                )
+                .is_err()
+            {
+                if let Ok(old) = saved {
+                    store
+                        .replace(old.as_deref())
+                        .map_err(|e| AppError::storage("还原系统密钥链凭证", e))?;
+                }
+                return Err(Self::cancelled());
+            }
+            let persist_warning = saved.err().map(|err| {
+                warn!("Failed persisting login cookie in OS keychain: {err}");
+                "系统密钥链写入失败，本次登录仅在当前会话有效，重启后需重新登录".into()
+            });
+            tokio::runtime::Handle::current()
+                .block_on(client.apply_verified_cookies(verified_cookies));
+            hibernate.set_cached_profile(Some(profile.clone()));
+            Ok(AuthImportResult {
+                profile,
+                persist_warning,
+            })
+        })
+        .await
+        .map_err(|e| AppError::internal("提交登录凭证", e))?
+    }
+}
+
+impl AppState {
+    async fn commit_login(
+        &self,
+        flow_gen: u64,
+        profile: UserProfile,
+        cookies: std::collections::HashMap<String, String>,
+    ) -> Result<AuthImportResult, AppError> {
+        let store = self.auth_store.clone();
+        self.auth
+            .commit_login(
+                flow_gen,
+                &self.netease,
+                &self.hibernate,
+                profile,
+                cookies,
+                store,
+            )
+            .await
+    }
+}
+
+#[tauri::command]
+pub fn auth_cancel_flow(state: State<'_, AppState>) {
+    state.auth.invalidate();
+}
+
 #[tauri::command]
 pub async fn auth_get_account(state: State<'_, AppState>) -> Result<Option<UserProfile>, AppError> {
+    let flow_gen = {
+        let _guard = state.auth.commit_lock.lock().await;
+        state.auth.current()
+    };
     let profile = state
         .netease
         .get_account_info()
         .await
         .map_err(AppError::from)?;
+    let _guard = state.auth.commit(flow_gen).await?;
     state.hibernate.set_cached_profile(profile.clone());
     Ok(profile)
 }
 
 #[tauri::command]
-pub async fn auth_web_login_open(app: AppHandle) -> Result<(), AppError> {
+pub async fn auth_web_login_open(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), AppError> {
+    let flow = state.auth.invalidate();
+    state.auth.web_generation.store(flow, Ordering::SeqCst);
     open_or_focus_web_login_window(&app)
 }
 
@@ -74,6 +248,8 @@ pub async fn auth_web_login_check(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<WebLoginCheckResult, AppError> {
+    // A poll dispatched before close must not adopt the cancellation generation.
+    let flow_gen = state.auth.web_generation.load(Ordering::SeqCst);
     let Some(win) = app.get_webview_window(WEB_LOGIN_WINDOW_LABEL) else {
         return Ok(WebLoginCheckResult {
             status: "closed".into(),
@@ -111,22 +287,9 @@ pub async fn auth_web_login_check(
 
     match state.netease.verify_cookie_string(&cookie_str).await {
         Ok(Some((profile, verified_cookies))) => {
-            let exported = state.netease.apply_verified_cookies(verified_cookies).await;
-            let auth_store = state.auth_store.clone();
-            let save_res = tokio::task::spawn_blocking(move || auth_store.save_cookie(&exported))
-                .await
-                .map_err(|e| format!("后台任务异常: {e}"))
-                .and_then(|r| r);
-
-            let persist_warning = match save_res {
-                Ok(()) => None,
-                Err(err) => {
-                    warn!("Failed persisting web login cookie in OS keychain: {err}");
-                    Some("系统密钥链写入失败，本次登录仅在当前会话有效，重启后需重新登录".into())
-                }
-            };
-
-            state.hibernate.set_cached_profile(Some(profile.clone()));
+            let result = state
+                .commit_login(flow_gen, profile, verified_cookies)
+                .await?;
             let _ = win.close();
             if let Some(main_win) = app.get_webview_window("main") {
                 let _ = main_win.set_focus();
@@ -134,10 +297,7 @@ pub async fn auth_web_login_check(
 
             Ok(WebLoginCheckResult {
                 status: "authenticated".into(),
-                result: Some(AuthImportResult {
-                    profile,
-                    persist_warning,
-                }),
+                result: Some(result),
             })
         }
         Ok(None) => Ok(WebLoginCheckResult {
@@ -152,7 +312,11 @@ pub async fn auth_web_login_check(
 }
 
 #[tauri::command]
-pub async fn auth_web_login_close(app: AppHandle) -> Result<(), AppError> {
+pub async fn auth_web_login_close(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), AppError> {
+    state.auth.invalidate();
     if let Some(win) = app.get_webview_window(WEB_LOGIN_WINDOW_LABEL) {
         let _ = win.close();
     }
@@ -164,6 +328,7 @@ pub async fn auth_import_cookie(
     state: State<'_, AppState>,
     cookie: String,
 ) -> Result<AuthImportResult, AppError> {
+    let flow_gen = state.auth.invalidate();
     let trimmed = cookie.trim();
     if trimmed.is_empty() {
         return Err(AppError::invalid_input("Cookie 不能为空"));
@@ -171,24 +336,9 @@ pub async fn auth_import_cookie(
 
     match state.netease.verify_cookie_string(trimmed).await {
         Ok(Some((profile, verified_cookies))) => {
-            let exported = state.netease.apply_verified_cookies(verified_cookies).await;
-            let auth_store = state.auth_store.clone();
-            let save_res = tokio::task::spawn_blocking(move || auth_store.save_cookie(&exported))
+            state
+                .commit_login(flow_gen, profile, verified_cookies)
                 .await
-                .map_err(|e| format!("后台任务异常: {e}"))
-                .and_then(|r| r);
-            let persist_warning = match save_res {
-                Ok(()) => None,
-                Err(err) => {
-                    warn!("Failed persisting imported cookie in OS keychain: {err}");
-                    Some("系统密钥链写入失败，本次登录仅在当前会话有效，重启后需重新登录".into())
-                }
-            };
-            state.hibernate.set_cached_profile(Some(profile.clone()));
-            Ok(AuthImportResult {
-                profile,
-                persist_warning,
-            })
         }
         Ok(None) => Err(AppError::new(
             ErrorCode::AuthRequired,
@@ -200,16 +350,13 @@ pub async fn auth_import_cookie(
 
 #[tauri::command]
 pub async fn auth_logout(state: State<'_, AppState>) -> Result<(), AppError> {
-    state.hibernate.set_cached_profile(None);
-    state.netease.clear_cookies().await;
-    let auth_store = state.auth_store.clone();
-    let res = tokio::task::spawn_blocking(move || auth_store.clear_cookie())
+    let store = state.auth_store.clone();
+    state
+        .auth
+        .logout(&state.netease, &state.hibernate, move || {
+            store.clear_cookie()
+        })
         .await
-        .map_err(|e| AppError::internal("清理登录凭证", e))?;
-    if let Err(err) = res {
-        return Err(AppError::storage("清理系统密钥链凭证", err));
-    }
-    Ok(())
 }
 
 // -----------------------------------------------------------------------------
@@ -383,6 +530,7 @@ pub async fn audio_resolve(
     track: Track,
     quality: Option<QualityLevel>,
 ) -> Result<ResolvedAudio, AppError> {
+    let guard = state.hibernate.begin_resolve();
     let preferred = quality.unwrap_or_else(|| state.state_store.get_settings().preferred_quality);
     let mut resolved = state
         .resolver
@@ -393,6 +541,7 @@ pub async fn audio_resolve(
 
     let metadata = resolved.metadata.clone();
     state.cache.register_stream(resolved);
+    guard.succeeded();
     Ok(metadata)
 }
 
@@ -546,23 +695,141 @@ pub async fn session_save_hibernate(
 
 #[tauri::command]
 pub async fn session_consume_wakeup(state: State<'_, AppState>) -> Result<WakeupPayload, AppError> {
-    state.background.flush().await;
-    let mut wakeup = state.hibernate.consume_wakeup();
-    wakeup.active_resolved_audio = state
-        .active_resolved_audio
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
-    wakeup.audio_snapshot = state
-        .audio
-        .execute(crate::infra::audio::types::AudioCommand::GetSnapshot)
-        .await
-        .ok();
-    Ok(wakeup)
+    state.background.consume_wakeup(&state).await
 }
 
 #[tauri::command]
-pub async fn app_main_ready(app: AppHandle) -> Result<(), AppError> {
+pub fn app_main_ready(app: AppHandle, state: State<'_, AppState>) -> Result<(), AppError> {
+    if app.get_webview_window(MAIN_WINDOW_LABEL).is_none() || state.hibernate.is_hibernated() {
+        return Ok(());
+    }
+    state.background.finish_adoption(&app);
     handle_main_ready(&app);
     Ok(())
+}
+
+#[cfg(test)]
+mod auth_tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct TestStore {
+        cookie: Arc<Mutex<Option<String>>>,
+        pause: Option<(
+            tokio::sync::oneshot::Sender<()>,
+            std::sync::mpsc::Receiver<()>,
+        )>,
+    }
+
+    impl LoginStore for TestStore {
+        fn snapshot(&self) -> Result<Option<String>, String> {
+            Ok(self.cookie.lock().unwrap().clone())
+        }
+
+        fn replace(&mut self, cookie: Option<&str>) -> Result<(), String> {
+            *self.cookie.lock().unwrap() = cookie.map(str::to_owned);
+            if let Some((written, resume)) = self.pause.take() {
+                written.send(()).unwrap();
+                resume
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap();
+            }
+            Ok(())
+        }
+    }
+
+    fn profile(id: u64) -> UserProfile {
+        UserProfile {
+            user_id: id,
+            nickname: format!("user{id}"),
+            avatar_url: String::new(),
+            vip_type: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn cancel_during_save_preserves_previous_session_or_logged_out_state() {
+        for old in [None, Some("MUSIC_U=old".to_owned())] {
+            let auth = AuthCoordinator::default();
+            let client = NeteaseClient::new(false, old.clone(), None).unwrap();
+            let hibernate = HibernateController::new();
+            let old_id = old.as_ref().map(|_| 1);
+            hibernate.set_cached_profile(old_id.map(profile));
+            let cookie = Arc::new(Mutex::new(old.clone()));
+            let (written, pending) = tokio::sync::oneshot::channel();
+            let (resume, wait) = std::sync::mpsc::channel();
+            let login = auth.commit_login(
+                auth.invalidate(),
+                &client,
+                &hibernate,
+                profile(2),
+                [("MUSIC_U".into(), "new".into())].into(),
+                TestStore {
+                    cookie: cookie.clone(),
+                    pause: Some((written, wait)),
+                },
+            );
+            let cancel = async {
+                pending.await.unwrap();
+                assert_eq!(cookie.lock().unwrap().as_deref(), Some("MUSIC_U=new"));
+                assert_eq!(client.has_session().await, old.is_some());
+                assert_eq!(hibernate.cached_profile().map(|p| p.user_id), old_id);
+                auth.invalidate();
+                resume.send(()).unwrap();
+            };
+            let (result, ()) = tokio::join!(login, cancel);
+            assert_eq!(result.unwrap_err().code, ErrorCode::AuthRequired);
+            assert_eq!(*cookie.lock().unwrap(), old);
+            assert_eq!(client.has_session().await, old.is_some());
+            assert_eq!(hibernate.cached_profile().map(|p| p.user_id), old_id);
+        }
+    }
+
+    #[tokio::test]
+    async fn late_verification_cannot_replace_new_login_or_undo_logout() {
+        let auth = AuthCoordinator::default();
+        let client = NeteaseClient::new(false, None, None).unwrap();
+        let hibernate = HibernateController::new();
+        let keychain = Arc::new(Mutex::new(None));
+        let login = |flow, id| {
+            let saved = keychain.clone();
+            auth.commit_login(
+                flow,
+                &client,
+                &hibernate,
+                profile(id),
+                [("MUSIC_U".into(), format!("account{id}"))].into(),
+                TestStore {
+                    cookie: saved,
+                    pause: None,
+                },
+            )
+        };
+        let slow_a = login(auth.invalidate(), 1);
+        login(auth.invalidate(), 2).await.unwrap();
+        assert_eq!(slow_a.await.unwrap_err().code, ErrorCode::AuthRequired);
+        assert!(client.has_session().await);
+        assert_eq!(
+            keychain.lock().unwrap().as_deref(),
+            Some("MUSIC_U=account2")
+        );
+        assert_eq!(hibernate.cached_profile().unwrap().user_id, 2);
+
+        let cancelled = login(auth.current(), 1);
+        auth.invalidate();
+        assert_eq!(cancelled.await.unwrap_err().code, ErrorCode::AuthRequired);
+        assert_eq!(hibernate.cached_profile().unwrap().user_id, 2);
+        let slow_a = login(auth.current(), 1);
+        let saved = keychain.clone();
+        auth.logout(&client, &hibernate, move || {
+            *saved.lock().unwrap() = None;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(slow_a.await.unwrap_err().code, ErrorCode::AuthRequired);
+        assert!(!client.has_session().await);
+        assert!(keychain.lock().unwrap().is_none());
+        assert!(hibernate.cached_profile().is_none());
+    }
 }

@@ -216,7 +216,7 @@ pub fn run() {
                             state.sync_media_state(&mut timeline, &state_evt);
                         }
                         if state_evt.state != AudioPlaybackState::Ended
-                            || !background::handle_ended(&app_for_audio, state_evt.generation)
+                            || !background::handle_ended(&app_for_audio, &state_evt)
                         {
                             let _ = app_for_audio.emit("aria://audio-state", &state_evt);
                         }
@@ -280,6 +280,7 @@ pub fn run() {
                 netease,
                 resolver,
                 auth_store,
+                auth: Default::default(),
                 cache,
                 state_store,
                 hibernate,
@@ -358,6 +359,14 @@ pub fn run() {
                 return;
             }
             match event {
+                WindowEvent::Destroyed => {
+                    if let Some(state) = window.try_state::<AppState>() {
+                        state.hibernate.mark_main_ready(false);
+                        state
+                            .background
+                            .rollback(window.app_handle(), &state.hibernate);
+                    }
+                }
                 #[cfg(desktop)]
                 WindowEvent::Moved(_) | WindowEvent::Resized(_) => {
                     let maximized = window.is_maximized().unwrap_or(false);
@@ -431,6 +440,7 @@ pub fn run() {
             commands::auth_web_login_check,
             commands::auth_web_login_close,
             commands::auth_import_cookie,
+            commands::auth_cancel_flow,
             commands::auth_logout,
             commands::netease_daily_songs,
             commands::netease_personal_fm,

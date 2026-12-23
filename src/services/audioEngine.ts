@@ -77,8 +77,10 @@ export class RustAudioEngine implements IAudioEngine {
   private unlistenProgress: (() => void) | null = null;
   private unlistenState: (() => void) | null = null;
   private unlistenWaveform: (() => void) | null = null;
-  private listenersReady: Promise<void> | null = null;
+  private coreListenersReady: Promise<boolean> | null = null;
+  private waveformListenerReady: Promise<void> | null = null;
   private initialSyncPromise: Promise<AudioSnapshot | null> | null = null;
+  private transportInFlight: Promise<void> | null = null;
   private desiredWaveformEnabled = false;
   private confirmedWaveformEnabled: boolean | null = null;
   private waveformSyncInFlight = false;
@@ -96,43 +98,68 @@ export class RustAudioEngine implements IAudioEngine {
     this.ensureListeners();
   }
 
-  private ensureListeners(): Promise<void> {
-    if (this.listenersReady) return this.listenersReady;
-    if (this.disposed) return Promise.resolve();
+  private ensureCoreListeners(): Promise<boolean> {
+    if (this.coreListenersReady) return this.coreListenersReady;
+    if (this.disposed) return Promise.resolve(false);
 
-    this.listenersReady = Promise.allSettled([
+    this.coreListenersReady = Promise.allSettled([
       listen<AudioProgressEvent>("aria://audio-progress", (event) => {
         this.handleProgressEvent(event.payload);
       }),
       listen<AudioStateEvent>("aria://audio-state", (event) => {
         this.handleStateEvent(event.payload);
       }),
-      listen<AudioWaveformEvent>("aria://audio-waveform", (event) => {
-        this.handleWaveformEvent(event.payload);
-      }),
     ]).then((results) => {
-      const [progressRes, stateRes, waveformRes] = results;
+      const [progressRes, stateRes] = results;
       const allOk =
-        progressRes.status === "fulfilled" &&
-        stateRes.status === "fulfilled" &&
-        waveformRes.status === "fulfilled";
+        progressRes.status === "fulfilled" && stateRes.status === "fulfilled";
 
       if (this.disposed || !allOk) {
         if (progressRes.status === "fulfilled") progressRes.value();
         if (stateRes.status === "fulfilled") stateRes.value();
-        if (waveformRes.status === "fulfilled") waveformRes.value();
         if (!allOk) {
-          this.listenersReady = null;
+          this.coreListenersReady = null;
         }
-        return;
+        return false;
       }
 
       this.unlistenProgress = progressRes.value;
       this.unlistenState = stateRes.value;
-      this.unlistenWaveform = waveformRes.value;
+      return true;
     });
 
-    return this.listenersReady;
+    return this.coreListenersReady;
+  }
+
+  private ensureWaveformListener(): Promise<void> {
+    if (this.waveformListenerReady) return this.waveformListenerReady;
+    if (this.disposed) return Promise.resolve();
+
+    this.waveformListenerReady = listen<AudioWaveformEvent>(
+      "aria://audio-waveform",
+      (event) => {
+        this.handleWaveformEvent(event.payload);
+      }
+    )
+      .then((unWaveform) => {
+        if (this.disposed) {
+          unWaveform();
+        } else {
+          this.unlistenWaveform = unWaveform;
+        }
+      })
+      .catch(() => {
+        // Optional waveform channel failure must never block core playback events
+        this.waveformListenerReady = null;
+      });
+
+    return this.waveformListenerReady;
+  }
+
+  private async ensureListeners(): Promise<boolean> {
+    const coreOk = await this.ensureCoreListeners();
+    void this.ensureWaveformListener();
+    return coreOk;
   }
 
   private resolveFadeWaiter(generation?: number): void {
@@ -267,7 +294,7 @@ export class RustAudioEngine implements IAudioEngine {
         break;
       case "Error": {
         const code = payload.errorCode ?? undefined;
-        if (code === "Cancelled" || code === "Superseded") {
+        if (code === "Superseded") {
           this.resolveFadeWaiter(payload.generation);
           break;
         }
@@ -278,6 +305,8 @@ export class RustAudioEngine implements IAudioEngine {
           this.playing = false;
           this.callbacks?.onStateChange(false);
         }
+        // Active-generation Cancelled still terminates the Rust pipeline (P1-02):
+        // forward to Store so UI and resolvedAudio reset cleanly without getting stuck.
         this.callbacks?.onError(
           payload.message?.trim() || "音频解码或播放失败",
           code,
@@ -380,46 +409,29 @@ export class RustAudioEngine implements IAudioEngine {
   }
 
   async syncSnapshot(): Promise<AudioSnapshot | null> {
+    const listenersOk = await this.ensureListeners();
+    if (!listenersOk) {
+      return null;
+    }
     if (this.initialSyncPromise) return this.initialSyncPromise;
     this.initialSyncPromise = (async () => {
-      await this.ensureListeners();
       try {
         const res = await tauriApi.audioGetSnapshot();
         const snap = res.snapshot;
-        if (snap) {
-          this.activeRequestId = Math.max(this.activeRequestId, snap.requestId);
-          if (snap.generation >= this.currentGeneration) {
-            this.currentGeneration = snap.generation;
-            this.lastEventSeq = snap.eventSeq;
-          }
-          if (Number.isFinite(snap.currentSec) && snap.currentSec >= 0) {
-            this.currentTimeSec = snap.currentSec;
-          }
-          if (
-            snap.durationSec !== null &&
-            Number.isFinite(snap.durationSec) &&
-            snap.durationSec > 0
-          ) {
-            this.durationSec = snap.durationSec;
-          }
-          this.trackFadeEnabled = snap.trackFadeEnabled;
-          this.desiredPlaying = snap.desiredPlaying;
-          this.confirmedWaveformEnabled = snap.waveformEnabled;
-          if (this.confirmedWaveformEnabled !== this.desiredWaveformEnabled) {
-            this.flushWaveformSync();
-          }
-          const isNowPlaying =
-            snap.state === "Playing" || snap.state === "Draining";
-          if (this.playing !== isNowPlaying) {
-            this.playing = isNowPlaying;
-            this.callbacks?.onStateChange(isNowPlaying);
-          }
-          return snap;
+        if (!snap) return null;
+        if (
+          snap.generation < this.currentGeneration ||
+          (snap.generation === this.currentGeneration &&
+            snap.eventSeq < this.lastEventSeq)
+        ) {
+          return null;
         }
+        this.adoptSnapshot(snap);
+        return snap;
       } catch {
         // Ignore outside Tauri runtime
+        return null;
       }
-      return null;
     })();
     return this.initialSyncPromise;
   }
@@ -463,26 +475,55 @@ export class RustAudioEngine implements IAudioEngine {
     this.assertCommandOk(res);
   }
 
+  private enqueueTransport<T>(task: () => Promise<T>): Promise<T> {
+    const exec: Promise<T> = this.transportInFlight
+      ? this.transportInFlight.then(task, task)
+      : (() => {
+          try {
+            return task();
+          } catch (err) {
+            return Promise.reject(err);
+          }
+        })();
+    const settled = exec.then(
+      () => undefined,
+      () => undefined
+    );
+    this.transportInFlight = settled;
+    void settled.finally(() => {
+      if (this.transportInFlight === settled) {
+        this.transportInFlight = null;
+      }
+    });
+    return exec;
+  }
+
   async play(): Promise<void> {
     const gen = this.currentGeneration;
     if (gen <= 0) {
       throw new Error("当前没有可播放的音频实例");
     }
     this.desiredPlaying = true;
-    const res = await tauriApi.audioPlay(gen);
-    this.assertCommandOk(res, ["Superseded", "Cancelled"]);
+    await this.enqueueTransport(async () => {
+      if (this.disposed || this.currentGeneration !== gen) return;
+      const res = await tauriApi.audioPlay(gen);
+      this.assertCommandOk(res, ["Superseded", "Cancelled"]);
+    });
   }
 
   pause(): void {
     const gen = this.currentGeneration;
     this.desiredPlaying = false;
     if (gen <= 0) return;
-    void tauriApi
-      .audioPause(gen)
-      .then((res) => {
+    void this.enqueueTransport(async () => {
+      if (this.disposed || this.currentGeneration !== gen) return;
+      try {
+        const res = await tauriApi.audioPause(gen);
         if (res.snapshot) this.applyCommandSnapshot(res.snapshot);
-      })
-      .catch(() => {});
+      } catch {
+        // Ignore transient pause errors
+      }
+    });
   }
 
   stop(): void {
@@ -494,12 +535,15 @@ export class RustAudioEngine implements IAudioEngine {
     this.currentTimeSec = 0;
     this.durationSec = 0;
     if (gen <= 0) return;
-    void tauriApi
-      .audioStop(gen)
-      .then((res) => {
+    void this.enqueueTransport(async () => {
+      if (this.disposed) return;
+      try {
+        const res = await tauriApi.audioStop(gen);
         if (res.snapshot) this.applyCommandSnapshot(res.snapshot);
-      })
-      .catch(() => {});
+      } catch {
+        // Ignore transient stop errors
+      }
+    });
   }
 
   async fadeOutAndStop(): Promise<void> {
@@ -649,6 +693,7 @@ export class RustAudioEngine implements IAudioEngine {
 
   dispose(): void {
     this.disposed = true;
+    this.transportInFlight = null;
     this.resolveFadeWaiter();
     if (
       this.desiredWaveformEnabled ||

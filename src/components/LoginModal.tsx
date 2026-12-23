@@ -25,24 +25,49 @@ export function LoginModal() {
   const pollTimerRef = useRef<number | null>(null);
   const flowIdRef = useRef<number>(0);
   const wasOpenRef = useRef<boolean>(false);
+  const pendingCancelRef = useRef<Promise<void> | null>(null);
 
   const [cookieInput, setCookieInput] = useState("");
   const [cookieError, setCookieError] = useState<string | null>(null);
   const [cookieSubmitting, setCookieSubmitting] = useState(false);
 
-  const stopPolling = useCallback((closeWindow = false) => {
-    flowIdRef.current += 1;
-    if (pollTimerRef.current !== null) {
-      window.clearTimeout(pollTimerRef.current);
-      pollTimerRef.current = null;
-    }
-    setWebOpening(false);
-    setWebPolling(false);
-    setCookieSubmitting(false);
-    if (closeWindow) {
-      void tauriApi.authWebLoginClose().catch(() => {});
-    }
+  const enqueueBackendCancel = useCallback((task: () => Promise<unknown>) => {
+    const prev = pendingCancelRef.current ?? Promise.resolve();
+    const next: Promise<void> = prev
+      .catch(() => {})
+      .then(() =>
+        task().then(
+          () => {},
+          () => {}
+        )
+      )
+      .finally(() => {
+        if (pendingCancelRef.current === next) {
+          pendingCancelRef.current = null;
+        }
+      });
+    pendingCancelRef.current = next;
   }, []);
+
+  const stopPolling = useCallback(
+    (closeWindow = false, cancelBackendFlow = false) => {
+      flowIdRef.current += 1;
+      if (pollTimerRef.current !== null) {
+        window.clearTimeout(pollTimerRef.current);
+        pollTimerRef.current = null;
+      }
+      setWebOpening(false);
+      setWebPolling(false);
+      setCookieSubmitting(false);
+      if (closeWindow) {
+        // authWebLoginClose also invalidates backend AuthCoordinator generation
+        enqueueBackendCancel(() => tauriApi.authWebLoginClose());
+      } else if (cancelBackendFlow) {
+        enqueueBackendCancel(() => tauriApi.authCancelFlow());
+      }
+    },
+    [enqueueBackendCancel]
+  );
 
   const handleOpenWebLogin = useCallback(async () => {
     stopPolling(false);
@@ -83,6 +108,10 @@ export function LoginModal() {
     };
 
     try {
+      if (pendingCancelRef.current) {
+        await pendingCancelRef.current;
+        if (flowIdRef.current !== myFlowId) return;
+      }
       await tauriApi.authWebLoginOpen();
       if (flowIdRef.current !== myFlowId) return;
       setWebOpening(false);
@@ -102,9 +131,11 @@ export function LoginModal() {
   useEffect(() => {
     if (loginModalOpen) {
       wasOpenRef.current = true;
-    } else if (wasOpenRef.current) {
+      return;
+    }
+    if (wasOpenRef.current) {
       wasOpenRef.current = false;
-      stopPolling(true);
+      stopPolling(true, false);
       setCookieSubmitting(false);
       setWebError(null);
       setCookieError(null);
@@ -112,15 +143,20 @@ export function LoginModal() {
         "在独立官方页面中完成扫码、短信或密码登录，成功后将自动同步会话"
       );
     }
-    return () => {
-      stopPolling(false);
-    };
   }, [loginModalOpen, stopPolling]);
+
+  useEffect(() => {
+    return () => {
+      if (wasOpenRef.current) {
+        wasOpenRef.current = false;
+        stopPolling(true, false);
+      }
+    };
+  }, [stopPolling]);
 
   if (!shouldRender) return null;
 
   const handleClose = () => {
-    stopPolling(true);
     closeLoginModal();
   };
 
@@ -129,6 +165,10 @@ export function LoginModal() {
     setCookieError(null);
     setCookieSubmitting(true);
     try {
+      if (pendingCancelRef.current) {
+        await pendingCancelRef.current;
+        if (flowIdRef.current !== myFlowId) return;
+      }
       const { profile, persistWarning } =
         await tauriApi.authImportCookie(cookieInput);
       if (flowIdRef.current !== myFlowId) return;

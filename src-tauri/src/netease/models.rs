@@ -196,7 +196,7 @@ pub struct ResolvedTrackSource {
 #[derive(Debug, thiserror::Error)]
 pub enum NeteaseError {
     #[error("Network request failed: {0}")]
-    Http(#[from] reqwest::Error),
+    Http(#[source] reqwest::Error),
     #[error("Invalid API response: {0}")]
     Parse(String),
     #[error("Authentication required")]
@@ -207,4 +207,29 @@ pub enum NeteaseError {
     Api { code: i64, message: String },
     #[error("Invalid input: {0}")]
     InvalidInput(String),
+}
+
+impl From<reqwest::Error> for NeteaseError {
+    fn from(error: reqwest::Error) -> Self {
+        Self::Http(error.without_url())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn http_error_strips_sensitive_url() {
+        // Unsupported scheme fails locally, with the full URL attached.
+        let url = "ftp://example.invalid/api?csrf_token=secret_token";
+        let error = reqwest::Client::new().get(url).send().await.unwrap_err();
+        assert_eq!(error.url().unwrap().as_str(), url);
+        let converted = NeteaseError::from(error);
+        let message = converted.to_string();
+        assert!(!message.contains("csrf_token"));
+        assert!(!message.contains("secret_token"));
+        assert!(!message.contains("example.invalid"));
+        assert!(matches!(converted, NeteaseError::Http(e) if e.url().is_none() && e.is_builder()));
+    }
 }

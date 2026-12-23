@@ -139,6 +139,26 @@ enum Notice {
 }
 
 static NEXT_DEVICE: AtomicU64 = AtomicU64::new(1);
+fn with_device_recovery(
+    mut play: impl FnMut() -> Result<(), AudioErrorCode>,
+    buffering: impl FnOnce(),
+) -> Result<(), AudioErrorCode> {
+    match play() {
+        Err(AudioErrorCode::DeviceLost) => {
+            buffering();
+            play()
+        }
+        result => result,
+    }
+}
+
+#[test]
+fn device_recovery_preserves_source_error() {
+    let mut errors = [AudioErrorCode::DeviceLost, AudioErrorCode::SourceExpired].into_iter();
+    let result = with_device_recovery(|| Err(errors.next().unwrap()), || {});
+    assert_eq!(result, Err(AudioErrorCode::SourceExpired));
+}
+
 impl Job {
     fn report(&self, event: BackendEvent) {
         let p = &self.pipeline;
@@ -149,27 +169,20 @@ impl Job {
         }
     }
     fn run(self, mut anchor: u64) {
-        for attempt in 0..2 {
-            if self.pipeline.cancel.is_cancelled() {
-                return;
-            }
-            match self.play(&mut anchor) {
-                Ok(()) => return,
-                Err(AudioErrorCode::DeviceLost) if attempt == 0 => {
-                    self.report(BackendEvent::Buffering)
+        let result = with_device_recovery(
+            || {
+                if self.pipeline.cancel.is_cancelled() {
+                    return Ok(());
                 }
-                Err(err) => {
-                    self.report(BackendEvent::Failed(
-                        if attempt == 1 {
-                            AudioErrorCode::DeviceLost
-                        } else {
-                            err
-                        },
-                        format!("Audio pipeline failed ({err:?})"),
-                    ));
-                    return;
-                }
-            }
+                self.play(&mut anchor)
+            },
+            || self.report(BackendEvent::Buffering),
+        );
+        if let Err(err) = result {
+            self.report(BackendEvent::Failed(
+                err,
+                format!("Audio pipeline failed ({err:?})"),
+            ));
         }
     }
     fn play(&self, anchor: &mut u64) -> Result<(), AudioErrorCode> {

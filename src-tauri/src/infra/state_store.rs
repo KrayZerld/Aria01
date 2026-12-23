@@ -97,6 +97,10 @@ pub use crate::shell::window_geometry::WindowGeometry;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PlaybackSnapshot {
+    #[serde(default)]
+    pub queue_keys: Vec<String>,
+    #[serde(default)]
+    pub shuffle_state: Option<ShuffleSnapshot>,
     pub queue: Vec<Track>,
     pub current_index: i32,
     pub volume: f32,
@@ -105,9 +109,20 @@ pub struct PlaybackSnapshot {
     pub show_lyrics: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ShuffleSnapshot {
+    #[serde(default)]
+    pub order_keys: Vec<String>,
+    #[serde(default)]
+    pub cursor: usize,
+}
+
 impl Default for PlaybackSnapshot {
     fn default() -> Self {
         Self {
+            queue_keys: Vec::new(),
+            shuffle_state: None,
             queue: Vec::new(),
             current_index: -1,
             volume: 0.78,
@@ -127,6 +142,9 @@ pub struct PersistedState {
     pub window: Option<WindowGeometry>,
     #[serde(default)]
     pub playback: PlaybackSnapshot,
+    // Shared across settings/window writes, committed with the disk snapshot.
+    #[serde(skip)]
+    live_playback: Arc<PlaybackSnapshot>,
     #[serde(default)]
     pub device_id: Option<String>,
 }
@@ -142,7 +160,7 @@ impl StateStore {
     pub fn load(app_data_dir: PathBuf) -> Self {
         let _ = fs::create_dir_all(&app_data_dir);
         let path = app_data_dir.join("state.json");
-        let parsed: PersistedState = match fs::read_to_string(&path) {
+        let mut parsed: PersistedState = match fs::read_to_string(&path) {
             Ok(raw) => match serde_json::from_str(&raw) {
                 Ok(state) => state,
                 Err(err) => {
@@ -162,6 +180,7 @@ impl StateStore {
             }
         };
 
+        parsed.live_playback = Arc::new(parsed.playback.clone());
         Self {
             path,
             state: Arc::new(Mutex::new(parsed)),
@@ -197,15 +216,18 @@ impl StateStore {
     pub fn get_playback_snapshot(&self) -> PlaybackSnapshot {
         self.state
             .lock()
-            .map(|g| g.playback.clone())
+            .map(|g| Arc::clone(&g.live_playback))
+            .map(|live| (*live).clone())
             .unwrap_or_default()
     }
 
     pub fn save_playback_snapshot(&self, mut snapshot: PlaybackSnapshot) -> Result<(), String> {
         sanitize_playback_snapshot(&mut snapshot);
-        clamp_playback_snapshot(&mut snapshot, MAX_PERSISTED_QUEUE);
+        let mut disk = snapshot.clone();
+        clamp_playback_snapshot(&mut disk, MAX_PERSISTED_QUEUE);
         self.update_and_flush(|state| {
-            state.playback = snapshot;
+            state.live_playback = Arc::new(snapshot);
+            state.playback = disk;
         })
     }
 
@@ -268,6 +290,13 @@ impl StateStore {
 
 /// Normalizes volume and play_mode fields before persisting to disk.
 pub fn sanitize_playback_snapshot(snapshot: &mut PlaybackSnapshot) {
+    if snapshot.current_index as usize >= snapshot.queue.len() {
+        snapshot.current_index = -1;
+    }
+    if snapshot.queue_keys.len() != snapshot.queue.len() || snapshot.queue_keys.is_empty() {
+        snapshot.queue_keys.clear();
+        snapshot.shuffle_state = None;
+    }
     if !snapshot.volume.is_finite() {
         snapshot.volume = 0.78;
     } else {
@@ -303,6 +332,16 @@ pub fn clamp_playback_snapshot(snapshot: &mut PlaybackSnapshot, max_len: usize) 
         };
         let end = start + max_len;
         snapshot.queue = snapshot.queue[start..end].to_vec();
+        if snapshot.queue_keys.len() == total {
+            snapshot.queue_keys = snapshot.queue_keys[start..end].to_vec();
+            let kept: std::collections::HashSet<_> = snapshot.queue_keys.iter().collect();
+            snapshot.shuffle_state = snapshot.shuffle_state.take().and_then(|mut deck| {
+                let current = snapshot.queue_keys.get(cur - start)?;
+                deck.order_keys.retain(|key| kept.contains(key));
+                deck.cursor = deck.order_keys.iter().position(|key| key == current)?;
+                Some(deck)
+            });
+        }
         snapshot.current_index =
             if snapshot.current_index >= 0 && (snapshot.current_index as usize) < total {
                 (cur - start) as i32
@@ -335,6 +374,37 @@ mod tests {
             is_vip: false,
             max_quality: QualityLevel::Lossless,
         }
+    }
+
+    #[test]
+    fn live_queue_survives_other_writes_while_disk_keeps_300() {
+        let dir = std::env::temp_dir().join(format!("aria-live-{}", rand::random::<u128>()));
+        let store = StateStore::load(dir.clone());
+        let keys: Vec<_> = (0..500).map(|i| i.to_string()).collect();
+        store
+            .save_playback_snapshot(PlaybackSnapshot {
+                queue: (0..500).map(make_track).collect(),
+                queue_keys: keys.clone(),
+                current_index: 410,
+                play_mode: "shuffle".into(),
+                shuffle_state: Some(ShuffleSnapshot {
+                    order_keys: keys,
+                    cursor: 410,
+                }),
+                ..Default::default()
+            })
+            .unwrap();
+        store.save_settings(Default::default()).unwrap();
+        let live = store.get_playback_snapshot();
+        assert_eq!(live.queue.len(), 500);
+        assert_eq!(live.shuffle_state.unwrap().cursor, 410);
+        let disk = StateStore::load(dir.clone()).get_playback_snapshot();
+        assert_eq!(disk.queue.len(), 300);
+        assert_eq!(disk.queue[disk.current_index as usize].id, 410);
+        let deck = disk.shuffle_state.unwrap();
+        assert_eq!(deck.order_keys, disk.queue_keys);
+        assert_eq!(deck.order_keys[deck.cursor], "410");
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

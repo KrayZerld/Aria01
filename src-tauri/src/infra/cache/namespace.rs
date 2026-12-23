@@ -210,6 +210,10 @@ impl NamespaceCache {
         to_remove
     }
 
+    pub fn mark_dirty(&mut self) {
+        self.dirty = true;
+    }
+
     pub fn take_dirty_snapshot(&mut self) -> Option<(PathBuf, Vec<u8>)> {
         if !self.dirty {
             return None;
@@ -298,13 +302,17 @@ pub fn write_file_atomic(
     fs::rename(tmp_path, final_path).map_err(|e| e.to_string())
 }
 
-pub fn persist_index_bytes(index_path: &Path, bytes: &[u8]) {
+pub fn persist_index_bytes(index_path: &Path, bytes: &[u8]) -> Result<(), String> {
     let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = index_path.with_extension(format!("json.{}.{}.tmp", std::process::id(), seq));
     if let Err(err) = write_file_atomic(&tmp, index_path, bytes, true) {
         let _ = fs::remove_file(&tmp);
-        warn!("Failed persisting cache index {:?}: {err}", index_path);
+        return Err(format!(
+            "Failed persisting cache index {:?}: {err}",
+            index_path
+        ));
     }
+    Ok(())
 }
 
 pub fn sha256_hex(input: &str) -> String {

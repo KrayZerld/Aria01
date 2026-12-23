@@ -137,7 +137,15 @@ export default function App() {
   // Left/Right (±5s Seek), Up/Down (±5% Volume), Ctrl/Cmd+Left/Right (Prev/Next Track)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.defaultPrevented || getOverlayCount() > 0) return;
+      if (
+        e.defaultPrevented ||
+        e.isComposing ||
+        e.keyCode === 229 ||
+        e.repeat ||
+        getOverlayCount() > 0
+      ) {
+        return;
+      }
       const mod = e.ctrlKey || e.metaKey;
 
       if (mod && !e.altKey && e.key.toLowerCase() === "k") {
@@ -173,6 +181,13 @@ export default function App() {
       if (
         isInteractiveFormWidget &&
         (e.code === "Space" || e.key === "Escape" || e.key.startsWith("Arrow"))
+      ) {
+        return;
+      }
+
+      if (
+        e.code === "Space" &&
+        target?.closest('button, [role="button"], a[href]')
       ) {
         return;
       }

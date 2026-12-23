@@ -6,6 +6,11 @@ const FM_TRIM_TRIGGER_INDEX = 50;
 const FM_KEEP_HISTORY_BEHIND = 20;
 
 let queueKeyCounter = 1;
+const QUEUE_KEY_SEQ_RE = /^q-(\d+)-/;
+
+export function resetQueueKeyCounterForTest(): void {
+  queueKeyCounter = 1;
+}
 
 export function createQueueKeys(tracks: Track[]): string[] {
   return tracks.map((t) => `q-${queueKeyCounter++}-${t.id}`);
@@ -13,6 +18,41 @@ export function createQueueKeys(tracks: Track[]): string[] {
 
 export function createSingleQueueKey(track: Track): string {
   return `q-${queueKeyCounter++}-${track.id}`;
+}
+
+export function restoreQueueKeys(
+  tracks: Track[],
+  persistedKeys?: string[] | null
+): string[] {
+  if (
+    Array.isArray(persistedKeys) &&
+    persistedKeys.length === tracks.length
+  ) {
+    const seen = new Set<string>();
+    let maxSeq = 0;
+    let allValid = true;
+    for (const key of persistedKeys) {
+      if (typeof key !== "string" || key.length === 0 || seen.has(key)) {
+        allValid = false;
+        break;
+      }
+      seen.add(key);
+      const match = QUEUE_KEY_SEQ_RE.exec(key);
+      if (match) {
+        const seq = Number.parseInt(match[1], 10);
+        if (Number.isSafeInteger(seq) && seq > maxSeq) {
+          maxSeq = seq;
+        }
+      }
+    }
+    if (allValid) {
+      if (maxSeq >= queueKeyCounter) {
+        queueKeyCounter = maxSeq + 1;
+      }
+      return [...persistedKeys];
+    }
+  }
+  return createQueueKeys(tracks);
 }
 
 export function uniqueFmTracks(batch: Track[], excluded?: ReadonlySet<number>): Track[] {

@@ -1,6 +1,6 @@
 [package]
 name = "aria01"
-version = "0.4.0"
+version = "0.4.1"
 description = "Aria01 — Minimalist Desktop Music Player"
 authors = ["KrayZerld & Geminyan & Whispyrm"]
 edition = "2021"
@@ -26,7 +26,7 @@ async-trait = "0.1"
 # Native audio pipeline
 symphonia = { version = "=0.6.0", default-features = false, features = ["mp3", "flac", "ogg", "vorbis", "isomp4", "aac", "pcm", "wav"] }
 cpal = "=0.18.1"
-ringbuf = "=0.4.8"
+ringbuf = "=0.6.0"
 rubato = "=4.0.0"
 tokio-util = { version = "=0.7.20", features = ["rt"] }
 souvlaki = "0.8"

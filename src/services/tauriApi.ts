@@ -131,6 +131,7 @@ export const tauriApi = {
   authWebLoginCheck: () =>
     invokeTyped<WebLoginCheckResult>("auth_web_login_check"),
   authWebLoginClose: () => invokeTyped<void>("auth_web_login_close"),
+  authCancelFlow: () => invokeTyped<void>("auth_cancel_flow"),
   authImportCookie: (cookie: string) =>
     invokeTyped<AuthImportResult>("auth_import_cookie", { cookie }),
   authLogout: () => invokeTyped<void>("auth_logout"),

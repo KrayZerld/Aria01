@@ -260,8 +260,15 @@ export interface AppSettings {
   uiScale: UiScale;
 }
 
+export interface ShuffleSnapshot {
+  orderKeys: string[];
+  cursor: number;
+}
+
 export interface PlaybackSnapshot {
   queue: Track[];
+  queueKeys?: string[];
+  shuffleState?: ShuffleSnapshot | null;
   currentIndex: number;
   volume: number;
   muted: boolean;
@@ -281,9 +288,11 @@ export interface HibernateSnapshot {
 export interface WakeupPayload {
   hibernateSnapshot: HibernateSnapshot | null;
   pendingMediaAction: string | null;
+  pendingMediaActions?: string[];
   cachedProfile: UserProfile | null;
   activeResolvedAudio?: ResolvedAudio | null;
   audioSnapshot?: AudioSnapshot | null;
+  playbackSnapshot?: PlaybackSnapshot | null;
 }
 
 export type NavRoute =
