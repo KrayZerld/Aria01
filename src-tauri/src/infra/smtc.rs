@@ -97,8 +97,13 @@ pub struct SmtcController {
 }
 
 impl SmtcController {
-    pub fn new(cache: CacheManager, dispatch: impl Fn(&'static str) + Send + 'static) -> Self {
+    pub fn new(
+        cache: CacheManager,
+        before_init: impl FnOnce() + Send + 'static,
+        dispatch: impl Fn(&'static str) + Send + 'static,
+    ) -> Self {
         Self::spawn(move |rx, pending| {
+            before_init();
             #[cfg(windows)]
             let Some(window) = win::Window::create() else {
                 tracing::warn!("SMTC window unavailable");

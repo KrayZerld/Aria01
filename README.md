@@ -4,7 +4,7 @@
 >
 > 基于 **Tauri V2 + Rust + React 19 + TypeScript + Tailwind CSS v4** 构建，零侧边栏干扰，专注聆听体验、排版质感与本地原生性能。
 
-[![Version](https://img.shields.io/badge/version-v0.4.1-ff3b1f?style=flat-square)](https://github.com/KrayZerld/Aria01/tree/v0.4.1)
+[![Version](https://img.shields.io/badge/version-v0.4.2-ff3b1f?style=flat-square)](https://github.com/KrayZerld/Aria01/tree/v0.4.2)
 [![Tauri](https://img.shields.io/badge/Tauri-v2-24C8D8?style=flat-square)](https://v2.tauri.app/)
 [![License](https://img.shields.io/badge/license-Apache--2.0-3f3f46?style=flat-square)](./LICENSE)
 
@@ -53,7 +53,7 @@
 | | **Canvas 2D / `fast-average-color` / Lucide** | 4K 双轨示波器实时绘制（消费 Rust 无锁波形探针）、封面主色提取与极简线性图标。 |
 | **构建与测试** | **Vite 6** | 毫秒级开发热更新与生产前端资源打包。 |
 | | **pnpm** | 高效前端包管理与脚本调度。 |
-| | **Vitest 3** | 前端状态机、私人 FM、听歌历史追踪、导航恢复、音频引擎、虚拟列表与 IPC 契约单元测试。 |
+| | **Vitest 4** | 前端状态机、私人 FM、听歌历史追踪、导航恢复、音频引擎、虚拟列表与 IPC 契约单元测试。 |
 | | **`cargo test` / `cargo clippy` / `cargo fmt`** | Rust 后端单元测试、零警告严格静态检查与格式校验。 |
 
 ---
@@ -73,7 +73,7 @@ Aria01/
 │   ├── shell/                            # 无业务耦合壳层（BrandLockup / WindowControls / ModalShell / ToastViewport / TooltipLayer / overlayStack）
 │   ├── components/                       # 核心交互组件（Masthead / ConsoleBar / HeroPlayerOverlay / QueueDrawer / TrackTable / CustomSelect / SwissOscilloscope / LoginModal / PageSkeletons）
 │   ├── pages/                            # 频道与详情页（Daily / FM / Library / CollectionDetail / Artist / Search / Settings / About）
-│   ├── services/                         # 强类型 Tauri IPC（tauriApi.ts）与 Web Audio 引擎（audioEngine.ts）
+│   ├── services/                         # 强类型 Tauri IPC（tauriApi.ts）与原生音频桥接（audioEngine.ts）
 │   ├── stores/                           # Zustand 状态分片（usePlayerStore / usePlaybackProgressStore / useLocalHistoryStore / useOverlayStore / useAuthStore / useNavStore / useSettingsStore / player/*）
 │   ├── hooks/                            # 自定义 Hooks（useCoverColor / useAnimatedPresence）
 │   ├── types/                            # 前后端共享领域模型定义
@@ -85,7 +85,7 @@ Aria01/
     ├── capabilities/default.json         # Tauri V2 最小权限白名单（仅限 main 窗口）
     └── src/
         ├── main.rs / lib.rs              # 应用入口、aria:// 协议注册与窗口生命周期
-        ├── shell/                        # 桌面壳层模块（taskbar_theme / window_geometry）
+        ├── shell/                        # 桌面壳层模块（app_identity / taskbar_theme / window_geometry）
         ├── commands/                     # 异步 Tauri IPC 命令入口（云端拉取、播放缓存与本地听歌历史）
         ├── domain/                       # 本地领域模型与持久化（listening_history）
         ├── error.rs                      # 结构化 AppError 与 ErrorCode 映射
@@ -110,14 +110,14 @@ Aria01/
 
 ## 快速使用（Windows 绿色便携版）
 
-1. 在 [Releases](https://github.com/KrayZerld/Aria01/releases) 查找 `Aria01-v0.4.1-windows-x64-portable.zip`。如该版本仅提供[源码标签](https://github.com/KrayZerld/Aria01/tree/v0.4.1)，可按下方「本地开发与构建」步骤生成可执行文件。
+1. 在 [Releases](https://github.com/KrayZerld/Aria01/releases) 查找 `Aria01-v0.4.2-windows-x64-portable.zip`。如该版本仅提供[源码标签](https://github.com/KrayZerld/Aria01/tree/v0.4.2)，可按下方「本地开发与构建」步骤生成可执行文件。
 2. 解压后双击 `Aria01.exe` 即可运行。程序无需安装，播放设置和缓存仍会写入当前用户的数据目录。
 3. 运行环境为 Windows 10 / 11（x64），需安装 Microsoft Edge WebView2 Runtime。
 
 > 可通过同批次发布的 `SHA256SUMS.txt` 校验压缩包完整性：
 >
 > ```powershell
-> Get-FileHash .\Aria01-v0.4.1-windows-x64-portable.zip -Algorithm SHA256
+> Get-FileHash .\Aria01-v0.4.2-windows-x64-portable.zip -Algorithm SHA256
 > ```
 
 ---
@@ -195,6 +195,9 @@ pnpm tauri build --no-bundle
 
 ## 版本演进
 
+* **v0.4.2**
+  * **Windows 便携版 SMTC 应用身份识别**：新增零新增依赖的 Win32/COM 身份注册模块（`shell/app_identity.rs`），在进程启动首步绑定显式 AUMID（`com.kray7erld.aria01`），并在 Release 便携版后台 SMTC 线程初始化前幂等写入当前用户 HKCU 元数据与开始菜单快捷方式（`PKEY_AppUserModel_ID`），解决 Windows 11 系统媒体卡片显示「未知应用」问题；同时隔离开发态写入、拒绝覆盖归属不明的同名快捷方式并兼容扩展路径规范化与 `SHChangeNotify` 刷新。
+  * **GitHub Actions CI 与自动化发布流水线**：新增 `.github/workflows/ci.yml`（前端 `typecheck / test / build` + Windows Rust `fmt / clippy / test`）与 `.github/workflows/release-windows.yml`（`v*` 标签自动校验版本一致性、执行 Tauri CLI 便携版构建、校验 PE 版本与内嵌资源、打包 ZIP 与 `SHA256SUMS.txt` 并发布 GitHub Release）。
 * **v0.4.1**
   * **休眠唤醒与后台切歌事务加固**：将最小化至托盘后的 WebView2 休眠宽限期由 60 秒缩短至 15 秒；引入 `Background / Adopting / Foreground` 原子热接管事务、`audio_resolve` RAII 解析保护（含 3 秒接管窗口）及有界待处理媒体动作队列（保留 `stop` 重置语义），彻底消除休眠切歌中断、唤醒丢步与并发媒体键乱序。
   * **全链路稳定性与队列/缓存边界修复**：分离运行时完整队列与磁盘 300 首截断存储并共享随机牌堆快照（含去重与队列键计数器恢复）；`CacheManager::clear` 保护活跃播放下载，封面清理与索引落盘加锁防竞态；`AuthCoordinator` 将密钥链提交、取消检查与回滚纳入同一事务锁；网络错误日志剥离敏感 URL 凭据；`audioEngine` 串行化传输命令并加固初始化监听与输入法/快捷键避让。

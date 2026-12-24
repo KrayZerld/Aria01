@@ -1,6 +1,6 @@
 [package]
 name = "aria01"
-version = "0.4.1"
+version = "0.4.2"
 description = "Aria01 — Minimalist Desktop Music Player"
 authors = ["KrayZerld & Geminyan & Whispyrm"]
 edition = "2021"

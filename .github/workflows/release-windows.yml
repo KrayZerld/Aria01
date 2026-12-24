@@ -1,0 +1,272 @@
+name: Release Windows Portable
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      release_version:
+        description: "Optional version override for dry-run packaging (defaults to package.json version)"
+        required: false
+        type: string
+
+concurrency:
+  group: release-windows-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows-portable:
+    name: Build & Package Windows x64 Portable
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve and validate release version
+        id: meta
+        run: |
+          $pkg = Get-Content -Raw -Encoding UTF8 package.json | ConvertFrom-Json
+          $tauri = Get-Content -Raw -Encoding UTF8 src-tauri/tauri.conf.json | ConvertFrom-Json
+          $cargoToml = Get-Content -Raw -Encoding UTF8 src-tauri/Cargo.toml
+          if ($cargoToml -notmatch '(?m)^version\s*=\s*"([^"]+)"') {
+            throw "Failed to parse version from src-tauri/Cargo.toml"
+          }
+          $cargoVersion = $Matches[1]
+
+          if ("${{ github.ref_type }}" -eq "tag") {
+            $tagName = "${{ github.ref_name }}"
+            if ($tagName -notmatch '^v(.+)$') {
+              throw "Release tag must start with 'v': $tagName"
+            }
+            $expected = $Matches[1]
+          } elseif ("${{ inputs.release_version }}" -ne "") {
+            $expected = "${{ inputs.release_version }}".TrimStart('v')
+            $tagName = "v$expected"
+          } else {
+            $expected = $pkg.version
+            $tagName = "v$expected"
+          }
+
+          if ($pkg.version -ne $expected -or $tauri.version -ne $expected -or $cargoVersion -ne $expected) {
+            throw "Version mismatch: expected=$expected, package.json=$($pkg.version), tauri.conf.json=$($tauri.version), Cargo.toml=$cargoVersion"
+          }
+
+          Write-Host "Validated release version: $expected (tag: $tagName)"
+          "version=$expected" >> $env:GITHUB_OUTPUT
+          "tag=$tagName" >> $env:GITHUB_OUTPUT
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 12
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Frontend verification
+        run: |
+          pnpm typecheck
+          pnpm test
+
+      - name: Rust verification
+        working-directory: src-tauri
+        run: |
+          cargo fmt --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked
+          cargo clippy --release --locked -- -D warnings
+
+      - name: Build Windows portable binary via Tauri CLI
+        run: pnpm tauri build --no-bundle
+
+      - name: Verify PE metadata and embedded frontend assets
+        run: |
+          $version = "${{ steps.meta.outputs.version }}"
+          $exe = Join-Path $PWD "src-tauri\target\release\aria01.exe"
+          if (-not (Test-Path $exe)) {
+            throw "Expected binary not found at $exe"
+          }
+
+          $vi = (Get-Item $exe).VersionInfo
+          $size = (Get-Item $exe).Length
+          $entryJs = (Get-ChildItem (Join-Path $PWD "dist\assets\index-*.js") | Select-Object -First 1).Name
+          if (-not $entryJs) {
+            throw "Built frontend entry JS not found under dist/assets/"
+          }
+
+          $ascii = [System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes($exe))
+          $embedded = $ascii.Contains("assets/$entryJs")
+          Write-Host "PE=$($vi.ProductVersion)/$($vi.FileVersion) Size=$size Embedded=$entryJs -> $embedded"
+
+          if (-not $vi.ProductVersion.StartsWith($version) -or -not $vi.FileVersion.StartsWith($version)) {
+            throw "PE version mismatch: expected $version, got ProductVersion=$($vi.ProductVersion) FileVersion=$($vi.FileVersion)"
+          }
+          if (-not $embedded) {
+            throw "Embedded frontend bundle assets/$entryJs not found in aria01.exe (custom-protocol may be missing)"
+          }
+
+      - name: Package portable ZIP and run round-trip SHA-256 check
+        id: package
+        run: |
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+
+          $version = "${{ steps.meta.outputs.version }}"
+          $bundleName = "Aria01-v$version-windows-x64-portable"
+          $zipName = "$bundleName.zip"
+          $outDir = Join-Path $PWD "release"
+          $stageParent = Join-Path $env:RUNNER_TEMP "aria01-stage-$version"
+          $stageDir = Join-Path $stageParent $bundleName
+          $verifyDir = Join-Path $env:RUNNER_TEMP "aria01-verify-$version"
+          $exeSrc = Join-Path $PWD "src-tauri\target\release\aria01.exe"
+          $zipPath = Join-Path $outDir $zipName
+          $sumsPath = Join-Path $outDir "SHA256SUMS.txt"
+
+          Remove-Item -Recurse -Force $stageParent, $verifyDir -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force -Path $outDir, $stageDir | Out-Null
+
+          Copy-Item $exeSrc (Join-Path $stageDir "Aria01.exe")
+          Copy-Item (Join-Path $PWD "LICENSE") (Join-Path $stageDir "LICENSE")
+          Copy-Item (Join-Path $PWD "README.md") (Join-Path $stageDir "README.md")
+
+          if (Test-Path $zipPath) {
+            Remove-Item -Force $zipPath
+          }
+          [System.IO.Compression.ZipFile]::CreateFromDirectory(
+            $stageParent,
+            $zipPath,
+            [System.IO.Compression.CompressionLevel]::Optimal,
+            $false
+          )
+
+          $zipHash = (Get-FileHash $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $zipBytes = (Get-Item $zipPath).Length
+          $zipMiB = [Math]::Round($zipBytes / 1MB, 2)
+          [System.IO.File]::WriteAllText(
+            $sumsPath,
+            "$zipHash  $zipName`n",
+            [System.Text.UTF8Encoding]::new($false)
+          )
+
+          # Round-trip extraction & byte-for-byte SHA-256 verification
+          [System.IO.Compression.ZipFile]::ExtractToDirectory($zipPath, $verifyDir)
+          $srcExeHash = (Get-FileHash $exeSrc -Algorithm SHA256).Hash.ToLowerInvariant()
+          $extExeHash = (Get-FileHash (Join-Path $verifyDir "$bundleName\Aria01.exe") -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($srcExeHash -ne $extExeHash) {
+            throw "Extracted Aria01.exe SHA-256 mismatch: src=$srcExeHash extracted=$extExeHash"
+          }
+
+          $recorded = (Get-Content -Raw -Encoding UTF8 $sumsPath).Trim()
+          if ($recorded -ne "$zipHash  $zipName") {
+            throw "SHA256SUMS.txt verification failed: $recorded"
+          }
+
+          Remove-Item -Recurse -Force $stageParent, $verifyDir -ErrorAction SilentlyContinue
+
+          Write-Host "Packaged $zipName ($zipBytes bytes / $zipMiB MiB) SHA-256=$zipHash"
+          "zip_name=$zipName" >> $env:GITHUB_OUTPUT
+          "zip_path=$zipPath" >> $env:GITHUB_OUTPUT
+          "sums_path=$sumsPath" >> $env:GITHUB_OUTPUT
+          "zip_bytes=$zipBytes" >> $env:GITHUB_OUTPUT
+          "zip_mib=$zipMiB" >> $env:GITHUB_OUTPUT
+          "zip_sha256=$zipHash" >> $env:GITHUB_OUTPUT
+
+      - name: Generate release notes
+        id: notes
+        run: |
+          $version = "${{ steps.meta.outputs.version }}"
+          $zipName = "${{ steps.package.outputs.zip_name }}"
+          $zipBytes = "${{ steps.package.outputs.zip_bytes }}"
+          $zipMiB = "${{ steps.package.outputs.zip_mib }}"
+          $zipSha = "${{ steps.package.outputs.zip_sha256 }}"
+          $notesPath = Join-Path $PWD "release\RELEASE_NOTES_v$version.md"
+
+          $readme = Get-Content -Raw -Encoding UTF8 (Join-Path $PWD "README.md")
+          $escapedVer = [Regex]::Escape("v$version")
+          $pattern = "(?ms)^\*\s+\*\*$escapedVer\*\*\r?\n(.*?)(?=^\*\s+\*\*v|\z)"
+          $section = ""
+          if ($readme -match $pattern) {
+            $section = $Matches[1].TrimEnd()
+          }
+
+          $lines = @(
+            "# Aria01 v$version（Windows x64 便携版）",
+            ""
+          )
+          if ($section) {
+            $lines += "## 核心更新"
+            $lines += ""
+            $lines += $section
+            $lines += ""
+          }
+          $lines += @(
+            "---",
+            "",
+            "## 便携版产物与校验",
+            "",
+            "- **文件名**：``$zipName``",
+            "- **体积**：``$zipBytes`` bytes（约 $zipMiB MiB）",
+            "- **SHA-256**：``$zipSha``",
+            "- **内含文件**：``Aria01.exe``（PE ``$version``）、``LICENSE``、``README.md``",
+            "",
+            '```powershell',
+            "Get-FileHash .\$zipName -Algorithm SHA256",
+            '```'
+          )
+
+          [System.IO.File]::WriteAllText(
+            $notesPath,
+            ($lines -join "`n") + "`n",
+            [System.Text.UTF8Encoding]::new($false)
+          )
+          "notes_path=$notesPath" >> $env:GITHUB_OUTPUT
+
+      - name: Upload portable workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Aria01-v${{ steps.meta.outputs.version }}-windows-x64-portable
+          path: |
+            ${{ steps.package.outputs.zip_path }}
+            ${{ steps.package.outputs.sums_path }}
+            ${{ steps.notes.outputs.notes_path }}
+          retention-days: 14
+
+      - name: Publish GitHub Release
+        if: github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $zipPath = "${{ steps.package.outputs.zip_path }}"
+          $sumsPath = "${{ steps.package.outputs.sums_path }}"
+          $notesPath = "${{ steps.notes.outputs.notes_path }}"
+
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release edit $tag --title "Aria01 $tag" --notes-file $notesPath
+            gh release upload $tag $zipPath $sumsPath --clobber
+          } else {
+            gh release create $tag $zipPath $sumsPath --title "Aria01 $tag" --notes-file $notesPath
+          }

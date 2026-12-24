@@ -31,5 +31,5 @@ export const APP_META: AppMeta = {
   homepage: "https://krayzerld.github.io/",
   email: "Kray7erld@gmail.com",
   surfacePreset: "darkroom",
-  version: typeof __APP_VERSION__ !== "undefined" ? __APP_VERSION__ : "0.4.1",
+  version: typeof __APP_VERSION__ !== "undefined" ? __APP_VERSION__ : "0.4.2",
 };

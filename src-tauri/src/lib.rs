@@ -125,6 +125,9 @@ pub fn run() {
         )
         .try_init();
 
+    #[cfg(desktop)]
+    shell::app_identity::bind_process_aumid();
+
     let builder = tauri::Builder::default();
     #[cfg(desktop)]
     let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
@@ -161,7 +164,7 @@ pub fn run() {
                 domain::listening_history::LocalHistoryStore::load(app_data_dir.clone());
             let state_store = StateStore::load(app_data_dir.clone());
             let settings = state_store.get_settings();
-            let auth_store = AuthStore::new(app_data_dir);
+            let auth_store = AuthStore::new(app_data_dir.clone());
             let initial_cookie = auth_store.load_cookie();
 
             let device_id = state_store.get_or_init_device_id(generate_device_id);
@@ -180,9 +183,19 @@ pub fn run() {
             let hibernate = HibernateController::new();
             let active_track_name = Arc::new(Mutex::new(None::<String>));
             let media_app = app.handle().clone();
-            let smtc = Arc::new(SmtcController::new(cache.clone(), move |action| {
-                background::handle_media_action(&media_app, action);
-            }));
+            let identity_data_dir = app_data_dir.clone();
+            let smtc = Arc::new(SmtcController::new(
+                cache.clone(),
+                move || {
+                    #[cfg(desktop)]
+                    shell::app_identity::register_windows_identity(&identity_data_dir);
+                    #[cfg(not(desktop))]
+                    let _ = &identity_data_dir;
+                },
+                move |action| {
+                    background::handle_media_action(&media_app, action);
+                },
+            ));
             let mut timeline = Timeline::default();
             let media_progress = Arc::clone(&smtc);
 
