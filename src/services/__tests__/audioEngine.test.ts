@@ -15,6 +15,9 @@ const apiMocks = vi.hoisted(() => ({
   audioSetVolume: vi.fn(),
   audioSetMuted: vi.fn(),
   audioSetTrackFade: vi.fn(),
+  audioSetGaplessEnabled: vi.fn(),
+  audioPrepareNext: vi.fn(),
+  audioClearNext: vi.fn(),
   audioSetEqPreset: vi.fn(),
   audioSetLoudnessNormalization: vi.fn(),
   audioSetWaveformEnabled: vi.fn(),
@@ -53,8 +56,11 @@ function makeSnapshot(overrides: Partial<AudioSnapshot> = {}): AudioSnapshot {
     muted: false,
     waveformEnabled: false,
     trackFadeEnabled: true,
+    gaplessEnabled: true,
     eqPreset: "flat",
     loudnessNormalization: false,
+    outputDeviceId: null,
+    signalPath: null,
     ...overrides,
   };
 }
@@ -531,6 +537,292 @@ describe("RustAudioEngine", () => {
     expect(apiMocks.audioPause).toHaveBeenCalledTimes(1);
     expect(apiMocks.audioPlay).toHaveBeenCalledTimes(1);
 
+    engine.dispose();
+  });
+
+  it("buffers early next-generation progress/state until transitioned confirms track identity (P1-02)", () => {
+    const engine = new RustAudioEngine();
+    const events: string[] = [];
+    engine.setCallbacks({
+      onTimeUpdate: (sec) => events.push(`time:${sec}`),
+      onEnded: () => events.push("ended"),
+      onError: () => events.push("error"),
+      onStateChange: (playing) => events.push(`playing:${playing}`),
+      onTransitioned: (ev) => events.push(`transition:${ev.trackId}`),
+    });
+
+    engine.adoptSnapshot(
+      makeSnapshot({
+        requestId: 1,
+        generation: 1,
+        epoch: 1,
+        eventSeq: 1,
+        trackId: 1001,
+        state: "Playing",
+        desiredPlaying: true,
+        currentSec: 199,
+      })
+    );
+    events.length = 0;
+
+    // Next-generation progress and pause arrive BEFORE transitioned
+    engine.handleProgressEvent({
+      requestId: 2,
+      generation: 2,
+      epoch: 1,
+      eventSeq: 2,
+      currentSec: 3.5,
+      durationSec: 180,
+    });
+    engine.handleStateEvent({
+      requestId: 2,
+      generation: 2,
+      epoch: 1,
+      eventSeq: 3,
+      state: "Paused",
+      errorCode: null,
+      message: null,
+    });
+
+    // Must not pollute track A before transitioned arrives
+    expect(events).toEqual([]);
+
+    engine.handleTransitionEvent({
+      transitionSeq: 1,
+      prepareId: 10,
+      fromGeneration: 1,
+      toGeneration: 2,
+      trackId: 2002,
+      targetIndex: 1,
+      snapshot: makeSnapshot({
+        requestId: 2,
+        generation: 2,
+        epoch: 1,
+        eventSeq: 1,
+        trackId: 2002,
+        state: "Playing",
+        desiredPlaying: true,
+        currentSec: 0,
+        durationSec: 180,
+      }),
+      playbackSnapshot: null,
+      resolvedAudio: null,
+    });
+
+    // Transition fires first, then buffered progress and paused state replay in order
+    expect(events).toEqual(["transition:2002", "time:3.5", "playing:false"]);
+    expect(engine.getCurrentTime()).toBe(3.5);
+
+    engine.dispose();
+  });
+
+  it("rejects stale transitioned events from older generation/requestId (P1-01)", () => {
+    const engine = new RustAudioEngine();
+    const transitioned = vi.fn();
+    engine.setCallbacks({
+      onTimeUpdate: vi.fn(),
+      onEnded: vi.fn(),
+      onError: vi.fn(),
+      onStateChange: vi.fn(),
+      onTransitioned: transitioned,
+    });
+
+    engine.adoptSnapshot(
+      makeSnapshot({
+        requestId: 5,
+        generation: 4,
+        epoch: 1,
+        eventSeq: 2,
+        trackId: 3003,
+        state: "Playing",
+        desiredPlaying: true,
+      })
+    );
+
+    engine.handleTransitionEvent({
+      transitionSeq: 1,
+      prepareId: 9,
+      fromGeneration: 2,
+      toGeneration: 3,
+      trackId: 2002,
+      targetIndex: 1,
+      snapshot: makeSnapshot({
+        requestId: 4,
+        generation: 3,
+        epoch: 1,
+        eventSeq: 1,
+        trackId: 2002,
+      }),
+      playbackSnapshot: null,
+      resolvedAudio: null,
+    });
+
+    expect(transitioned).not.toHaveBeenCalled();
+    engine.dispose();
+  });
+
+  it("retries manual load once above native snapshot when gapless consumes the same requestId (P1-01)", async () => {
+    const engine = new RustAudioEngine();
+    apiMocks.audioGetSnapshot
+      .mockResolvedValueOnce(
+        okResult({ requestId: 10, generation: 1, eventSeq: 1, trackId: 1001 })
+      )
+      .mockResolvedValueOnce(
+        okResult({ requestId: 11, generation: 2, eventSeq: 1, trackId: 2002 })
+      );
+    apiMocks.audioLoad
+      .mockResolvedValueOnce({
+        snapshot: null,
+        errorCode: "Superseded",
+        message: "Superseded",
+      })
+      .mockResolvedValueOnce(
+        okResult({ requestId: 12, generation: 3, eventSeq: 1, trackId: 3003 })
+      );
+
+    await engine.load(
+      {
+        trackId: 3003,
+        qualityKey: "lossless",
+        isTrial: false,
+        trialStartMs: null,
+        trialEndMs: null,
+      },
+      true
+    );
+
+    expect(apiMocks.audioLoad).toHaveBeenCalledTimes(2);
+    expect(apiMocks.audioLoad.mock.calls[0][0]).toBe(11);
+    expect(apiMocks.audioLoad.mock.calls[1][0]).toBe(12);
+    engine.dispose();
+  });
+
+  it("replays early Playing event after manual load command snapshot arrives (P1-02)", async () => {
+    const engine = new RustAudioEngine();
+    const states: boolean[] = [];
+    engine.setCallbacks({
+      onTimeUpdate: vi.fn(),
+      onEnded: vi.fn(),
+      onError: vi.fn(),
+      onStateChange: (playing) => states.push(playing),
+    });
+
+    engine.adoptSnapshot(
+      makeSnapshot({
+        requestId: 1,
+        generation: 1,
+        epoch: 1,
+        eventSeq: 1,
+        state: "Paused",
+        desiredPlaying: false,
+      })
+    );
+    states.length = 0;
+
+    let resolveLoad!: (res: AudioCommandResult) => void;
+    apiMocks.audioLoad.mockImplementationOnce(
+      () =>
+        new Promise<AudioCommandResult>((resolve) => {
+          resolveLoad = resolve;
+        })
+    );
+
+    const loadPromise = engine.load(
+      {
+        trackId: 2002,
+        qualityKey: "lossless",
+        isTrial: false,
+        trialStartMs: null,
+        trialEndMs: null,
+      },
+      true
+    );
+    await new Promise((r) => setTimeout(r, 0));
+
+    // Playing event for generation 2 arrives BEFORE audioLoad IPC reply
+    engine.handleStateEvent({
+      requestId: 2,
+      generation: 2,
+      epoch: 1,
+      eventSeq: 2,
+      state: "Playing",
+      errorCode: null,
+      message: null,
+    });
+    expect(states).toEqual([]);
+
+    resolveLoad(
+      okResult({
+        requestId: 2,
+        generation: 2,
+        epoch: 1,
+        eventSeq: 1,
+        trackId: 2002,
+        state: "Loading",
+        desiredPlaying: true,
+      })
+    );
+    await loadPromise;
+
+    expect(states).toEqual([true]);
+    engine.dispose();
+  });
+
+  it("replays buffered state before newer progress strictly by eventSeq (P2-01)", () => {
+    const engine = new RustAudioEngine();
+    const order: string[] = [];
+    engine.setCallbacks({
+      onTimeUpdate: (sec) => order.push(`time:${sec}`),
+      onEnded: () => order.push("ended"),
+      onError: () => order.push("error"),
+      onStateChange: (playing) => order.push(`playing:${playing}`),
+      onTransitioned: (ev) => order.push(`transition:${ev.trackId}`),
+    });
+
+    engine.adoptSnapshot(
+      makeSnapshot({ requestId: 1, generation: 1, eventSeq: 1, state: "Playing" })
+    );
+    order.length = 0;
+
+    // Paused is seq 2, Progress is seq 3 (state MUST replay before progress!)
+    engine.handleStateEvent({
+      requestId: 2,
+      generation: 2,
+      epoch: 1,
+      eventSeq: 2,
+      state: "Paused",
+      errorCode: null,
+      message: null,
+    });
+    engine.handleProgressEvent({
+      requestId: 2,
+      generation: 2,
+      epoch: 1,
+      eventSeq: 3,
+      currentSec: 1.25,
+      durationSec: 180,
+    });
+
+    engine.handleTransitionEvent({
+      transitionSeq: 1,
+      prepareId: 5,
+      fromGeneration: 1,
+      toGeneration: 2,
+      trackId: 2002,
+      targetIndex: 1,
+      snapshot: makeSnapshot({
+        requestId: 2,
+        generation: 2,
+        epoch: 1,
+        eventSeq: 1,
+        trackId: 2002,
+        state: "Playing",
+      }),
+      playbackSnapshot: null,
+      resolvedAudio: null,
+    });
+
+    expect(order).toEqual(["transition:2002", "playing:false", "time:1.25"]);
     engine.dispose();
   });
 });

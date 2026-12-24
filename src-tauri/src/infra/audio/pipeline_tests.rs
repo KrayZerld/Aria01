@@ -495,7 +495,7 @@ async fn native_lifecycle_without_waveform_by_default() {
     let mut position = 0.;
     loop {
         match next(&mut rx).await {
-            AudioEvent::Waveform(_) => panic!("waveform disabled"),
+            AudioEvent::Transitioned(_) | AudioEvent::Waveform(_) => panic!("waveform disabled"),
             AudioEvent::Progress(e) => {
                 assert!(e.current_sec > position);
                 position = e.current_sec;
@@ -548,4 +548,689 @@ async fn native_seek_clock_and_fade() {
         .await
         .unwrap();
     while !matches!(next(&mut rx).await,AudioEvent::State(e) if e.state==Idle) {}
+}
+
+async fn wait_ready(
+    events: &mut mpsc::UnboundedReceiver<AudioEvent>,
+    expected: AudioPlaybackState,
+) -> AudioStateEvent {
+    loop {
+        if let AudioEvent::State(e) = next(events).await {
+            if matches!(e.state, Playing | Paused | Draining | Error | Ended) {
+                assert_eq!(e.state, expected, "{e:?}");
+                return e;
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn paused_output_switch_preserves_intent_and_position() {
+    let (engine, mut events) = engine(false).await;
+    wait_ready(&mut events, Paused).await;
+    let switching = engine
+        .execute(SetOutputDevice(Some("usb".into())))
+        .await
+        .unwrap();
+    assert!(!switching.desired_playing);
+    let event = wait_ready(&mut events, Paused).await;
+    assert_eq!((event.generation, event.request_id, event.epoch), (1, 1, 1));
+    assert_eq!(
+        event.signal_path.unwrap().actual_device_id.as_deref(),
+        Some("usb")
+    );
+    let s = engine.execute(GetSnapshot).await.unwrap();
+    assert!(!s.desired_playing);
+    assert_eq!(s.current_sec, 0.);
+}
+
+#[tokio::test]
+async fn ready_exposes_signal_path_and_stop_clears_it() {
+    let (engine, mut events) = engine(true).await;
+    let event = wait_ready(&mut events, Playing).await;
+    let s = engine.execute(GetSnapshot).await.unwrap();
+    assert_eq!(event.signal_path, s.signal_path);
+    assert_eq!(
+        s.signal_path,
+        Some(SignalPath {
+            source_format: Some("WAV".into()),
+            source_sample_rate: Some(44100),
+            source_channels: Some(2),
+            output_sample_rate: Some(48000),
+            output_channels: Some(2),
+            actual_device_id: Some("default".into()),
+            actual_device_name: Some("Mock output".into()),
+            using_fallback: false,
+        })
+    );
+    let stopped = engine
+        .execute(Stop {
+            expected_generation: 1,
+        })
+        .await
+        .unwrap();
+    assert_eq!(stopped.signal_path, None);
+    loop {
+        if let AudioEvent::State(e) = next(&mut events).await {
+            if e.state == Idle {
+                assert_eq!(e.signal_path, None);
+                break;
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn unplug_falls_back_without_overwriting_user_choice() {
+    let (devices, mut opened) = mpsc::unbounded_channel();
+    let (tx, mut events) = mpsc::unbounded_channel();
+    let mut backend = NativeAudioBackend::new(wav(48000, 48000, 1));
+    backend.mock = Some(devices);
+    let engine = NativeAudioEngine::new(backend, move |e| {
+        let _ = tx.send(e);
+    });
+    engine
+        .execute(SetOutputDevice(Some("usb".into())))
+        .await
+        .unwrap();
+    engine
+        .execute(Load {
+            request_id: 1,
+            source: source(),
+            auto_play: false,
+            start_ms: 100,
+        })
+        .await
+        .unwrap();
+    let first = wait_ready(&mut events, Paused).await;
+    assert!(!first.signal_path.unwrap().using_fallback);
+    let (id, old) = opened.try_recv().unwrap();
+    old.lost_id.store(id, Release);
+    let fallback = wait_ready(&mut events, Paused).await;
+    let s = engine.execute(GetSnapshot).await.unwrap();
+    assert_eq!(s.output_device_id.as_deref(), Some("usb"));
+    assert_eq!(s.signal_path, fallback.signal_path);
+    let path = s.signal_path.unwrap();
+    assert!(path.using_fallback);
+    assert_eq!(path.actual_device_id.as_deref(), Some("default"));
+    let (id, new) = opened.try_recv().unwrap();
+    new.lost_id.store(id, Release);
+    loop {
+        if let AudioEvent::State(e) = next(&mut events).await {
+            assert_eq!(e.error_code, Some(AudioErrorCode::DeviceUnavailable));
+            assert!(e.signal_path.is_none());
+            break;
+        }
+    }
+    assert!(opened.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn switch_resumes_from_final_consumed_frames() {
+    let (devices, mut opened) = mpsc::unbounded_channel();
+    let (tx, mut events) = mpsc::unbounded_channel();
+    let mut backend = NativeAudioBackend::new(wav(48000, 96000, 1));
+    backend.mock = Some(devices);
+    let engine = NativeAudioEngine::new(backend, move |e| {
+        let _ = tx.send(e);
+    });
+    engine
+        .execute(Load {
+            request_id: 1,
+            source: source(),
+            auto_play: true,
+            start_ms: 200,
+        })
+        .await
+        .unwrap();
+    wait_ready(&mut events, Playing).await;
+    let (_, old) = opened.try_recv().unwrap();
+    while !matches!(next(&mut events).await, AudioEvent::Progress(_)) {}
+    engine
+        .execute(SetOutputDevice(Some("usb".into())))
+        .await
+        .unwrap();
+    wait_ready(&mut events, Playing).await;
+    let final_frames = old.consumed.load(Acquire);
+    assert!(final_frames > 0);
+    let (_, new) = opened.try_recv().unwrap();
+    loop {
+        if let AudioEvent::State(e) = next(&mut events).await {
+            assert_eq!(e.epoch, 1);
+            assert_ne!(e.state, Error);
+            if e.state == Ended {
+                break;
+            }
+        }
+    }
+    // 2 s of PCM minus the initial 200 ms seek, allowing half a millisecond of rounding.
+    let consumed = final_frames + new.consumed.load(Acquire);
+    assert!(consumed.abs_diff(86400) <= 24, "consumed {consumed} frames");
+}
+
+#[test]
+fn sleep_gain_ramps_to_silence_freezes_pcm_and_recovers() {
+    let (mut renderer, controls, stats, _) = render_rig(0);
+    let mut out = [0f32; 240];
+    renderer.render(&mut out, 1);
+    assert_eq!(out[239], 1.);
+    controls.sleep_ms.store(5, Release);
+    renderer.render(&mut out, 1);
+    assert!(out.windows(2).all(|p| p[0] > p[1]));
+    assert_eq!(out[239], 0.);
+    renderer.render(&mut out, 1);
+    assert_eq!(out, [0.; 240]);
+    controls.playing.store(false, Release);
+    controls.sleep_ms.store(NO_FADE, Release);
+    renderer.render(&mut out, 1);
+    assert_eq!(stats.consumed.load(Acquire), 480);
+    assert!(!stats.faded.load(Acquire));
+    controls.playing.store(true, Release);
+    renderer.render(&mut out, 1);
+    assert!(out.windows(2).all(|p| p[0] < p[1]));
+    assert_eq!(out[239], 1.);
+    assert_eq!(stats.consumed.load(Acquire), 720);
+}
+
+#[tokio::test]
+async fn sleep_native_decoder_freezes_and_resumes_same_pcm_stream() {
+    let mut backend = NativeAudioBackend::new(wav(48000, 48000 * 6, 2));
+    let (output, mut devices) = mpsc::unbounded_channel();
+    backend.mock = Some(output);
+    let (tx, mut changes) = mpsc::unbounded_channel();
+    let engine = NativeAudioEngine::with_timer(
+        backend,
+        |_| {},
+        move |s| {
+            let _ = tx.send(s.clone());
+        },
+    );
+    engine
+        .execute(Load {
+            source: source(),
+            request_id: 1,
+            auto_play: true,
+            start_ms: 0,
+        })
+        .await
+        .unwrap();
+    let timer = engine.sleep_timer();
+    let (_, stats) = devices.recv().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while stats.consumed.load(Acquire) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let (_, set) = timer
+        .request(Some(SleepTimerSetRequest {
+            mode: SleepTimerMode::Countdown,
+            minutes: Some(1),
+        }))
+        .await
+        .unwrap();
+    assert_eq!(changes.recv().await.unwrap().revision, set.revision);
+    engine
+        .tx
+        .send(Message::Deadline(set.revision))
+        .await
+        .unwrap();
+    assert!(changes.recv().await.unwrap().fading);
+    let off = tokio::time::timeout(Duration::from_secs(5), changes.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (off.revision, off.mode),
+        (set.revision + 2, SleepTimerMode::Off)
+    );
+    let (snapshot, _) = timer.request(None).await.unwrap();
+    let consumed = stats.consumed.load(Acquire);
+    assert_eq!(snapshot.state, Paused);
+    assert_eq!(snapshot.current_sec, consumed as f64 / 48000.);
+    assert!(consumed >= 3 * 48000);
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(stats.consumed.load(Acquire), consumed);
+    assert!(!stats.faded.load(Acquire));
+    engine
+        .execute(Play {
+            expected_generation: 1,
+        })
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while stats.consumed.load(Acquire) == consumed {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(devices.try_recv().is_err());
+    assert!(changes.try_recv().is_err());
+    engine.execute(Shutdown).await.unwrap();
+}
+
+fn pcm_ring(bytes: Arc<[u8]>) -> ringbuf::HeapCons<PcmBlock> {
+    let (prod, cons) = HeapRb::new(64).split();
+    decoder::decode(
+        &bytes,
+        &source(),
+        0,
+        48000,
+        Sink::new(prod, 0, CancellationToken::new()),
+        |_| {},
+    )
+    .unwrap();
+    cons
+}
+fn capture(a: Arc<[u8]>, b: Option<Arc<[u8]>>, frames: usize) -> Vec<f32> {
+    let c = Arc::new(Controls::new(&AudioSnapshot {
+        desired_playing: true,
+        volume: 1.,
+        ..Default::default()
+    }));
+    let stats = Arc::new(Stats::default());
+    let (mut renderer, _reader) =
+        Renderer::new(pcm_ring(a), 0, 48000, c, stats.clone(), Default::default());
+    let mut exchange = renderer.connect();
+    let ticket = backend::Ticket::new(71, source(), CancellationToken::new());
+    let split = b.is_some();
+    if let Some(bytes) = b {
+        assert!(exchange
+            .incoming
+            .try_push(Slot {
+                ticket: ticket.clone(),
+                pcm: pcm_ring(bytes)
+            })
+            .is_ok());
+    }
+    let mut out = vec![0.; frames * 2];
+    renderer.render(&mut out, 2);
+    assert_eq!(stats.consumed.load(Acquire), frames as u64);
+    assert_eq!(ticket.committed(), split);
+    out
+}
+
+#[test]
+fn gapless_split_wav_matches_every_frame_in_one_callback() {
+    // A non-zero, unique sample at every frame makes duplicated samples observable.
+    let clip = |start: usize, n: usize| {
+        let mut bytes = wav(48000, n, 1).to_vec();
+        for (i, sample) in bytes[44..].chunks_exact_mut(2).enumerate() {
+            sample.copy_from_slice(&((start + i + 1000) as i16).to_le_bytes());
+        }
+        Arc::<[u8]>::from(bytes)
+    };
+    let n = 4093;
+    let whole = capture(clip(0, n), None, n);
+    assert!(whole.iter().all(|v| *v != 0.));
+    for cut in [1, 256, 1753, 4092] {
+        let split = capture(clip(0, cut), Some(clip(cut, n - cut)), n);
+        assert_eq!(split, whole, "boundary {cut}");
+        for (i, frame) in split.chunks_exact(2).enumerate().skip(240) {
+            assert_eq!(frame, [(i + 1000) as f32 / 32768.; 2]);
+        }
+    }
+}
+
+struct Rates;
+impl MediaSourceOpener for Rates {
+    fn open(
+        &self,
+        s: &AudioSourceRef,
+        c: CancellationToken,
+    ) -> Result<Box<dyn symphonia::core::io::MediaSource>, AudioErrorCode> {
+        let rate = match s.track_id {
+            1 => 44100,
+            2 => 48000,
+            3 => 96000,
+            _ => return Err(AudioErrorCode::DecodeFailed),
+        };
+        wav(rate, rate as usize / 5, 2).open(s, c)
+    }
+}
+async fn queued(
+    id: u64,
+) -> (
+    NativeAudioEngine,
+    mpsc::UnboundedReceiver<AudioEvent>,
+    mpsc::UnboundedReceiver<(u64, Arc<Stats>)>,
+    Arc<Stats>,
+) {
+    let (tx, mut sessions) = mpsc::unbounded_channel();
+    let mut backend = NativeAudioBackend::new(Rates);
+    backend.mock = Some(tx);
+    let (tx, events) = mpsc::unbounded_channel();
+    let engine = NativeAudioEngine::new(backend, move |e| {
+        let _ = tx.send(e);
+    });
+    engine
+        .execute(Load {
+            source: source(),
+            request_id: 10,
+            auto_play: false,
+            start_ms: 0,
+        })
+        .await
+        .unwrap();
+    let (_, stats) = sessions.recv().await.unwrap();
+    let s = engine
+        .execute(PrepareNext {
+            expected_generation: 1,
+            expected_epoch: 0,
+            prepare_id: 501,
+            source: AudioSourceRef {
+                track_id: id,
+                ..source()
+            },
+        })
+        .await
+        .unwrap();
+    assert_eq!((s.request_id, s.generation), (10, 1));
+    if id <= 3 {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !stats.next_ready.load(Acquire) {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+    (engine, events, sessions, stats)
+}
+
+#[tokio::test]
+async fn gapless_loop_and_rate_changes_keep_stream_and_rebase_progress() {
+    for (id, rate) in [(1, 44100), (2, 48000), (3, 96000)] {
+        let (engine, mut rx, mut sessions, stats) = queued(id).await;
+        engine
+            .execute(Play {
+                expected_generation: 1,
+            })
+            .await
+            .unwrap();
+        let mut commits = 0;
+        let mut progress = false;
+        loop {
+            match next(&mut rx).await {
+                AudioEvent::Transitioned(commit) => {
+                    commits += 1;
+                    let (plan, s) = *commit;
+                    assert_eq!(plan.prepare_id, 501);
+                    assert_eq!(
+                        (
+                            s.generation,
+                            s.request_id,
+                            s.epoch,
+                            s.event_seq,
+                            s.track_id,
+                            s.current_sec
+                        ),
+                        (2, 11, 0, 1, Some(id), 0.)
+                    );
+                    let path = s.signal_path.unwrap();
+                    assert_eq!(
+                        (path.source_sample_rate, path.output_sample_rate),
+                        (Some(rate), Some(48000))
+                    );
+                }
+                AudioEvent::Progress(p) if p.generation == 2 => {
+                    assert_eq!((p.request_id, p.epoch), (11, 0));
+                    progress = true;
+                }
+                AudioEvent::State(e) if e.state == Ended => break,
+                _ => {}
+            }
+        }
+        assert_eq!(commits, 1);
+        assert!(progress && sessions.try_recv().is_err());
+        assert_eq!(stats.consumed.load(Acquire), 19200);
+    }
+}
+
+#[tokio::test]
+async fn gapless_clear_disable_failure_and_manual_load() {
+    for (id, command) in [
+        (2, ClearNext),
+        (2, SetGaplessEnabled(false)),
+        (9, GetSnapshot),
+    ] {
+        let (engine, mut rx, _, stats) = queued(id).await;
+        engine.execute(command).await.unwrap();
+        engine
+            .execute(Play {
+                expected_generation: 1,
+            })
+            .await
+            .unwrap();
+        loop {
+            match next(&mut rx).await {
+                AudioEvent::Transitioned(_) => panic!("revoked transition"),
+                AudioEvent::State(e) if e.state == Ended => break,
+                _ => {}
+            }
+        }
+        assert_eq!(stats.consumed.load(Acquire), 9600);
+    }
+    let (engine, mut rx, _, _) = queued(2).await;
+    let s = engine
+        .execute(Load {
+            request_id: 11,
+            source: AudioSourceRef {
+                track_id: 3,
+                ..source()
+            },
+            auto_play: true,
+            start_ms: 0,
+        })
+        .await
+        .unwrap();
+    assert_eq!((s.generation, s.track_id), (2, Some(3)));
+    loop {
+        match next(&mut rx).await {
+            AudioEvent::Transitioned(_) => panic!("competing commit"),
+            AudioEvent::State(e) if e.state == Ended => break,
+            _ => {}
+        }
+    }
+}
+
+#[tokio::test]
+async fn gapless_sleep_revokes_ready_ring_and_pauses_at_end() {
+    for mode in [SleepTimerMode::AfterCurrentTrack, SleepTimerMode::Countdown] {
+        let (engine, mut rx, _, stats) = queued(2).await;
+        engine
+            .sleep_timer()
+            .request(Some(SleepTimerSetRequest {
+                mode,
+                minutes: Some(1),
+            }))
+            .await
+            .unwrap();
+        engine
+            .execute(Play {
+                expected_generation: 1,
+            })
+            .await
+            .unwrap();
+        if mode == SleepTimerMode::Countdown {
+            engine
+                .execute(FadeOutAndPause {
+                    expected_generation: 1,
+                    operation_id: 1,
+                    duration_ms: FADE_MS,
+                })
+                .await
+                .unwrap();
+        }
+        loop {
+            match next(&mut rx).await {
+                AudioEvent::Transitioned(_) => panic!("sleep transition"),
+                AudioEvent::State(e)
+                    if e.state == Paused && stats.consumed.load(Acquire) == 9600 =>
+                {
+                    break
+                }
+                _ => {}
+            }
+        }
+        let s = engine.execute(GetSnapshot).await.unwrap();
+        assert_eq!((s.track_id, s.state), (Some(1), Paused));
+    }
+}
+
+#[tokio::test]
+async fn gapless_three_tracks_one_session() {
+    let (engine, mut events, mut sessions, stats) = queued(2).await;
+    engine
+        .execute(Play {
+            expected_generation: 1,
+        })
+        .await
+        .unwrap();
+    let mut ids = Vec::new();
+    loop {
+        match next(&mut events).await {
+            AudioEvent::Transitioned(commit) => {
+                let (plan, s) = *commit;
+                ids.push((plan.prepare_id, s.generation, s.request_id, s.track_id));
+                if s.generation == 2 {
+                    engine
+                        .execute(PrepareNext {
+                            expected_generation: 2,
+                            expected_epoch: 0,
+                            prepare_id: 502,
+                            source: AudioSourceRef {
+                                track_id: 3,
+                                ..source()
+                            },
+                        })
+                        .await
+                        .unwrap();
+                }
+            }
+            AudioEvent::State(e) if e.state == Ended => break,
+            _ => {}
+        }
+    }
+    assert_eq!(ids, [(501, 2, 11, Some(2)), (502, 3, 12, Some(3))]);
+    assert_eq!(stats.consumed.load(Acquire), 28800);
+    assert!(sessions.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn gapless_seek_and_device_change_retire_next() {
+    for command in [
+        Seek {
+            expected_generation: 1,
+            position_ms: 50,
+        },
+        SetOutputDevice(Some("other".into())),
+    ] {
+        let (engine, mut events, mut sessions, _) = queued(2).await;
+        let s = engine.execute(command).await.unwrap();
+        assert_eq!(s.epoch, 1);
+        let _session = tokio::time::timeout(Duration::from_secs(2), sessions.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            engine
+                .execute(PrepareNext {
+                    expected_generation: 1,
+                    expected_epoch: 0,
+                    prepare_id: 502,
+                    source: source()
+                })
+                .await,
+            Err(AudioErrorCode::Superseded)
+        );
+        engine
+            .execute(Play {
+                expected_generation: 1,
+            })
+            .await
+            .unwrap();
+        loop {
+            match next(&mut events).await {
+                AudioEvent::Transitioned(_) => panic!("stale device PCM"),
+                AudioEvent::State(e) if e.state == Ended => {
+                    assert_eq!(e.generation, 1);
+                    break;
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn gapless_preference_survives_load() {
+    let (engine, _, _, _) = queued(2).await;
+    engine.execute(SetGaplessEnabled(false)).await.unwrap();
+    let s = engine
+        .execute(Load {
+            request_id: 11,
+            source: source(),
+            auto_play: false,
+            start_ms: 0,
+        })
+        .await
+        .unwrap();
+    assert!(!s.gapless_enabled);
+    let after = engine
+        .execute(PrepareNext {
+            expected_generation: s.generation,
+            expected_epoch: 0,
+            prepare_id: 902,
+            source: source(),
+        })
+        .await
+        .unwrap();
+    assert!(!after.gapless_enabled);
+    assert_eq!((after.request_id, after.generation), (11, 2));
+}
+
+#[tokio::test]
+async fn gapless_prepare_and_load_race_only_manual_instance_survives() {
+    for prepare_first in [true, false] {
+        let (engine, mut events, _, _) = queued(2).await;
+        let prepare = engine.execute(PrepareNext {
+            expected_generation: 1,
+            expected_epoch: 0,
+            prepare_id: 502,
+            source: source(),
+        });
+        let load = engine.execute(Load {
+            request_id: 11,
+            source: AudioSourceRef {
+                track_id: 3,
+                ..source()
+            },
+            auto_play: true,
+            start_ms: 0,
+        });
+        let (prepared, loaded) = if prepare_first {
+            tokio::join!(biased;prepare,load)
+        } else {
+            let (loaded, prepared) = tokio::join!(biased;load,prepare);
+            (prepared, loaded)
+        };
+        if prepare_first {
+            assert_eq!(prepared.unwrap().request_id, 10);
+        } else {
+            assert_eq!(prepared, Err(AudioErrorCode::Superseded));
+        }
+        assert_eq!(loaded.unwrap().generation, 2);
+        loop {
+            match next(&mut events).await {
+                AudioEvent::Transitioned(_) => panic!("stale preparation committed"),
+                AudioEvent::State(e) if e.state == Ended => break,
+                _ => {}
+            }
+        }
+        let s = engine.execute(GetSnapshot).await.unwrap();
+        assert_eq!((s.generation, s.request_id, s.track_id), (2, 11, Some(3)));
+    }
 }

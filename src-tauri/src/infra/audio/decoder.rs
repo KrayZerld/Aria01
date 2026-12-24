@@ -16,9 +16,12 @@ use symphonia::core::{
 
 type Result<T> = std::result::Result<T, AudioErrorCode>;
 #[derive(Clone, Copy)]
-pub(super) struct Info {
+pub struct Info {
     pub duration: Option<f64>,
     pub seekable: bool,
+    pub source_format: &'static str,
+    pub source_sample_rate: Option<u32>,
+    pub source_channels: Option<u16>,
 }
 
 pub(super) struct Sink {
@@ -173,6 +176,7 @@ pub(super) fn decode(
         .as_ref()
         .and_then(|p| p.audio())
         .ok_or(UnsupportedFormat)?;
+    // Symphonia 0.6 defaults to gapless decoding. Never trim MP3 padding twice.
     let mut decoder = symphonia::default::get_codecs()
         .make_audio_decoder(params, &Default::default())
         .map_err(|_| UnsupportedFormat)?;
@@ -184,7 +188,23 @@ pub(super) fn decode(
         .and_then(|d| base?.calc_duration(d))
         .map(|t| t.as_secs_f64())
         .or_else(|| Some(track.num_frames? as f64 / params.sample_rate.filter(|r| *r > 0)? as f64));
-    let info = Info {
+    use symphonia::core::{codecs::audio::well_known::*, formats::well_known::*};
+    let mut info = Info {
+        source_format: match format.format_info().format {
+            FORMAT_ID_WAVE => "WAV",
+            FORMAT_ID_OGG => "OGG",
+            _ => match params.codec {
+                CODEC_ID_AAC => "AAC",
+                CODEC_ID_MP3 => "MP3",
+                CODEC_ID_FLAC => "FLAC",
+                _ => format.format_info().short_name,
+            },
+        },
+        source_sample_rate: params.sample_rate,
+        source_channels: params
+            .channels
+            .as_ref()
+            .and_then(|c| c.count().try_into().ok()),
         duration,
         seekable: seekable && base.is_some(),
     };
@@ -232,6 +252,8 @@ pub(super) fn decode(
             return Err(UnsupportedFormat);
         }
         if input_rate.is_none() {
+            info.source_sample_rate = Some(from);
+            info.source_channels = channels.try_into().ok();
             input_rate = Some(from);
             if from != rate {
                 converter = Some(Converter::new(from, rate)?);

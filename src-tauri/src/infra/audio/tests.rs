@@ -3,6 +3,7 @@ use tokio::time::{timeout, Duration};
 use types::{AudioCommand::*, AudioErrorCode::*, AudioPlaybackState::*};
 
 struct Mock {
+    positions: mpsc::UnboundedSender<oneshot::Sender<Result<u64, AudioErrorCode>>>,
     starts: mpsc::UnboundedSender<Pipeline>,
     preloads: mpsc::UnboundedSender<CancellationToken>,
 }
@@ -20,6 +21,11 @@ impl AudioBackend for Mock {
         self.starts.send(pipeline).unwrap();
     }
     fn update(&mut self, _: &AudioSnapshot) {}
+    fn retire_for_switch(&mut self) -> Option<FinalPosition> {
+        let (tx, rx) = oneshot::channel();
+        self.positions.send(tx).unwrap();
+        Some(rx)
+    }
     fn fade_out(&mut self, duration_ms: u64) {
         assert_eq!(duration_ms, 200);
     }
@@ -29,6 +35,7 @@ impl AudioBackend for Mock {
 }
 
 struct Rig {
+    positions: mpsc::UnboundedReceiver<oneshot::Sender<Result<u64, AudioErrorCode>>>,
     engine: NativeAudioEngine,
     starts: mpsc::UnboundedReceiver<Pipeline>,
     events: mpsc::UnboundedReceiver<AudioEvent>,
@@ -54,6 +61,7 @@ fn load(request_id: u64, track_id: u64) -> AudioCommand {
 }
 fn ready() -> BackendEvent {
     BackendEvent::Ready {
+        signal_path: Default::default(),
         duration_sec: Some(180.0),
         seekable: true,
     }
@@ -73,11 +81,13 @@ fn seek(position_ms: u64) -> AudioCommand {
 
 impl Rig {
     fn new() -> Self {
+        let (position_tx, positions) = mpsc::unbounded_channel();
         let (tx, events) = mpsc::unbounded_channel();
         let (start_tx, starts) = mpsc::unbounded_channel();
         let (preload_tx, preloads) = mpsc::unbounded_channel();
         let engine = NativeAudioEngine::new(
             Mock {
+                positions: position_tx,
                 starts: start_tx,
                 preloads: preload_tx,
             },
@@ -86,6 +96,7 @@ impl Rig {
             },
         );
         Self {
+            positions,
             engine,
             events,
             starts,
@@ -106,8 +117,10 @@ impl Rig {
     }
     fn states(&mut self) -> Vec<AudioPlaybackState> {
         let mut states = vec![];
-        while let Ok(AudioEvent::State(e)) = self.events.try_recv() {
-            states.push(e.state);
+        while let Ok(event) = self.events.try_recv() {
+            if let AudioEvent::State(e) = event {
+                states.push(e.state);
+            }
         }
         states
     }
@@ -260,7 +273,7 @@ async fn seek_replaces_epoch_and_preserves_event_order() {
         let n = match r.events.try_recv().unwrap() {
             AudioEvent::State(e) => e.event_seq,
             AudioEvent::Progress(e) => e.event_seq,
-            AudioEvent::Waveform(_) => panic!("waveform disabled"),
+            AudioEvent::Transitioned(_) | AudioEvent::Waveform(_) => panic!("waveform disabled"),
         };
         assert_eq!(seq, n);
     }
@@ -288,6 +301,7 @@ async fn draining_can_pause_resume_and_finish_ended() {
     let mut r = Rig::new();
     let p = r.start(load(1, 5)).await;
     p.report(BackendEvent::Ready {
+        signal_path: Default::default(),
         duration_sec: Some(12.0),
         seekable: true,
     })
@@ -421,4 +435,334 @@ async fn preload_lifetime_and_preferences_are_independent() {
     timeout(Duration::from_secs(2), p.cancel.cancelled())
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn seek_supersedes_pending_output_switch() {
+    let mut rig = Rig::new();
+    let old = rig.start(load(7, 1)).await;
+    old.report(ready()).await;
+    let switching = rig.run(SetOutputDevice(Some("usb".into()))).await;
+    assert_eq!(
+        (switching.request_id, switching.generation, switching.epoch),
+        (7, 1, 1)
+    );
+    assert!(switching.desired_playing && old.cancel.is_cancelled());
+    let position = rig.positions.try_recv().unwrap();
+    let latest = rig.start(seek(12345)).await;
+    let _ = position.send(Ok(350));
+    tokio::task::yield_now().await;
+    latest.report(ready()).await;
+    let s = rig.run(GetSnapshot).await;
+    assert_eq!((s.epoch, s.state, s.current_sec), (2, Playing, 12.345));
+    assert!(rig.starts.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn unseekable_keeps_stream_and_next_load_inherits_preference() {
+    let mut rig = Rig::new();
+    let p = rig.start(load(1, 1)).await;
+    p.report(BackendEvent::Ready {
+        duration_sec: None,
+        seekable: false,
+        signal_path: Default::default(),
+    })
+    .await;
+    let s = rig.run(SetOutputDevice(Some("usb".into()))).await;
+    assert_eq!((s.state, s.epoch), (Playing, 0));
+    assert!(!p.cancel.is_cancelled());
+    let next = rig.run(load(2, 2)).await;
+    assert_eq!(next.output_device_id.as_deref(), Some("usb"));
+    assert_eq!(next.signal_path, None);
+}
+
+#[tokio::test]
+async fn stop_or_load_discards_retiring_position() {
+    for command in [
+        Stop {
+            expected_generation: 1,
+        },
+        load(2, 2),
+    ] {
+        let mut rig = Rig::new();
+        rig.start(load(1, 1)).await.report(ready()).await;
+        rig.run(SetOutputDevice(Some("usb".into()))).await;
+        let position = rig.positions.try_recv().unwrap();
+        let latest = rig.run(command).await;
+        let _ = position.send(Ok(9999));
+        tokio::task::yield_now().await;
+        assert_eq!(rig.run(GetSnapshot).await, latest);
+        assert_eq!(rig.starts.len(), usize::from(latest.state == Loading));
+    }
+}
+
+#[tokio::test]
+async fn rapid_selections_share_one_retirement_and_use_latest_intent() {
+    let mut rig = Rig::new();
+    rig.start(load(1, 1)).await.report(ready()).await;
+    rig.run(SetOutputDevice(Some("usb".into()))).await;
+    rig.run(SetOutputDevice(Some("  ".into()))).await;
+    rig.run(Pause {
+        expected_generation: 1,
+    })
+    .await;
+    rig.positions.try_recv().unwrap().send(Ok(1234)).unwrap();
+    let next = timeout(Duration::from_secs(1), rig.starts.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    next.report(ready()).await;
+    let s = rig.run(GetSnapshot).await;
+    assert_eq!(
+        (s.state, s.current_sec, s.output_device_id),
+        (Paused, 1.234, None)
+    );
+    assert!(rig.positions.is_empty());
+}
+
+use SleepTimerMode::{AfterCurrentTrack, Countdown, Off};
+
+impl Rig {
+    async fn timer(&self, mode: SleepTimerMode) -> SleepTimerSnapshot {
+        self.engine
+            .sleep_timer()
+            .request(Some(SleepTimerSetRequest {
+                mode,
+                minutes: Some(1),
+            }))
+            .await
+            .unwrap()
+            .1
+    }
+
+    async fn read_timer(&self) -> SleepTimerSnapshot {
+        self.engine.sleep_timer().request(None).await.unwrap().1
+    }
+
+    async fn inject(&self, message: Message) {
+        self.engine.tx.send(message).await.unwrap();
+    }
+
+    async fn fading(&mut self) -> Pipeline {
+        let p = self.start(load(1, 42)).await;
+        p.report(ready()).await;
+        p.report(BackendEvent::Progress(12.25)).await;
+        let timer = self.timer(Countdown).await;
+        assert_eq!(timer.remaining_sec, Some(60));
+        self.inject(Message::Deadline(timer.revision)).await;
+        let fading = self.read_timer().await;
+        assert!(fading.fading);
+        assert_eq!(fading.bound_generation, Some(1));
+        assert_eq!(fading.remaining_sec, Some(0));
+        assert_eq!(self.run(GetSnapshot).await.state, Playing);
+        p
+    }
+}
+
+#[tokio::test]
+async fn sleep_countdown_pauses_in_place_after_three_seconds() {
+    let mut rig = Rig::new();
+    let p = rig.fading().await;
+    let start = tokio::time::Instant::now();
+    let paused = timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(AudioEvent::State(e)) = rig.events.recv().await {
+                if e.state == Paused {
+                    break rig.run(GetSnapshot).await;
+                }
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(start.elapsed() >= Duration::from_millis(2900));
+    assert_eq!((paused.track_id, paused.current_sec), (Some(42), 12.25));
+    assert!(!paused.desired_playing && !p.cancel.is_cancelled());
+    assert_eq!(rig.read_timer().await.mode, Off);
+    let resumed = rig
+        .run(Play {
+            expected_generation: 1,
+        })
+        .await;
+    assert_eq!((resumed.state, resumed.current_sec), (Playing, 12.25));
+    p.report(BackendEvent::Progress(12.5)).await;
+    assert_eq!(rig.run(GetSnapshot).await.current_sec, 12.5);
+}
+
+#[tokio::test]
+async fn sleep_interventions_reject_queued_completions() {
+    for command in [
+        Play {
+            expected_generation: 1,
+        },
+        load(2, 99),
+        seek(50),
+        Pause {
+            expected_generation: 1,
+        },
+    ] {
+        let mut rig = Rig::new();
+        rig.fading().await;
+        let revision = rig.read_timer().await.revision;
+        let pause = matches!(command, Pause { .. });
+        let before = rig.run(command).await;
+        assert_eq!(before.desired_playing, !pause);
+        assert_eq!(rig.read_timer().await.mode, Off);
+        rig.inject(Message::FadeComplete(revision, 1)).await;
+        let after = rig.run(GetSnapshot).await;
+        assert_eq!(
+            (after.state, after.track_id, after.current_sec),
+            (before.state, before.track_id, before.current_sec)
+        );
+        if before.desired_playing {
+            assert_ne!(after.state, Paused);
+        } else {
+            assert_eq!(after.state, Paused);
+        }
+    }
+}
+
+#[tokio::test]
+async fn sleep_drain_suppresses_ended_and_replays_same_source() {
+    let mut rig = Rig::new();
+    let p = rig.fading().await;
+    p.report(BackendEvent::Eof).await;
+    p.report(BackendEvent::Progress(180.)).await;
+    p.report(BackendEvent::Drained).await;
+    let paused = rig.run(GetSnapshot).await;
+    assert_eq!(
+        (paused.state, paused.track_id, paused.current_sec),
+        (Paused, Some(42), 180.)
+    );
+    assert_eq!(rig.read_timer().await.mode, Off);
+    assert_eq!(rig.states(), [Loading, Playing, Draining, Paused]);
+    let replay = rig
+        .start(Play {
+            expected_generation: 1,
+        })
+        .await;
+    assert_eq!(replay.epoch, 1);
+    replay.report(ready()).await;
+    let s = rig.run(GetSnapshot).await;
+    assert_eq!(
+        (s.state, s.current_sec, s.track_id),
+        (Playing, 0., Some(42))
+    );
+}
+
+#[tokio::test]
+async fn sleep_revision_and_operation_survive_reset_cancel_and_device_change() {
+    let mut rig = Rig::new();
+    rig.fading().await;
+    let old = rig.read_timer().await;
+    let reset = rig.timer(Countdown).await;
+    rig.inject(Message::FadeComplete(old.revision, 1)).await;
+    rig.timer(Off).await;
+    let latest = rig.timer(Countdown).await;
+    rig.inject(Message::Deadline(reset.revision)).await;
+    assert_eq!(rig.read_timer().await.revision, latest.revision);
+    rig.inject(Message::Deadline(latest.revision)).await;
+    let fade = rig.read_timer().await;
+    rig.inject(Message::FadeComplete(fade.revision, 1)).await;
+    assert_eq!(rig.run(GetSnapshot).await.state, Playing);
+    rig.run(SetOutputDevice(Some("usb".into()))).await;
+    rig.positions.try_recv().unwrap().send(Ok(13000)).unwrap();
+    let p = timeout(Duration::from_secs(1), rig.starts.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    p.report(ready()).await;
+    assert_eq!(rig.read_timer().await, fade);
+    rig.inject(Message::FadeComplete(fade.revision, 2)).await;
+    assert_eq!(rig.run(GetSnapshot).await.state, Paused);
+}
+
+#[tokio::test]
+async fn sleep_after_track_survives_seek_but_not_load() {
+    let mut rig = Rig::new();
+    rig.start(load(1, 42)).await.report(ready()).await;
+    let before = rig.timer(AfterCurrentTrack).await;
+    rig.start(seek(20)).await;
+    assert_eq!(rig.read_timer().await, before);
+    rig.start(load(2, 43)).await;
+    assert_eq!(rig.read_timer().await.mode, Off);
+}
+
+#[tokio::test]
+async fn sleep_idle_and_paused_expiry_only_clear_timer() {
+    let mut rig = Rig::new();
+    for state in [Idle, Paused] {
+        if state == Paused {
+            rig.start(load(1, 42)).await.report(ready()).await;
+            rig.run(Pause {
+                expected_generation: 1,
+            })
+            .await;
+        }
+        let timer = rig.timer(Countdown).await;
+        rig.states();
+        rig.inject(Message::Deadline(timer.revision)).await;
+        assert_eq!(rig.read_timer().await.mode, Off);
+        assert_eq!(rig.run(GetSnapshot).await.state, state);
+        assert!(rig.states().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn sleep_invalid_request_preserves_existing_timer() {
+    let rig = Rig::new();
+    let original = rig.timer(Countdown).await;
+    for (mode, minutes) in [
+        (Countdown, None),
+        (Countdown, Some(0)),
+        (Countdown, Some(481)),
+        (AfterCurrentTrack, None),
+    ] {
+        let error = rig
+            .engine
+            .sleep_timer()
+            .request(Some(SleepTimerSetRequest { mode, minutes }))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, crate::error::ErrorCode::InvalidInput);
+        assert_eq!(rig.read_timer().await.revision, original.revision);
+    }
+}
+
+#[tokio::test]
+async fn sleep_cancel_during_fade_keeps_playing_and_late_drain_cannot_skip() {
+    let mut rig = Rig::new();
+    let pipeline = rig.fading().await;
+    let fading = rig.read_timer().await;
+    let off = rig.timer(Off).await;
+    assert_eq!(off, rig.timer(Off).await);
+    rig.inject(Message::FadeComplete(fading.revision, 1)).await;
+    assert_eq!(rig.run(GetSnapshot).await.state, Playing);
+    rig.timer(AfterCurrentTrack).await;
+    pipeline.report(BackendEvent::Eof).await;
+    pipeline.report(BackendEvent::Drained).await;
+    pipeline
+        .report(BackendEvent::Failed(DeviceLost, "retired".into()))
+        .await;
+    assert_eq!(rig.run(GetSnapshot).await.state, Paused);
+    assert_eq!(rig.run(fade(1)).await.state, Idle);
+}
+
+#[tokio::test]
+async fn sleep_pause_while_switching_retains_ready_metadata() {
+    let mut rig = Rig::new();
+    rig.fading().await;
+    let timer = rig.read_timer().await;
+    rig.run(SetOutputDevice(Some("usb".into()))).await;
+    rig.inject(Message::FadeComplete(timer.revision, 1)).await;
+    assert_eq!(rig.run(GetSnapshot).await.state, Paused);
+    rig.positions.try_recv().unwrap().send(Ok(14000)).unwrap();
+    let p = timeout(Duration::from_secs(1), rig.starts.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    p.report(ready()).await;
+    let paused = rig.run(GetSnapshot).await;
+    assert_eq!((paused.state, paused.current_sec), (Paused, 14.));
+    assert!(paused.signal_path.is_some());
 }

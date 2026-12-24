@@ -11,6 +11,8 @@ const hoisted = vi.hoisted(() => ({
     settingsSave: vi.fn(),
     settingsGet: vi.fn(),
     cacheGetStats: vi.fn(),
+    audioListOutputDevices: vi.fn(),
+    audioGetSnapshot: vi.fn(),
   },
 }));
 
@@ -31,6 +33,8 @@ vi.mock("@/services/audioEngine", () => ({
     setMuted: vi.fn(),
     setEqPreset: vi.fn(),
     preload: vi.fn(),
+    clearPreload: vi.fn(),
+    clearNext: vi.fn(),
     getCurrentTime: vi.fn(() => 0),
     getDuration: vi.fn(() => 0),
     setCallbacks: vi.fn(),
@@ -146,7 +150,9 @@ describe("useAuthStore & useSettingsStore error handling", () => {
       minimizeToTray: true,
       eqPreset: "flat" as const,
       trackFadeEnabled: true,
+      gaplessEnabled: true,
       loudnessNormalization: false,
+      outputDeviceId: null,
       audioCacheLimitMb: 1024,
       coverCacheLimitMb: 200,
       uiScale: 1 as const,

@@ -5,6 +5,7 @@ import type {
   AppSettings,
   ArtistDetail,
   AudioCommandResult,
+  AudioSnapshot,
   AudioSourceRef,
   AuthImportResult,
   BackendErrorCode,
@@ -13,12 +14,16 @@ import type {
   EqPreset,
   HibernateSnapshot,
   LyricLine,
+  OutputDeviceInfo,
   PlaybackSnapshot,
   PlaylistDetail,
   PlaylistSummary,
+  PrepareNextRequest,
   QualityLevel,
   ResolvedAudio,
   SearchResult,
+  SleepTimerSetRequest,
+  SleepTimerSnapshot,
   Track,
   TrackMediaMeta,
   UserProfile,
@@ -218,6 +223,11 @@ export const tauriApi = {
     invokeTyped<AudioCommandResult>("audio_set_muted", { muted }),
   audioSetTrackFade: (enabled: boolean) =>
     invokeTyped<AudioCommandResult>("audio_set_track_fade", { enabled }),
+  audioSetGaplessEnabled: (enabled: boolean) =>
+    invokeTyped<AudioCommandResult>("audio_set_gapless_enabled", { enabled }),
+  audioPrepareNext: (request: PrepareNextRequest) =>
+    invokeTyped<AudioCommandResult>("audio_prepare_next", { request }),
+  audioClearNext: () => invokeTyped<AudioCommandResult>("audio_clear_next"),
   audioSetEqPreset: (preset: EqPreset) =>
     invokeTyped<AudioCommandResult>("audio_set_eq_preset", { preset }),
   audioSetLoudnessNormalization: (enabled: boolean) =>
@@ -232,6 +242,18 @@ export const tauriApi = {
     invokeTyped<AudioCommandResult>("audio_clear_preload"),
   audioGetSnapshot: () =>
     invokeTyped<AudioCommandResult>("audio_get_snapshot"),
+  audioListOutputDevices: () =>
+    invokeTyped<OutputDeviceInfo[]>("audio_list_output_devices"),
+  audioSetOutputDevice: (deviceId: string | null) =>
+    invokeTyped<AudioSnapshot>("audio_set_output_device", {
+      deviceId: deviceId ?? null,
+    }),
+  sleepTimerGet: () =>
+    invokeTyped<SleepTimerSnapshot>("sleep_timer_get"),
+  sleepTimerSet: (request: SleepTimerSetRequest) =>
+    invokeTyped<SleepTimerSnapshot>("sleep_timer_set", { request }),
+  sleepTimerCancel: () =>
+    invokeTyped<SleepTimerSnapshot>("sleep_timer_cancel"),
   cacheGetStats: () => invokeTyped<CacheStats>("cache_get_stats"),
   cacheClear: (target: "all" | "covers" | "audio") =>
     invokeTyped<CacheStats>("cache_clear", { target }),

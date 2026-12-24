@@ -3,6 +3,7 @@ import type { NavRoute, PlaybackSnapshot } from "@/types/music";
 
 let sessionSaveTimer: ReturnType<typeof setTimeout> | null = null;
 let pendingSessionSnapshot: PlaybackSnapshot | null = null;
+let sessionSaveInFlight = false;
 
 export function resetPersistenceForTest(): void {
   if (sessionSaveTimer !== null) {
@@ -10,6 +11,25 @@ export function resetPersistenceForTest(): void {
     sessionSaveTimer = null;
   }
   pendingSessionSnapshot = null;
+  sessionSaveInFlight = false;
+}
+
+function drainSessionSaveQueue(): void {
+  if (sessionSaveInFlight || !pendingSessionSnapshot) return;
+  const snap = pendingSessionSnapshot;
+  pendingSessionSnapshot = null;
+  sessionSaveInFlight = true;
+  void tauriApi
+    .sessionSave(snap)
+    .catch((err) => {
+      console.warn("Failed saving playback session:", err);
+    })
+    .finally(() => {
+      sessionSaveInFlight = false;
+      if (pendingSessionSnapshot) {
+        drainSessionSaveQueue();
+      }
+    });
 }
 
 export function flushSessionPersist(): void {
@@ -17,12 +37,7 @@ export function flushSessionPersist(): void {
     globalThis.clearTimeout(sessionSaveTimer);
     sessionSaveTimer = null;
   }
-  if (!pendingSessionSnapshot) return;
-  const snap = pendingSessionSnapshot;
-  pendingSessionSnapshot = null;
-  void tauriApi.sessionSave(snap).catch((err) => {
-    console.warn("Failed saving playback session:", err);
-  });
+  drainSessionSaveQueue();
 }
 
 export function scheduleSessionPersist(

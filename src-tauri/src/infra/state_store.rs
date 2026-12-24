@@ -17,6 +17,8 @@ static FLUSH_SEQ: AtomicU64 = AtomicU64::new(1);
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
     #[serde(default)]
+    pub output_device_id: Option<String>,
+    #[serde(default)]
     pub preferred_quality: QualityLevel,
     #[serde(default)]
     pub skip_trial_tracks: bool,
@@ -26,6 +28,8 @@ pub struct AppSettings {
     pub minimize_to_tray: bool,
     #[serde(default = "default_eq_preset")]
     pub eq_preset: String,
+    #[serde(default = "default_gapless_enabled")]
+    pub gapless_enabled: bool,
     #[serde(default = "default_track_fade_enabled")]
     pub track_fade_enabled: bool,
     #[serde(default)]
@@ -46,6 +50,9 @@ fn default_eq_preset() -> String {
     "flat".to_string()
 }
 
+fn default_gapless_enabled() -> bool {
+    true
+}
 fn default_track_fade_enabled() -> bool {
     true
 }
@@ -78,11 +85,13 @@ pub fn sanitize_ui_scale(scale: f64) -> f64 {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
+            output_device_id: None,
             preferred_quality: QualityLevel::Lossless,
             skip_trial_tracks: false,
             follow_system_proxy: false,
             minimize_to_tray: default_minimize_to_tray(),
             eq_preset: default_eq_preset(),
+            gapless_enabled: default_gapless_enabled(),
             track_fade_enabled: default_track_fade_enabled(),
             loudness_normalization: false,
             audio_cache_limit_mb: default_audio_cache_mb(),
@@ -221,6 +230,20 @@ impl StateStore {
             .unwrap_or_default()
     }
 
+    // The audio boundary has already occurred. Publish it immediately and
+    // flush the latest state on the coordinator's blocking worker.
+    pub(crate) fn commit_transition(&self, mut snapshot: PlaybackSnapshot) {
+        sanitize_playback_snapshot(&mut snapshot);
+        let mut disk = snapshot.clone();
+        clamp_playback_snapshot(&mut disk, MAX_PERSISTED_QUEUE);
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.live_playback = Arc::new(snapshot);
+        state.playback = disk;
+    }
+    pub(crate) fn flush_transition(&self) -> Result<(), String> {
+        self.update_and_flush(|_| {})
+    }
+
     pub fn save_playback_snapshot(&self, mut snapshot: PlaybackSnapshot) -> Result<(), String> {
         sanitize_playback_snapshot(&mut snapshot);
         let mut disk = snapshot.clone();
@@ -280,9 +303,16 @@ impl StateStore {
             let guard = self.state.lock().map_err(|_| "state lock poisoned")?;
             guard.clone()
         };
+        let prior = candidate.live_playback.clone();
         mutate(&mut candidate);
         write_json_atomic(&self.path, &candidate)?;
         let mut guard = self.state.lock().map_err(|_| "state lock poisoned")?;
+
+        // A concurrent audio transition takes precedence over an older write.
+        if !Arc::ptr_eq(&prior, &guard.live_playback) {
+            candidate.live_playback = guard.live_playback.clone();
+            candidate.playback = guard.playback.clone();
+        }
         *guard = candidate;
         Ok(())
     }
@@ -455,6 +485,21 @@ mod tests {
     }
 
     #[test]
+    fn output_device_id_is_optional_and_roundtrips_in_camel_case() {
+        let mut settings: AppSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(settings.output_device_id, None);
+        settings.output_device_id = Some("wasapi:usb".into());
+        let json = serde_json::to_value(&settings).unwrap();
+        assert_eq!(json["outputDeviceId"], "wasapi:usb");
+        assert_eq!(
+            serde_json::from_value::<AppSettings>(json)
+                .unwrap()
+                .output_device_id,
+            settings.output_device_id
+        );
+    }
+
+    #[test]
     fn legacy_settings_json_backfills_new_defaults() {
         let legacy = r#"{
             "preferredQuality": "exhigh",
@@ -464,9 +509,11 @@ mod tests {
             "coverCacheLimitMb": 100
         }"#;
         let parsed: AppSettings = serde_json::from_str(legacy).unwrap();
+        assert_eq!(parsed.output_device_id, None);
         assert!(parsed.minimize_to_tray);
         assert_eq!(parsed.eq_preset, "flat");
         assert!(parsed.track_fade_enabled);
+        assert!(parsed.gapless_enabled);
         assert!(!parsed.loudness_normalization);
         assert_eq!(parsed.audio_cache_limit_mb, 2048);
     }

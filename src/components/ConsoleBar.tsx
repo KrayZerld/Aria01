@@ -6,6 +6,7 @@ import {
   Heart,
   ListMusic,
   Loader2,
+  Moon,
   Pause,
   Play,
   Repeat,
@@ -25,6 +26,7 @@ import { useOverlayStore } from "@/stores/useOverlayStore";
 import { usePlaybackProgressStore } from "@/stores/usePlaybackProgressStore";
 import { usePlayerStore } from "@/stores/usePlayerStore";
 import { useSettingsStore } from "@/stores/useSettingsStore";
+import { useSleepTimerStore } from "@/stores/useSleepTimerStore";
 import type { EqPreset } from "@/types/music";
 import { formatSeconds } from "@/utils/format";
 
@@ -35,12 +37,48 @@ const EQ_PRESETS: { value: EqPreset; shortLabel: string; label: string }[] = [
   { value: "lateNight", shortLabel: "深夜", label: "深夜柔声 Late Night" },
 ];
 
-/** Compact upward-opening EQ preset selector docked in the console bar spec slot */
-function EqPresetPicker() {
-  const eqPreset = useSettingsStore((s) => s.settings.eqPreset);
-  const updateSettings = useSettingsStore((s) => s.updateSettings);
+const SLEEP_TIMER_PRESETS = [15, 30, 45, 60, 90] as const;
+
+function formatTimerClock(sec: number): string {
+  const clamped = Math.max(0, Math.floor(sec));
+  const hrs = Math.floor(clamped / 3600);
+  const mins = Math.floor((clamped % 3600) / 60);
+  const secs = clamped % 60;
+  if (hrs > 0) {
+    return `${hrs}:${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+  }
+  return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+}
+
+/** Compact upward-opening backend sleep timer popover docked in the console bar */
+function SleepTimerPicker() {
+  const hasTrack = usePlayerStore((s) => s.currentTrack !== null);
+  const { snapshot, busy, setCountdown, setAfterCurrentTrack, cancel } =
+    useSleepTimerStore(
+      useShallow((s) => ({
+        snapshot: s.snapshot,
+        busy: s.busy,
+        setCountdown: s.setCountdown,
+        setAfterCurrentTrack: s.setAfterCurrentTrack,
+        cancel: s.cancel,
+      }))
+    );
+
   const [open, setOpen] = useState(false);
+  const [nowMs, setNowMs] = useState(() => Date.now());
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
+
+  useEffect(() => {
+    if (snapshot.mode !== "countdown" || snapshot.deadlineUnixMs === null) {
+      return;
+    }
+    setNowMs(Date.now());
+    const id = window.setInterval(() => {
+      setNowMs(Date.now());
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [snapshot.mode, snapshot.deadlineUnixMs]);
 
   useEffect(() => {
     if (!open) return;
@@ -53,10 +91,173 @@ function EqPresetPicker() {
       }
     };
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
       if (e.key === "Escape") {
         e.preventDefault();
         e.stopPropagation();
         setOpen(false);
+        triggerRef.current?.focus();
+      }
+    };
+    document.addEventListener("pointerdown", onPointerDown, true);
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown, true);
+      window.removeEventListener("keydown", onKeyDown, true);
+    };
+  }, [open]);
+
+  const remainingSec =
+    snapshot.mode === "countdown"
+      ? snapshot.deadlineUnixMs !== null
+        ? Math.max(0, Math.ceil((snapshot.deadlineUnixMs - nowMs) / 1000))
+        : (snapshot.remainingSec ?? 0)
+      : null;
+
+  const isActive = snapshot.mode !== "off";
+  const badgeText =
+    snapshot.fading
+      ? "FADE"
+      : snapshot.mode === "afterCurrentTrack"
+        ? "END"
+        : remainingSec !== null
+          ? formatTimerClock(remainingSec)
+          : null;
+
+  const tooltip = snapshot.fading
+    ? "睡眠定时 · 正在平滑淡出暂停"
+    : snapshot.mode === "afterCurrentTrack"
+      ? "睡眠定时 · 播完当前曲目后暂停"
+      : remainingSec !== null
+        ? `睡眠定时 · 剩余 ${formatTimerClock(remainingSec)}`
+        : "睡眠定时";
+
+  return (
+    <div ref={containerRef} className="relative">
+      <button
+        ref={triggerRef}
+        type="button"
+        onClick={() => setOpen((prev) => !prev)}
+        aria-haspopup="listbox"
+        aria-expanded={open}
+        aria-label={tooltip}
+        data-tooltip={tooltip}
+        className={`h-7 px-2 rounded-control border inline-flex items-center gap-1.5 font-mono-num text-2xs tracking-[0.06em] transition-colors ${
+          open
+            ? "border-strong bg-elevated text-ink-primary"
+            : isActive
+              ? "border-strong text-ink-primary hover:bg-white/[0.04]"
+              : "border-hairline text-ink-secondary hover:text-ink-primary hover:border-strong hover:bg-white/[0.04]"
+        }`}
+      >
+        <Moon className="w-3 h-3 shrink-0" />
+        {badgeText && <span>{badgeText}</span>}
+        {isActive && (
+          <span className="w-1.5 h-1.5 rounded-full bg-signal shrink-0" />
+        )}
+      </button>
+
+      {open && (
+        <div
+          role="listbox"
+          aria-label="睡眠定时"
+          className="popover-up-enter origin-bottom-right absolute bottom-full right-0 mb-2 w-[204px] rounded-modal bg-elevated border border-strong swiss-float overflow-hidden z-50"
+        >
+          <div className="px-3 py-1.5 border-b border-hairline font-mono-num text-2xs tracking-[0.1em] uppercase text-ink-muted">
+            SLEEP TIMER · 睡眠定时
+          </div>
+          <div className="py-1">
+            {SLEEP_TIMER_PRESETS.map((minutes) => (
+              <button
+                key={minutes}
+                type="button"
+                role="option"
+                disabled={busy}
+                aria-selected={false}
+                onClick={() => {
+                  setOpen(false);
+                  void setCountdown(minutes);
+                }}
+                className="w-full px-3 py-1.5 flex items-center justify-between gap-2 text-left text-body-sm text-ink-secondary hover:bg-white/[0.04] hover:text-ink-primary disabled:opacity-40 transition-colors"
+              >
+                <span>{minutes} 分钟后暂停</span>
+                <span className="font-mono-num text-2xs text-ink-muted">
+                  {minutes}m
+                </span>
+              </button>
+            ))}
+
+            <div className="my-1 border-t border-hairline" />
+
+            <button
+              type="button"
+              role="option"
+              disabled={busy || !hasTrack}
+              aria-selected={snapshot.mode === "afterCurrentTrack"}
+              onClick={() => {
+                setOpen(false);
+                void setAfterCurrentTrack();
+              }}
+              className={`w-full px-3 py-1.5 flex items-center justify-between gap-2 text-left text-body-sm disabled:opacity-35 transition-colors ${
+                snapshot.mode === "afterCurrentTrack"
+                  ? "bg-white/[0.06] text-ink-primary font-medium"
+                  : "text-ink-secondary hover:bg-white/[0.04] hover:text-ink-primary"
+              }`}
+            >
+              <span>播完当前曲目后暂停</span>
+              {snapshot.mode === "afterCurrentTrack" && (
+                <Check className="w-3.5 h-3.5 text-signal shrink-0" />
+              )}
+            </button>
+
+            {isActive && (
+              <>
+                <div className="my-1 border-t border-hairline" />
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => {
+                    setOpen(false);
+                    void cancel();
+                  }}
+                  className="w-full px-3 py-1.5 flex items-center justify-between gap-2 text-left text-body-sm text-signal hover:bg-white/[0.04] disabled:opacity-40 transition-colors"
+                >
+                  <span>取消定时</span>
+                </button>
+              </>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** Compact upward-opening EQ preset selector docked in the console bar spec slot */
+function EqPresetPicker() {
+  const eqPreset = useSettingsStore((s) => s.settings.eqPreset);
+  const updateSettings = useSettingsStore((s) => s.updateSettings);
+  const [open, setOpen] = useState(false);
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (
+        containerRef.current &&
+        !containerRef.current.contains(e.target as Node)
+      ) {
+        setOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        setOpen(false);
+        triggerRef.current?.focus();
       }
     };
     document.addEventListener("pointerdown", onPointerDown, true);
@@ -74,6 +275,7 @@ function EqPresetPicker() {
   return (
     <div ref={containerRef} className="relative">
       <button
+        ref={triggerRef}
         type="button"
         onClick={() => setOpen((prev) => !prev)}
         aria-haspopup="listbox"
@@ -515,6 +717,8 @@ export function ConsoleBar() {
               试听
             </span>
           )}
+
+          <SleepTimerPicker />
 
           <EqPresetPicker />
 

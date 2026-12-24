@@ -1,5 +1,6 @@
-import { useEffect } from "react";
-import { LogIn, LogOut, Trash2 } from "lucide-react";
+import { useEffect, useMemo } from "react";
+import { listen } from "@tauri-apps/api/event";
+import { LogIn, LogOut, RefreshCw, Trash2 } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 import { CoverImage } from "@/components/CoverImage";
 import { CustomSelect, type SelectOption } from "@/components/CustomSelect";
@@ -7,8 +8,37 @@ import { AccountCardSkeleton } from "@/components/PageSkeletons";
 import { SwissSwitch, calcUsagePct } from "@/shell";
 import { useAuthStore } from "@/stores/useAuthStore";
 import { useSettingsStore } from "@/stores/useSettingsStore";
-import type { QualityLevel, UiScale } from "@/types/music";
+import type { QualityLevel, SignalPath, UiScale } from "@/types/music";
 import { formatBytes, qualityDisplayName } from "@/utils/format";
+
+const SYSTEM_DEFAULT_DEVICE_VALUE = "__system_default__";
+
+function formatSampleRateKhz(rate: number | null): string | null {
+  if (!rate || !Number.isFinite(rate) || rate <= 0) return null;
+  const khz = rate / 1000;
+  return `${Number.isInteger(khz) ? khz : khz.toFixed(1)}kHz`;
+}
+
+function formatSignalPathSummary(path: SignalPath | null): string | null {
+  if (!path) return null;
+  const srcParts = [
+    path.sourceFormat?.toUpperCase() ?? null,
+    formatSampleRateKhz(path.sourceSampleRate),
+  ].filter(Boolean);
+  const outRate = formatSampleRateKhz(path.outputSampleRate);
+  const segments: string[] = [];
+  if (srcParts.length > 0 && outRate) {
+    segments.push(`${srcParts.join(" ")} → ${outRate}`);
+  } else if (srcParts.length > 0) {
+    segments.push(srcParts.join(" "));
+  } else if (outRate) {
+    segments.push(outRate);
+  }
+  if (path.actualDeviceName) {
+    segments.push(path.actualDeviceName);
+  }
+  return segments.length > 0 ? segments.join(" · ") : null;
+}
 
 const QUALITY_OPTIONS: SelectOption<QualityLevel>[] = (
   ["hires", "lossless", "exhigh", "standard"] as const
@@ -45,24 +75,89 @@ export function SettingsPage() {
   const {
     settings,
     cacheStats,
+    outputDevices,
+    outputDevicesLoading,
+    signalPath,
     loading,
     updateSettings,
     refreshCacheStats,
+    refreshOutputDevices,
+    refreshSignalPath,
     clearCache,
   } = useSettingsStore(
     useShallow((s) => ({
       settings: s.settings,
       cacheStats: s.cacheStats,
+      outputDevices: s.outputDevices,
+      outputDevicesLoading: s.outputDevicesLoading,
+      signalPath: s.signalPath,
       loading: s.loading,
       updateSettings: s.updateSettings,
       refreshCacheStats: s.refreshCacheStats,
+      refreshOutputDevices: s.refreshOutputDevices,
+      refreshSignalPath: s.refreshSignalPath,
       clearCache: s.clearCache,
     }))
   );
 
   useEffect(() => {
     void refreshCacheStats();
-  }, [refreshCacheStats]);
+    void refreshOutputDevices();
+    void refreshSignalPath();
+  }, [refreshCacheStats, refreshOutputDevices, refreshSignalPath]);
+
+  useEffect(() => {
+    let active = true;
+    let unlisten: (() => void) | null = null;
+    void listen("aria://audio-state", () => {
+      if (active) {
+        void refreshSignalPath();
+      }
+    })
+      .then((fn) => {
+        if (active) {
+          unlisten = fn;
+        } else {
+          fn();
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, [refreshSignalPath]);
+
+  const outputDeviceOptions = useMemo<SelectOption<string>[]>(() => {
+    const opts: SelectOption<string>[] = [
+      { value: SYSTEM_DEFAULT_DEVICE_VALUE, label: "跟随系统默认" },
+    ];
+    for (const dev of outputDevices) {
+      const rate = formatSampleRateKhz(dev.sampleRate);
+      const suffix = [dev.isDefault ? "默认" : null, rate]
+        .filter(Boolean)
+        .join(" · ");
+      opts.push({
+        value: dev.id,
+        label: suffix ? `${dev.name} (${suffix})` : dev.name,
+      });
+    }
+    if (
+      settings.outputDeviceId &&
+      !outputDevices.some((d) => d.id === settings.outputDeviceId)
+    ) {
+      opts.push({
+        value: settings.outputDeviceId,
+        label: "已断开的偏好设备（保留）",
+      });
+    }
+    return opts;
+  }, [outputDevices, settings.outputDeviceId]);
+
+  const signalPathSummary = useMemo(
+    () => formatSignalPathSummary(signalPath),
+    [signalPath]
+  );
 
   return (
     <div className="w-full max-w-[1120px] mx-auto space-y-8">
@@ -162,10 +257,81 @@ export function SettingsPage() {
         <div className="p-5 flex items-center justify-between gap-6">
           <div className="min-w-0">
             <div className="text-title-sm font-medium text-ink-primary">
+              音频输出设备
+            </div>
+            <div className="text-body-sm text-ink-secondary mt-0.5">
+              选择原生音频引擎输出目标，播放中支持无损热切换；指定设备断开时自动回退系统默认
+            </div>
+            {signalPathSummary && (
+              <div className="mt-2 flex items-center flex-wrap gap-2">
+                <span className="font-mono-num text-micro tracking-[0.06em] text-ink-muted">
+                  SIGNAL · {signalPathSummary}
+                </span>
+                {signalPath?.usingFallback && (
+                  <span className="px-1.5 py-0.5 rounded-control border border-signal/40 text-signal font-mono-num text-2xs leading-none">
+                    已回退至系统默认
+                  </span>
+                )}
+              </div>
+            )}
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              disabled={outputDevicesLoading}
+              aria-label="刷新音频输出设备"
+              title="刷新设备列表"
+              onClick={() => {
+                void refreshOutputDevices();
+                void refreshSignalPath();
+              }}
+              className="w-8 h-8 rounded-control border border-hairline hover:border-strong text-ink-secondary hover:text-ink-primary inline-flex items-center justify-center disabled:opacity-40 transition-colors shrink-0"
+            >
+              <RefreshCw
+                className={`w-3.5 h-3.5 ${outputDevicesLoading ? "animate-spin" : ""}`}
+              />
+            </button>
+            <CustomSelect
+              value={settings.outputDeviceId ?? SYSTEM_DEFAULT_DEVICE_VALUE}
+              options={outputDeviceOptions}
+              ariaLabel="音频输出设备"
+              onChange={(val) =>
+                void updateSettings({
+                  outputDeviceId:
+                    val === SYSTEM_DEFAULT_DEVICE_VALUE ? null : val,
+                })
+              }
+            />
+          </div>
+        </div>
+
+        <div className="p-5 flex items-center justify-between gap-6">
+          <div className="min-w-0">
+            <div className="text-title-sm font-medium text-ink-primary">
+              无缝衔接播放（Gapless）
+            </div>
+            <div className="text-body-sm text-ink-secondary mt-0.5">
+              自然连播时在纯 Rust 音频管线内预解码并 0ms 无缝接力下一曲，适合现场专辑与概念专辑
+            </div>
+          </div>
+          <SwissSwitch
+            tone="ink"
+            checked={settings.gaplessEnabled}
+            onToggle={() =>
+              void updateSettings({
+                gaplessEnabled: !settings.gaplessEnabled,
+              })
+            }
+          />
+        </div>
+
+        <div className="p-5 flex items-center justify-between gap-6">
+          <div className="min-w-0">
+            <div className="text-title-sm font-medium text-ink-primary">
               切歌平滑淡入淡出
             </div>
             <div className="text-body-sm text-ink-secondary mt-0.5">
-              切换曲目时自动执行微淡出与柔和淡入，消除曲目衔接时的生硬截断感
+              手动切歌或暂停时自动执行微淡出与柔和淡入，消除生硬截断感（自然连播由 Gapless 接管）
             </div>
           </div>
           <SwissSwitch

@@ -4,6 +4,7 @@ import { useAuthStore } from "@/stores/useAuthStore";
 import { useNavStore } from "@/stores/useNavStore";
 import { useOverlayStore } from "@/stores/useOverlayStore";
 import { usePlaybackProgressStore } from "@/stores/usePlaybackProgressStore";
+import { useSleepTimerStore } from "@/stores/useSleepTimerStore";
 import { restoreQueueKeys } from "@/stores/player/queueActions";
 import type { ListeningHistoryTracker } from "@/stores/player/history";
 import type { ShuffleDeck } from "@/stores/player/shuffle";
@@ -69,6 +70,12 @@ export async function restorePlayerSession(deps: BootstrapDeps): Promise<void> {
     const nativeSnap = wakeup?.audioSnapshot ?? initialSnap;
     if (wakeup?.audioSnapshot) {
       audioEngine.adoptSnapshot?.(wakeup.audioSnapshot);
+    }
+    if (typeof wakeup?.transitionSeq === "number" && wakeup.transitionSeq > 0) {
+      audioEngine.adoptTransitionSeq?.(wakeup.transitionSeq);
+    }
+    if (wakeup?.sleepTimer) {
+      useSleepTimerStore.getState().applySnapshot(wakeup.sleepTimer);
     }
 
     let validIndex =

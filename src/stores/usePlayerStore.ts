@@ -2,6 +2,7 @@ import { create } from "zustand";
 import { audioEngine } from "@/services/audioEngine";
 import { getErrorMessage, tauriApi } from "@/services/tauriApi";
 import { useAuthStore } from "@/stores/useAuthStore";
+import { useLocalHistoryStore } from "@/stores/useLocalHistoryStore";
 import { useNavStore } from "@/stores/useNavStore";
 import { useOverlayStore } from "@/stores/useOverlayStore";
 import { usePlaybackProgressStore } from "@/stores/usePlaybackProgressStore";
@@ -26,6 +27,7 @@ import {
   createQueueKeys,
   mergeAndTrimFmQueue,
   resetQueueKeyCounterForTest,
+  restoreQueueKeys,
   uniqueFmTracks,
 } from "@/stores/player/queueActions";
 import { createQueueMutators } from "@/stores/player/queueMutations";
@@ -98,7 +100,12 @@ const historyTracker = new ListeningHistoryTracker();
 const shuffleDeck = new ShuffleDeck();
 const preloader = new PreloadController();
 
+export function invalidatePlayerPreload(): void {
+  preloader.clear();
+}
+
 let requestNonce = 0;
+let manualLoadNonce: number | null = null;
 let pendingAutoPlay = false;
 let pendingPlayIntent: boolean | null = null;
 let playIntentSeq = 0;
@@ -305,6 +312,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
         }
 
         session.retryAt = 0;
+        preloader.clear();
         set(merged);
         persistSession(true);
         return true;
@@ -329,13 +337,33 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
     ) {
       void refillFmQueueIfNeeded();
     }
-    if (state.queue.length <= 1 || state.currentIndex < 0) return;
+    if (state.queue.length === 0 || state.currentIndex < 0) return;
 
-    const nextIdx = resolveTargetIndex(state, 1, true, true);
-    if (nextIdx < 0 || nextIdx === state.currentIndex) return;
+    if (state.playMode === "shuffle") {
+      const snap = shuffleDeck.exportSnapshot(
+        state.queueKeys,
+        state.currentIndex
+      );
+      // At the end of a shuffle round, let normal step() reshuffle instead of repeating the old deck
+      if (snap && snap.cursor >= snap.orderKeys.length - 1) {
+        return;
+      }
+    }
 
-    const preferred = useSettingsStore.getState().settings.preferredQuality;
-    preloader.schedule(state.queue[nextIdx], preferred);
+    const nextIdx =
+      state.playMode === "loopOne"
+        ? state.currentIndex
+        : resolveTargetIndex(state, 1, true, true);
+    if (nextIdx < 0) return;
+    if (state.playMode !== "loopOne" && nextIdx === state.currentIndex) return;
+
+    const settings = useSettingsStore.getState().settings;
+    preloader.schedule(state.queue[nextIdx], settings.preferredQuality, {
+      targetIndex: nextIdx,
+      targetKey: state.queueKeys[nextIdx] ?? null,
+      gaplessEnabled: settings.gaplessEnabled,
+      skipTrialTracks: settings.skipTrialTracks,
+    });
   };
 
   const handlePlaybackErrorFallback = (message: string) => {
@@ -430,8 +458,115 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
           activeLyricIndex,
         });
 
-        if (effectiveDur > 20 && effectiveDur - currentSec < 15) {
+        if (effectiveDur <= 18 || effectiveDur - currentSec < 15) {
           preloadNextTrackIfNeeded();
+        }
+      },
+      onTransitioned: (event) => {
+        // Never allow an in-flight Gapless transition to overwrite a newer manual playIndex()
+        if (manualLoadNonce !== null) {
+          return;
+        }
+        consecutiveErrorCount = 0;
+        pendingPlayIntent = null;
+        preloader.invalidate();
+
+        const st = get();
+        let nextQueue = st.queue;
+        let nextQueueKeys = st.queueKeys;
+        let nextIndex =
+          event.targetIndex !== null &&
+          event.targetIndex >= 0 &&
+          event.targetIndex < st.queue.length &&
+          st.queue[event.targetIndex]?.id === event.trackId
+            ? event.targetIndex
+            : st.queue.findIndex((t) => t.id === event.trackId);
+
+        if (event.playbackSnapshot) {
+          const ps = event.playbackSnapshot;
+          // Only adopt backend queue wholesale when local queue length has not diverged
+          // (protects newly appended/FM-refilled tracks from being overwritten by a late event).
+          if (
+            ps.queue.length === st.queue.length &&
+            ps.queue.length > 0 &&
+            ps.currentIndex >= 0 &&
+            ps.currentIndex < ps.queue.length &&
+            ps.queue[ps.currentIndex]?.id === event.trackId
+          ) {
+            nextQueue = ps.queue;
+            nextQueueKeys = restoreQueueKeys(ps.queue, ps.queueKeys);
+            nextIndex = ps.currentIndex;
+            shuffleDeck.restoreSnapshot(
+              ps.shuffleState,
+              nextQueue,
+              nextQueueKeys,
+              nextIndex
+            );
+          }
+        }
+
+        const nextTrack = nextIndex >= 0 ? nextQueue[nextIndex] : null;
+        if (!nextTrack) return;
+
+        const myNonce = ++requestNonce;
+        resolvedAtMs = Date.now();
+        const startSec =
+          Number.isFinite(event.snapshot.currentSec) && event.snapshot.currentSec >= 0
+            ? event.snapshot.currentSec
+            : 0;
+        historyTracker.resetForTrack(startSec);
+
+        const nextDurationSec =
+          event.snapshot.durationSec !== null &&
+          Number.isFinite(event.snapshot.durationSec) &&
+          event.snapshot.durationSec > 0
+            ? event.snapshot.durationSec
+            : nextTrack.durationMs / 1000;
+
+        set({
+          queue: nextQueue,
+          queueKeys: nextQueueKeys,
+          currentIndex: nextIndex,
+          currentTrack: nextTrack,
+          resolvedAudio: event.resolvedAudio ?? null,
+          isPlaying:
+            event.snapshot.state === "Playing" ||
+            event.snapshot.state === "Draining",
+          isLoadingTrack: false,
+          lyrics: [],
+        });
+
+        // Flush immediately so any pending debounced pre-transition snapshot cannot overwrite B
+        persistSession(true);
+
+        usePlaybackProgressStore.getState().setProgress({
+          currentTimeSec: startSec,
+          durationSec: nextDurationSec,
+          activeLyricIndex: -1,
+        });
+
+        window.setTimeout(() => {
+          void useLocalHistoryStore.getState().loadHistory();
+        }, 150);
+
+        void tauriApi
+          .neteaseLyric(nextTrack.id)
+          .then((lyrics) => {
+            if (requestNonce === myNonce) {
+              const curSec = usePlaybackProgressStore.getState().currentTimeSec;
+              const activeLyricIndex = findActiveLyricIndex(lyrics, curSec * 1000);
+              set({ lyrics });
+              usePlaybackProgressStore.getState().setProgress({ activeLyricIndex });
+            }
+          })
+          .catch(() => {});
+
+        if (
+          st.isFmMode &&
+          nextIndex >= 0 &&
+          nextQueue.length - 1 - nextIndex < FM_MIN_UPCOMING_COUNT
+        ) {
+          void refillFmQueueIfNeeded();
         }
       },
       onEnded: () => {
@@ -740,6 +875,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
       historyTracker.resetForTrack(safeStartSec);
       const fadeOutPromise = audioEngine.fadeOutAndStop();
       const myNonce = ++requestNonce;
+      manualLoadNonce = myNonce;
       pendingAutoPlay = autoPlay;
       pendingPlayIntent = null;
       const preferredQuality =
@@ -835,6 +971,10 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
           if (next >= 0 && next !== latest.currentIndex) {
             await get().playIndex(next, pendingAutoPlay, skipGuard + 1);
           }
+        }
+      } finally {
+        if (manualLoadNonce === myNonce) {
+          manualLoadNonce = null;
         }
       }
     },
@@ -948,6 +1088,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
         ? Math.max(0, Math.min(seconds, maxSec))
         : 0;
       historyTracker.syncCursor(clamped);
+      preloader.clear();
       void audioEngine.seek(clamped).catch(() => {});
       const activeLyricIndex = findActiveLyricIndex(st.lyrics, clamped * 1000);
       usePlaybackProgressStore

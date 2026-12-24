@@ -74,6 +74,7 @@ pub struct AppState {
     pub cache: CacheManager,
     pub state_store: StateStore,
     pub hibernate: HibernateController,
+    pub sleep_timer: crate::infra::audio::SleepTimerHandle,
     pub audio: NativeAudioEngine,
     pub smtc: Arc<crate::infra::smtc::SmtcController>,
     pub active_resolved_audio: Arc<Mutex<Option<ResolvedAudio>>>,
@@ -599,6 +600,7 @@ pub async fn settings_get(state: State<'_, AppState>) -> Result<AppSettings, App
 }
 
 fn sanitize_settings(mut settings: AppSettings) -> AppSettings {
+    settings.output_device_id = settings.output_device_id.filter(|id| !id.trim().is_empty());
     settings.audio_cache_limit_mb = clamp_audio_limit_mb(settings.audio_cache_limit_mb);
     settings.cover_cache_limit_mb = clamp_cover_limit_mb(settings.cover_cache_limit_mb);
     settings.eq_preset = match settings.eq_preset.as_str() {
@@ -639,6 +641,11 @@ pub async fn settings_save(
         let _ =
             tokio::task::spawn_blocking(move || rollback_store.save_settings(rollback_val)).await;
         return Err(AppError::from(err));
+    }
+
+    audio_set_gapless_enabled(state.clone(), sanitized.gapless_enabled).await?;
+    if sanitized.output_device_id != prev_settings.output_device_id {
+        audio_set_output_device(state.clone(), sanitized.output_device_id.clone()).await?;
     }
 
     let cache = state.cache.clone();

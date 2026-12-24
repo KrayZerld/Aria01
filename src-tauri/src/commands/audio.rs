@@ -2,11 +2,116 @@ use serde::{Deserialize, Serialize};
 use tauri::State;
 
 use crate::commands::AppState;
+use crate::error::AppError;
 use crate::infra::audio::types::{
-    AudioCommand, AudioErrorCode, AudioSnapshot, AudioSourceRef, EqPreset,
+    AudioCommand, AudioErrorCode, AudioSnapshot, AudioSourceRef, EqPreset, OutputDeviceInfo,
+    TransitionPlan,
 };
 use crate::infra::cache::CacheManager;
-use crate::netease::models::ResolvedAudio;
+use crate::infra::sleep_timer::{SleepTimerMode, SleepTimerSetRequest, SleepTimerSnapshot};
+use crate::netease::models::{ResolvedAudio, Track};
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrepareNextRequest {
+    pub expected_generation: u64,
+    pub expected_epoch: u64,
+    pub prepare_id: u64,
+    pub source: AudioSourceRef,
+    pub target_index: Option<usize>,
+    pub track_meta: Option<TrackMediaMeta>,
+    pub track: Option<Track>,
+}
+
+#[tauri::command]
+pub async fn audio_set_gapless_enabled(
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> Result<AudioCommandResult, AppError> {
+    Ok(to_command_result(
+        state
+            .audio
+            .execute(AudioCommand::SetGaplessEnabled(enabled))
+            .await,
+    ))
+}
+#[tauri::command]
+pub async fn audio_clear_next(state: State<'_, AppState>) -> Result<AudioCommandResult, AppError> {
+    Ok(to_command_result(
+        state.audio.execute(AudioCommand::ClearNext).await,
+    ))
+}
+#[tauri::command]
+pub async fn audio_prepare_next(
+    state: State<'_, AppState>,
+    request: PrepareNextRequest,
+) -> Result<AudioCommandResult, AppError> {
+    let PrepareNextRequest {
+        expected_generation,
+        expected_epoch,
+        prepare_id,
+        source,
+        target_index,
+        track_meta,
+        track,
+    } = request;
+    if track.as_ref().is_some_and(|t| t.id != source.track_id) {
+        return Err(AppError::invalid_input("预备曲目与音源 ID 不匹配"));
+    }
+    let key = CacheManager::audio_cache_key(source.track_id, &source.quality_key);
+    let resolved = state.cache.get_registered_stream(&key).map(|s| s.metadata);
+    let plan = TransitionPlan {
+        from_track_id: None,
+        prepare_id,
+        from_generation: expected_generation,
+        target_index,
+        track_meta: track_meta.map(|m| m.cleaned(None)),
+        track,
+        resolved,
+        candidate: None,
+    };
+    Ok(to_command_result(
+        state
+            .audio
+            .prepare(
+                AudioCommand::PrepareNext {
+                    expected_generation,
+                    expected_epoch,
+                    prepare_id,
+                    source,
+                },
+                plan,
+            )
+            .await,
+    ))
+}
+
+#[tauri::command]
+pub async fn sleep_timer_get(state: State<'_, AppState>) -> Result<SleepTimerSnapshot, AppError> {
+    Ok(state.sleep_timer.request(None).await?.1)
+}
+
+#[tauri::command]
+pub async fn sleep_timer_set(
+    state: State<'_, AppState>,
+    request: SleepTimerSetRequest,
+) -> Result<SleepTimerSnapshot, AppError> {
+    Ok(state.sleep_timer.request(Some(request)).await?.1)
+}
+
+#[tauri::command]
+pub async fn sleep_timer_cancel(
+    state: State<'_, AppState>,
+) -> Result<SleepTimerSnapshot, AppError> {
+    sleep_timer_set(
+        state,
+        SleepTimerSetRequest {
+            mode: SleepTimerMode::Off,
+            minutes: None,
+        },
+    )
+    .await
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -45,6 +150,7 @@ impl TrackMediaMeta {
 // event. Stage the arguments until that event so rejected commands change nothing.
 #[derive(Default)]
 pub struct ActiveTrack {
+    pub track: Option<Track>,
     pub meta: TrackMediaMeta,
     pub pending_load: Option<PendingLoad>,
     pub pending_seek: Option<(u64, u64)>,
@@ -130,6 +236,7 @@ impl AppState {
         let mut position = None;
         match event.state {
             Loading => {
+                track.track = None;
                 let PendingLoad {
                     meta,
                     start_ms,
@@ -400,4 +507,26 @@ pub async fn audio_get_snapshot(
     state.background.flush().await;
     let res = state.audio.execute(AudioCommand::GetSnapshot).await;
     Ok(to_command_result(res))
+}
+
+#[tauri::command]
+pub async fn audio_list_output_devices() -> Result<Vec<OutputDeviceInfo>, AppError> {
+    tauri::async_runtime::spawn_blocking(crate::infra::audio::list_output_devices)
+        .await
+        .map_err(|e| AppError::internal("枚举音频输出设备", e))?
+        .map_err(|e| AppError::internal("枚举音频输出设备", e))
+}
+
+#[tauri::command]
+pub async fn audio_set_output_device(
+    state: State<'_, AppState>,
+    device_id: Option<String>,
+) -> Result<AudioSnapshot, AppError> {
+    state
+        .audio
+        .execute(AudioCommand::SetOutputDevice(
+            device_id.filter(|id| !id.trim().is_empty()),
+        ))
+        .await
+        .map_err(|e| AppError::internal("切换音频输出设备", audio_error_message(e)))
 }

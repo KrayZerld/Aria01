@@ -208,48 +208,67 @@ pub fn run() {
             let backend = NativeAudioBackend::new(opener);
             let audio = {
                 let _guard = rt_handle.enter();
-                NativeAudioEngine::new(backend, move |event| match event {
-                    AudioEvent::Waveform(waveform) => {
-                        let _ = app_for_audio.emit("aria://audio-waveform", &waveform);
-                    }
-                    AudioEvent::Progress(progress) => {
-                        if let Some(ms) = timeline.progress(&progress, &media_progress) {
+                let app_for_timer = app_for_audio.clone();
+                NativeAudioEngine::with_timer(
+                    backend,
+                    move |event| match event {
+                        AudioEvent::Transitioned(commit) => {
                             if let Some(state) = app_for_audio.try_state::<AppState>() {
-                                state.fill_track_duration(ms);
+                                let (plan, snapshot) = *commit;
+                                timeline = Default::default();
+                                timeline.state(snapshot.state, Some(0), &state.smtc);
+                                if let Some(event) = state.background.commit(&state, plan, snapshot)
+                                {
+                                    let _ = app_for_audio.emit("aria://audio-transitioned", &event);
+                                }
                             }
                         }
-                        if hibernate_for_audio.is_hibernated() {
-                            hibernate_for_audio.update_snapshot_time(progress.current_sec);
+                        AudioEvent::Waveform(waveform) => {
+                            let _ = app_for_audio.emit("aria://audio-waveform", &waveform);
                         }
-                        let _ = app_for_audio.emit("aria://audio-progress", &progress);
-                    }
-                    AudioEvent::State(state_evt) => {
-                        hibernate_for_audio.sync_audio_state(state_evt.state);
-                        if let Some(state) = app_for_audio.try_state::<AppState>() {
-                            state.sync_media_state(&mut timeline, &state_evt);
+                        AudioEvent::Progress(progress) => {
+                            background::maybe_prepare(&app_for_audio, &progress);
+                            if let Some(ms) = timeline.progress(&progress, &media_progress) {
+                                if let Some(state) = app_for_audio.try_state::<AppState>() {
+                                    state.fill_track_duration(ms);
+                                }
+                            }
+                            if hibernate_for_audio.is_hibernated() {
+                                hibernate_for_audio.update_snapshot_time(progress.current_sec);
+                            }
+                            let _ = app_for_audio.emit("aria://audio-progress", &progress);
                         }
-                        if state_evt.state != AudioPlaybackState::Ended
-                            || !background::handle_ended(&app_for_audio, &state_evt)
-                        {
-                            let _ = app_for_audio.emit("aria://audio-state", &state_evt);
+                        AudioEvent::State(state_evt) => {
+                            hibernate_for_audio.sync_audio_state(state_evt.state);
+                            if let Some(state) = app_for_audio.try_state::<AppState>() {
+                                state.sync_media_state(&mut timeline, &state_evt);
+                            }
+                            if state_evt.state != AudioPlaybackState::Ended
+                                || !background::handle_ended(&app_for_audio, &state_evt)
+                            {
+                                let _ = app_for_audio.emit("aria://audio-state", &state_evt);
+                            }
+                            #[cfg(desktop)]
+                            {
+                                let is_playing = matches!(
+                                    state_evt.state,
+                                    AudioPlaybackState::Playing | AudioPlaybackState::Draining
+                                );
+                                let name = track_name_for_audio.lock().ok().and_then(|g| g.clone());
+                                crate::infra::tray::update_tray_tooltip(
+                                    &app_for_audio,
+                                    is_playing,
+                                    name.as_deref(),
+                                );
+                            }
+                            #[cfg(not(desktop))]
+                            let _ = &track_name_for_audio;
                         }
-                        #[cfg(desktop)]
-                        {
-                            let is_playing = matches!(
-                                state_evt.state,
-                                AudioPlaybackState::Playing | AudioPlaybackState::Draining
-                            );
-                            let name = track_name_for_audio.lock().ok().and_then(|g| g.clone());
-                            crate::infra::tray::update_tray_tooltip(
-                                &app_for_audio,
-                                is_playing,
-                                name.as_deref(),
-                            );
-                        }
-                        #[cfg(not(desktop))]
-                        let _ = &track_name_for_audio;
-                    }
-                })
+                    },
+                    move |snapshot| {
+                        let _ = app_for_timer.emit("aria://sleep-timer-changed", snapshot);
+                    },
+                )
             };
 
             let initial_playback = state_store.get_playback_snapshot();
@@ -264,6 +283,14 @@ pub fn run() {
             };
             let initial_loudness = settings.loudness_normalization;
             rt_handle.block_on(async {
+                let _ = audio
+                    .execute(AudioCommand::SetOutputDevice(
+                        settings.output_device_id.clone(),
+                    ))
+                    .await;
+                let _ = audio
+                    .execute(AudioCommand::SetGaplessEnabled(settings.gapless_enabled))
+                    .await;
                 let _ = audio.execute(AudioCommand::SetVolume(initial_volume)).await;
                 let _ = audio.execute(AudioCommand::SetMuted(initial_muted)).await;
                 let _ = audio
@@ -297,6 +324,7 @@ pub fn run() {
                 cache,
                 state_store,
                 hibernate,
+                sleep_timer: audio.sleep_timer(),
                 audio,
                 smtc,
                 active_resolved_audio: Arc::default(),
@@ -468,10 +496,18 @@ pub fn run() {
             commands::netease_artist_detail,
             commands::netease_lyric,
             commands::audio_resolve,
+            commands::audio_list_output_devices,
+            commands::audio_set_output_device,
+            commands::audio_prepare_next,
+            commands::audio_clear_next,
+            commands::audio_set_gapless_enabled,
             commands::audio_load,
             commands::audio_play,
             commands::audio_pause,
             commands::audio_stop,
+            commands::sleep_timer_get,
+            commands::sleep_timer_set,
+            commands::sleep_timer_cancel,
             commands::audio_fade_out_and_stop,
             commands::audio_seek,
             commands::audio_set_volume,

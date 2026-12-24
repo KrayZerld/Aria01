@@ -79,6 +79,7 @@ export function createQueueMutators(deps: QueueMutationDeps) {
       if (state.playMode === "shuffle") {
         deps.shuffleDeck.sync(nextQueue, nextKeys, state.currentIndex);
       }
+      deps.preloader.clear();
       deps.setState({ queue: nextQueue, queueKeys: nextKeys });
       deps.showToast(`已加入播放队列：${track.name}`);
       deps.persistSession(true);

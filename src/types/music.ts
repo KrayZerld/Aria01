@@ -204,6 +204,24 @@ export interface AudioStateEvent {
   message: string | null;
 }
 
+export interface OutputDeviceInfo {
+  id: string;
+  name: string;
+  isDefault: boolean;
+  sampleRate: number | null;
+}
+
+export interface SignalPath {
+  sourceFormat: string | null;
+  sourceSampleRate: number | null;
+  sourceChannels: number | null;
+  outputSampleRate: number | null;
+  outputChannels: number | null;
+  actualDeviceId: string | null;
+  actualDeviceName: string | null;
+  usingFallback: boolean;
+}
+
 export interface AudioSnapshot {
   requestId: number;
   generation: number;
@@ -219,8 +237,33 @@ export interface AudioSnapshot {
   muted: boolean;
   waveformEnabled: boolean;
   trackFadeEnabled: boolean;
+  gaplessEnabled: boolean;
   eqPreset: EqPreset;
   loudnessNormalization: boolean;
+  outputDeviceId: string | null;
+  signalPath: SignalPath | null;
+}
+
+export interface PrepareNextRequest {
+  expectedGeneration: number;
+  expectedEpoch: number;
+  prepareId: number;
+  source: AudioSourceRef;
+  targetIndex: number | null;
+  trackMeta: TrackMediaMeta | null;
+  track: Track | null;
+}
+
+export interface AudioTransitionEvent {
+  transitionSeq: number;
+  prepareId: number;
+  fromGeneration: number;
+  toGeneration: number;
+  trackId: number;
+  targetIndex: number | null;
+  snapshot: AudioSnapshot;
+  playbackSnapshot: PlaybackSnapshot | null;
+  resolvedAudio: ResolvedAudio | null;
 }
 
 export interface AudioWaveformEvent {
@@ -254,7 +297,9 @@ export interface AppSettings {
   minimizeToTray: boolean;
   eqPreset: EqPreset;
   trackFadeEnabled: boolean;
+  gaplessEnabled: boolean;
   loudnessNormalization: boolean;
+  outputDeviceId: string | null;
   audioCacheLimitMb: number;
   coverCacheLimitMb: number;
   uiScale: UiScale;
@@ -285,6 +330,22 @@ export interface HibernateSnapshot {
   navIndex: number;
 }
 
+export type SleepTimerMode = "off" | "countdown" | "afterCurrentTrack";
+
+export interface SleepTimerSnapshot {
+  revision: number;
+  mode: SleepTimerMode;
+  deadlineUnixMs: number | null;
+  remainingSec: number | null;
+  boundGeneration: number | null;
+  fading: boolean;
+}
+
+export interface SleepTimerSetRequest {
+  mode: SleepTimerMode;
+  minutes?: number;
+}
+
 export interface WakeupPayload {
   hibernateSnapshot: HibernateSnapshot | null;
   pendingMediaAction: string | null;
@@ -293,6 +354,8 @@ export interface WakeupPayload {
   activeResolvedAudio?: ResolvedAudio | null;
   audioSnapshot?: AudioSnapshot | null;
   playbackSnapshot?: PlaybackSnapshot | null;
+  sleepTimer?: SleepTimerSnapshot | null;
+  transitionSeq?: number;
 }
 
 export type NavRoute =

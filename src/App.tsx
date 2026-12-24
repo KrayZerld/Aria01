@@ -31,12 +31,15 @@ import {
   usePlayerStore,
 } from "@/stores/usePlayerStore";
 import { useSettingsStore } from "@/stores/useSettingsStore";
+import { useSleepTimerStore } from "@/stores/useSleepTimerStore";
 
 export default function App() {
   const current = useNavStore((s) => s.current);
   const bootstrapAuth = useAuthStore((s) => s.bootstrap);
   const loadLocalHistory = useLocalHistoryStore((s) => s.loadHistory);
   const loadSettings = useSettingsStore((s) => s.loadSettings);
+  const loadSleepTimer = useSleepTimerStore((s) => s.loadSleepTimer);
+  const bindSleepTimerListener = useSleepTimerStore((s) => s.bindListener);
   const initPlayer = usePlayerStore((s) => s.initPlayer);
   const bindMediaControlListener = usePlayerStore(
     (s) => s.bindMediaControlListener
@@ -49,12 +52,14 @@ export default function App() {
   useEffect(() => {
     let cancelled = false;
     const binding = bindMediaControlListener();
+    const sleepTimerBinding = bindSleepTimerListener();
 
     void (async () => {
       await Promise.all([
         binding.ready,
         loadSettings(),
         loadLocalHistory(),
+        loadSleepTimer(),
       ]);
       if (cancelled) return;
       await initPlayer();
@@ -68,13 +73,16 @@ export default function App() {
     return () => {
       cancelled = true;
       binding.dispose();
+      sleepTimerBinding.dispose();
     };
   }, [
     bindMediaControlListener,
+    bindSleepTimerListener,
     bootstrapAuth,
     initPlayer,
     loadLocalHistory,
     loadSettings,
+    loadSleepTimer,
   ]);
 
   // Reset main scroll position whenever navigating to a new route

@@ -11,6 +11,7 @@ use tracing::warn;
 use super::types::{
     AudioCommand, AudioPlaybackState, AudioSnapshot, AudioSourceRef, AudioStateEvent,
 };
+use super::types::{AudioProgressEvent, AudioTransitionEvent, TransitionPlan};
 use crate::error::AppError;
 use crate::infra::hibernate::{HibernateController, HibernateSnapshot, WakeupPayload};
 use crate::{
@@ -41,13 +42,18 @@ enum Job {
 enum Phase {
     Background,
     Adopting {
-        ended: Option<AudioStateEvent>,
+        ended: Option<Box<AudioStateEvent>>,
         saved: Option<HibernateSnapshot>,
     },
     Foreground,
 }
 
 struct Gate {
+    seq: u64,
+    committed_generation: u64,
+    attempt: Option<(u64, u64)>,
+    pending: Vec<AudioTransitionEvent>,
+
     phase: Phase,
     lifecycle: u64,
 }
@@ -75,6 +81,10 @@ impl Coordinator {
             gate: std::sync::Mutex::new(Gate {
                 phase: Phase::Background,
                 lifecycle: 0,
+                seq: 0,
+                committed_generation: 0,
+                attempt: None,
+                pending: Vec::new(),
             }),
         }
     }
@@ -83,11 +93,111 @@ impl Coordinator {
         self.gate.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    pub(crate) fn commit(
+        &self,
+        state: &AppState,
+        plan: TransitionPlan,
+        snapshot: AudioSnapshot,
+    ) -> Option<AudioTransitionEvent> {
+        let mut gate = self.gate();
+        let track_id = snapshot.track_id?;
+        if gate.committed_generation >= snapshot.generation
+            || plan.from_generation.checked_add(1) != Some(snapshot.generation)
+        {
+            return None;
+        }
+        let old = state.state_store.get_playback_snapshot();
+        let mut playback = plan.candidate.unwrap_or_else(|| old.clone());
+
+        if plan.target_index == Some(playback.queue.len()) {
+            if let Some(track) = plan.track.as_ref().filter(|t| t.id == track_id) {
+                playback.queue.push(track.clone());
+            }
+        }
+        let target_index = plan
+            .target_index
+            .filter(|&i| playback.queue.get(i).is_some_and(|t| t.id == track_id));
+        if let Some(index) = target_index {
+            select_candidate(&mut playback, index);
+            state.state_store.commit_transition(playback.clone());
+        }
+        let next = plan
+            .track
+            .or_else(|| target_index.map(|i| playback.queue[i].clone()));
+        let mut active = state
+            .active_track_meta
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let completed = active
+            .track
+            .take()
+            .or_else(|| old.queue.get(old.current_index as usize).cloned())
+            .filter(|track| Some(track.id) == plan.from_track_id);
+        active.meta = plan
+            .track_meta
+            .or_else(|| next.as_ref().map(media_meta))
+            .unwrap_or_default();
+        active.track = next;
+        if active.meta.duration_ms.is_none() {
+            active.meta.duration_ms = snapshot.duration_sec.map(|d| (d * 1000.) as u64);
+        }
+        *state
+            .active_track_name
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) =
+            (!active.meta.title.is_empty()).then(|| active.meta.title.clone());
+        *state
+            .active_resolved_audio
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = plan.resolved.clone();
+        state.smtc.update_metadata(active.meta.clone());
+        drop(active);
+        state.hibernate.update_snapshot_time(0.);
+        let history = state.local_history.clone();
+        let store = state.state_store.clone();
+        self.submit(async move {
+            let _ = tokio::task::spawn_blocking(move || {
+                if target_index.is_some() && store.flush_transition().is_err() {
+                    warn!("Cannot flush transitioned queue");
+                }
+                if let Some(track) = completed {
+                    if history.record(track).is_err() {
+                        warn!("Cannot record completed track");
+                    }
+                }
+            })
+            .await;
+        });
+        gate.seq += 1;
+        gate.committed_generation = snapshot.generation;
+        let event = AudioTransitionEvent {
+            transition_seq: gate.seq,
+            prepare_id: plan.prepare_id,
+            from_generation: plan.from_generation,
+            to_generation: snapshot.generation,
+            track_id,
+            target_index,
+            snapshot,
+            playback_snapshot: target_index.map(|_| playback),
+            resolved_audio: plan.resolved,
+        };
+        match &mut gate.phase {
+            Phase::Foreground => Some(event),
+            Phase::Adopting { saved, .. } => {
+                if let Some(saved) = saved {
+                    saved.current_time_sec = 0.;
+                }
+                gate.pending.push(event);
+                None
+            }
+            Phase::Background => None,
+        }
+    }
     // Serialize admission and FIFO submission. Never hold this lock across an await.
     fn route_ended(&self, event: &AudioStateEvent, enqueue: impl FnOnce(Action)) -> bool {
         match &mut self.gate().phase {
             Phase::Background => enqueue(Action::Ended(event.generation)),
-            Phase::Adopting { ended, .. } => *ended = Some(event.clone()),
+            Phase::Adopting { ended, .. } => *ended = Some(Box::new(event.clone())),
             Phase::Foreground => return false,
         }
         true
@@ -109,12 +219,23 @@ impl Coordinator {
         self.flush().await;
         loop {
             let _transport = state.transport_lock.lock().await;
-            let audio = state.audio.execute(AudioCommand::GetSnapshot).await.ok();
+            let seq = self.gate().seq;
+            // Both snapshots must describe the same controller transition.
+            let (audio, sleep_timer) = state
+                .sleep_timer
+                .request(None)
+                .await
+                .map(|(audio, timer)| (Some(audio), timer))
+                .unwrap_or_default();
             {
                 let mut gate = self.gate();
                 if lifecycle != gate.lifecycle {
                     return Err(AppError::invalid_input("主窗口已销毁"));
                 }
+                if seq != gate.seq {
+                    continue;
+                }
+                gate.pending.clear();
                 let Phase::Adopting { ended, saved } = &mut gate.phase else {
                     return Err(AppError::invalid_input("播放交接已结束"));
                 };
@@ -133,6 +254,7 @@ impl Coordinator {
                     .is_some_and(|s| s.state == AudioPlaybackState::Ended && ended.is_some())
                 {
                     let mut wakeup = state.hibernate.consume_wakeup();
+                    wakeup.transition_seq = seq;
                     *saved = wakeup.hibernate_snapshot.clone();
                     wakeup.playback_snapshot = Some(state.state_store.get_playback_snapshot());
                     wakeup.active_resolved_audio = state
@@ -140,6 +262,7 @@ impl Coordinator {
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .clone();
+                    wakeup.sleep_timer = sleep_timer;
                     wakeup.audio_snapshot = audio;
                     return Ok(wakeup);
                 }
@@ -152,7 +275,9 @@ impl Coordinator {
     }
 
     pub(crate) fn finish_adoption(&self, app: &AppHandle) {
-        if let Some(event) = self.foreground() {
+        if let Some(event) = self.foreground_with(|event| {
+            let _ = app.emit("aria://audio-transitioned", event);
+        }) {
             if let Err(err) = app.emit("aria://audio-state", &event) {
                 warn!("Cannot replay Ended to main window: {err}");
                 self.enqueue(app, Action::Ended(event.generation));
@@ -161,6 +286,12 @@ impl Coordinator {
     }
 
     fn foreground(&self) -> Option<AudioStateEvent> {
+        self.foreground_with(|_| {})
+    }
+    fn foreground_with(
+        &self,
+        mut emit: impl FnMut(&AudioTransitionEvent),
+    ) -> Option<AudioStateEvent> {
         let mut gate = self.gate();
         // A delayed ready from a destroyed WebView must not undo rollback.
         if !matches!(gate.phase, Phase::Adopting { .. }) {
@@ -168,7 +299,10 @@ impl Coordinator {
         }
         if let Phase::Adopting { ended, .. } = std::mem::replace(&mut gate.phase, Phase::Foreground)
         {
-            return ended;
+            for event in gate.pending.drain(..) {
+                emit(&event);
+            }
+            return ended.map(|event| *event);
         }
         None
     }
@@ -179,6 +313,8 @@ impl Coordinator {
 
     fn resume_background(&self, hibernate: &HibernateController, enqueue: impl FnOnce(Action)) {
         let mut gate = self.gate();
+        gate.pending.clear();
+        gate.attempt = None;
         gate.lifecycle = gate.lifecycle.wrapping_add(1);
         if let Phase::Adopting { ended, saved } =
             std::mem::replace(&mut gate.phase, Phase::Background)
@@ -403,6 +539,44 @@ fn append_fm(queue: &mut Vec<Track>, fresh: Vec<Track>) -> Vec<usize> {
     (start..queue.len()).collect()
 }
 
+pub(crate) fn maybe_prepare(app: &AppHandle, p: &AudioProgressEvent) {
+    if !p.duration_sec.is_some_and(|d| d - p.current_sec <= 12.) {
+        return;
+    }
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
+    let key = (p.generation, p.epoch);
+    {
+        let mut gate = state.background.gate();
+        if !matches!(gate.phase, Phase::Background) || gate.attempt == Some(key) {
+            return;
+        }
+        gate.attempt = Some(key);
+    }
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let Some(state) = app.try_state::<AppState>() else {
+            return;
+        };
+        let Ok((s, timer)) = state.sleep_timer.request(None).await else {
+            return;
+        };
+        if (s.generation, s.epoch) != key
+            || !s.gapless_enabled
+            || !s.desired_playing
+            || timer.fading
+            || timer.mode == super::SleepTimerMode::AfterCurrentTrack
+        {
+            let mut gate = state.background.gate();
+            if gate.attempt == Some(key) {
+                gate.attempt = None;
+            }
+            return;
+        }
+        resolve_candidate(&state, Action::Ended(s.generation), &s, true).await;
+    });
+}
 async fn execute(state: &AppState, action: Action) {
     use AudioPlaybackState::*;
     if state.is_quitting.load(Ordering::SeqCst) {
@@ -441,17 +615,51 @@ async fn execute(state: &AppState, action: Action) {
         let _ = state.audio.execute(command).await;
         return;
     }
-    advance(state, action, &s).await;
+
+    let Ok(current) = state.audio.execute(AudioCommand::ClearNext).await else {
+        return;
+    };
+    advance(state, action, &current).await;
 }
 
+fn media_meta(track: &Track) -> TrackMediaMeta {
+    TrackMediaMeta {
+        title: track.name.clone(),
+        artist: Some(
+            track
+                .artists
+                .iter()
+                .map(|a| a.name.as_str())
+                .collect::<Vec<_>>()
+                .join(" / "),
+        ),
+        album: Some(track.album.name.clone()),
+        cover_url: Some(track.cover_url.clone()),
+        duration_ms: Some(track.duration_ms),
+    }
+    .cleaned(None)
+}
 async fn advance(state: &AppState, action: Action, s: &AudioSnapshot) {
+    resolve_candidate(state, action, s, false).await;
+}
+async fn resolve_candidate(state: &AppState, action: Action, s: &AudioSnapshot, prepare: bool) {
     let Some(request_id) = s.request_id.checked_add(1) else {
         return;
     };
     let mut playback = state.state_store.get_playback_snapshot();
     let settings = state.state_store.get_settings();
     let fm = state.hibernate.is_fm_mode();
-    if matches!(action, Action::Ended(_)) {
+
+    if prepare
+        && playback
+            .queue
+            .get(playback.current_index as usize)
+            .map(|track| track.id)
+            != s.track_id
+    {
+        return;
+    }
+    if !prepare && matches!(action, Action::Ended(_)) {
         let Some(track) = playback
             .queue
             .get(playback.current_index as usize)
@@ -539,21 +747,56 @@ async fn advance(state: &AppState, action: Action, s: &AudioSnapshot) {
             trial_start_ms: m.trial_start_ms,
             trial_end_ms: m.trial_end_ms,
         };
-        let meta = TrackMediaMeta {
-            title: track.name.clone(),
-            artist: Some(
-                track
-                    .artists
-                    .iter()
-                    .map(|a| a.name.as_str())
-                    .collect::<Vec<_>>()
-                    .join(" / "),
-            ),
-            album: Some(track.album.name.clone()),
-            cover_url: Some(track.cover_url.clone()),
-            duration_ms: Some(track.duration_ms),
+
+        let meta = media_meta(track);
+        if prepare {
+            // Serialize only final admission. Manual skips may replace the
+            // queue while the resolver is waiting on network I/O.
+            let _transport = state.transport_lock.lock().await;
+            let Ok(live) = state.audio.execute(AudioCommand::GetSnapshot).await else {
+                return;
+            };
+            if (live.generation, live.epoch) != (s.generation, s.epoch)
+                || !live.gapless_enabled
+                || !live.desired_playing
+            {
+                return;
+            }
+            let gate_ok = {
+                let gate = state.background.gate();
+                matches!(gate.phase, Phase::Background)
+                    && gate.attempt == Some((s.generation, s.epoch))
+            };
+            if !gate_ok {
+                return;
+            }
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1 << 52);
+            let prepare_id = NEXT.fetch_add(1, Ordering::Relaxed);
+            let plan = TransitionPlan {
+                from_track_id: s.track_id,
+                prepare_id,
+                from_generation: s.generation,
+                target_index: Some(index),
+                track_meta: Some(meta),
+                track: Some(track.clone()),
+                resolved: Some(resolved.metadata.clone()),
+                candidate: Some(playback),
+            };
+            state.cache.register_stream(resolved);
+            let _ = state
+                .audio
+                .prepare(
+                    AudioCommand::PrepareNext {
+                        expected_generation: s.generation,
+                        expected_epoch: s.epoch,
+                        prepare_id,
+                        source,
+                    },
+                    plan,
+                )
+                .await;
+            return;
         }
-        .cleaned(None);
         // Keep the current engine instance if the atomic disk write fails.
         select_candidate(&mut playback, index);
         let store = state.state_store.clone();
@@ -707,8 +950,11 @@ mod tests {
         }
     }
 
-    struct Backend(mpsc::UnboundedSender<Pipeline>);
+    struct Backend(mpsc::UnboundedSender<Pipeline>, mpsc::UnboundedSender<u64>);
     impl AudioBackend for Backend {
+        fn prepare(&mut self, ticket: Arc<super::super::backend::Ticket>) {
+            self.1.send(ticket.id).unwrap();
+        }
         fn start(&mut self, _: AudioSourceRef, _: u64, p: Pipeline, _: &AudioSnapshot) {
             self.0.send(p).unwrap();
         }
@@ -721,6 +967,7 @@ mod tests {
         dir: PathBuf,
         state: Arc<AppState>,
         starts: mpsc::UnboundedReceiver<Pipeline>,
+        plans: mpsc::UnboundedReceiver<u64>,
     }
     impl Drop for Rig {
         fn drop(&mut self) {
@@ -751,10 +998,18 @@ mod tests {
                 })
                 .unwrap();
             let (tx, starts) = mpsc::unbounded_channel();
+            let (tickets, plans) = mpsc::unbounded_channel();
             let state = Arc::new_cyclic(|weak: &Weak<AppState>| {
                 let owner = weak.clone();
                 let mut timeline = Timeline::default();
-                let audio = NativeAudioEngine::new(Backend(tx), move |event| {
+                let audio = NativeAudioEngine::new(Backend(tx, tickets), move |event| {
+                    if let AudioEvent::Transitioned(commit) = event {
+                        let state = owner.upgrade().unwrap();
+                        let (plan, snapshot) = *commit;
+                        state.background.commit(&state, plan, snapshot);
+                        return;
+                    }
+
                     if let AudioEvent::State(e) = event {
                         let state = owner.upgrade().unwrap();
                         state.sync_media_state(&mut timeline, &e);
@@ -775,6 +1030,7 @@ mod tests {
                     cache: CacheManager::new(dir.clone(), 64, 64),
                     state_store: store,
                     hibernate: HibernateController::new(),
+                    sleep_timer: audio.sleep_timer(),
                     audio,
                     smtc: Default::default(),
                     background: Coordinator::new(),
@@ -788,7 +1044,12 @@ mod tests {
                 }
             });
             state.hibernate.mark_hibernated(true);
-            Self { dir, state, starts }
+            Self {
+                dir,
+                state,
+                starts,
+                plans,
+            }
         }
         async fn snapshot(&self) -> AudioSnapshot {
             self.state
@@ -805,6 +1066,7 @@ mod tests {
         async fn ready(&mut self) -> Pipeline {
             let p = self.starts.try_recv().unwrap();
             p.report(BackendEvent::Ready {
+                signal_path: Default::default(),
                 duration_sec: Some(60.0),
                 seekable: true,
             })
@@ -850,6 +1112,138 @@ mod tests {
         assert_eq!(snap["shuffleState"]["orderKeys"][1], "k500");
         assert_eq!(snap["shuffleState"]["cursor"], 1);
         assert_eq!(json["pendingMediaActions"], serde_json::json!([]));
+    }
+
+    #[tokio::test]
+    async fn sleep_after_track_blocks_background_and_adopting_skip() {
+        use crate::infra::sleep_timer::{SleepTimerMode, SleepTimerSetRequest};
+        for adopting in [false, true] {
+            let mut rig = Rig::new(Default::default());
+            rig.key(Action::Play).await;
+            let pipeline = rig.ready().await;
+            let state = rig.state.clone();
+            let bg = &state.background;
+            let (_, timer) = state
+                .sleep_timer
+                .request(Some(SleepTimerSetRequest {
+                    mode: SleepTimerMode::AfterCurrentTrack,
+                    minutes: None,
+                }))
+                .await
+                .unwrap();
+            if adopting {
+                let wake = bg.consume_wakeup(&state).await.unwrap();
+                assert_eq!(wake.sleep_timer, timer);
+                assert_eq!(
+                    serde_json::to_value(wake).unwrap()["sleepTimer"]["mode"],
+                    "afterCurrentTrack"
+                );
+            }
+            pipeline.report(BackendEvent::Eof).await;
+            pipeline.report(BackendEvent::Progress(60.)).await;
+            pipeline.report(BackendEvent::Drained).await;
+            assert_eq!(rig.snapshot().await.state, AudioPlaybackState::Paused);
+            bg.flush().await;
+            assert_eq!(rig.snapshot().await.track_id, Some(1));
+            if !adopting {
+                let wake = bg.consume_wakeup(&state).await.unwrap();
+                assert_eq!(wake.sleep_timer.mode, SleepTimerMode::Off);
+                assert_eq!(wake.playback_snapshot.unwrap().current_index, 0);
+            }
+            assert!(bg.foreground().is_none());
+            let replay = rig.key(Action::Play).await;
+            assert_eq!((replay.track_id, replay.current_sec), (Some(1), 0.));
+            rig.ready().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn gapless_adoption_snapshot_replay_and_rollback() {
+        for timing in 0..3 {
+            let mut rig = Rig::new(Default::default());
+            rig.key(Action::Play).await;
+            let pipeline = rig.ready().await;
+            let state = rig.state.clone();
+            let bg = &state.background;
+            let s = rig.snapshot().await;
+            bg.gate().attempt = Some((s.generation, s.epoch));
+            resolve_candidate(&state, Action::Ended(s.generation), &s, true).await;
+            let id = rig.plans.try_recv().unwrap();
+            assert_eq!(state.state_store.get_playback_snapshot().current_index, 0);
+            assert!(state.local_history.snapshot().unwrap().is_empty());
+            let transition = move || async move {
+                for _ in 0..2 {
+                    pipeline
+                        .report(BackendEvent::TrackTransitioned {
+                            prepare_id: id,
+                            info: super::super::decoder::Info {
+                                duration: Some(60.),
+                                seekable: true,
+                                source_format: "flac",
+                                source_sample_rate: Some(44100),
+                                source_channels: Some(2),
+                            },
+                            signal_path: Default::default(),
+                        })
+                        .await;
+                }
+            };
+            let wake = if timing == 0 {
+                let (go, wait) = oneshot::channel();
+                bg.submit(async move {
+                    wait.await.unwrap();
+                    transition().await;
+                });
+                let (w, ()) =
+                    tokio::join!(biased;bg.consume_wakeup(&state),async{go.send(()).unwrap()});
+                w.unwrap()
+            } else {
+                let w = bg.consume_wakeup(&state).await.unwrap();
+                transition().await;
+                w
+            };
+            let included = timing == 0;
+            assert_eq!(
+                serde_json::to_value(&wake).unwrap()["transitionSeq"],
+                u64::from(included)
+            );
+            assert_eq!(
+                wake.audio_snapshot.unwrap().track_id,
+                Some(if included { 2 } else { 1 })
+            );
+            assert_eq!(
+                wake.active_resolved_audio.unwrap().track_id,
+                if included { 2 } else { 1 }
+            );
+            assert_eq!(
+                wake.playback_snapshot.unwrap().current_index,
+                i32::from(included)
+            );
+            assert_eq!(rig.snapshot().await.generation, 2);
+            bg.flush().await;
+            assert_eq!(bg.gate().seq, 1);
+            assert_eq!(
+                state
+                    .local_history
+                    .snapshot()
+                    .unwrap()
+                    .iter()
+                    .map(|t| t.id)
+                    .collect::<Vec<_>>(),
+                [1]
+            );
+            assert_eq!(state.state_store.get_playback_snapshot().current_index, 1);
+            if timing == 2 {
+                bg.resume_background(&state.hibernate, |a| submit(&state, a));
+                assert_eq!(rig.key(Action::Next).await.track_id, Some(3));
+            } else {
+                let mut seen = Vec::new();
+                for _ in 0..2 {
+                    bg.foreground_with(|event| seen.push(event.transition_seq));
+                }
+                assert_eq!(seen, if included { vec![] } else { vec![1] });
+            }
+        }
     }
 
     #[tokio::test]

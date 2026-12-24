@@ -35,6 +35,9 @@ pub struct HibernateSnapshot {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WakeupPayload {
+    #[serde(default)]
+    pub transition_seq: u64,
+    pub sleep_timer: crate::infra::sleep_timer::SleepTimerSnapshot,
     pub playback_snapshot: Option<crate::infra::state_store::PlaybackSnapshot>,
     pub hibernate_snapshot: Option<HibernateSnapshot>,
     pub pending_media_action: Option<String>,
@@ -280,12 +283,14 @@ impl HibernateController {
         let pending_media_actions = self.take_pending_media_actions();
         let cached_profile = self.cached_profile();
         WakeupPayload {
+            transition_seq: 0,
             playback_snapshot: None,
             hibernate_snapshot,
             pending_media_action: pending_media_actions.last().cloned(),
             pending_media_actions,
             active_resolved_audio: None,
             audio_snapshot: None,
+            sleep_timer: Default::default(),
             cached_profile,
         }
     }

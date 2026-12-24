@@ -1,8 +1,16 @@
 import { create } from "zustand";
 import { audioEngine } from "@/services/audioEngine";
 import { getErrorMessage, tauriApi } from "@/services/tauriApi";
+import { invalidatePlayerPreload } from "@/stores/usePlayerStore";
 import { useToastStore } from "@/stores/useToastStore";
-import type { AppSettings, CacheStats, EqPreset, UiScale } from "@/types/music";
+import type {
+  AppSettings,
+  CacheStats,
+  EqPreset,
+  OutputDeviceInfo,
+  SignalPath,
+  UiScale,
+} from "@/types/music";
 
 const defaultSettings: AppSettings = {
   preferredQuality: "lossless",
@@ -11,7 +19,9 @@ const defaultSettings: AppSettings = {
   minimizeToTray: true,
   eqPreset: "flat",
   trackFadeEnabled: true,
+  gaplessEnabled: true,
   loudnessNormalization: false,
+  outputDeviceId: null,
   audioCacheLimitMb: 1024,
   coverCacheLimitMb: 200,
   uiScale: 1,
@@ -21,6 +31,9 @@ function syncAudioSettings(settings: AppSettings) {
   audioEngine.setEqPreset(settings.eqPreset);
   if (typeof audioEngine.setTrackFadeEnabled === "function") {
     audioEngine.setTrackFadeEnabled(settings.trackFadeEnabled);
+  }
+  if (typeof audioEngine.setGaplessEnabled === "function") {
+    audioEngine.setGaplessEnabled(settings.gaplessEnabled);
   }
   if (typeof audioEngine.setLoudnessNormalization === "function") {
     audioEngine.setLoudnessNormalization(settings.loudnessNormalization);
@@ -44,10 +57,15 @@ function normalizeUiScale(val: number | undefined): UiScale {
 interface SettingsState {
   settings: AppSettings;
   cacheStats: CacheStats | null;
+  outputDevices: OutputDeviceInfo[];
+  outputDevicesLoading: boolean;
+  signalPath: SignalPath | null;
   loading: boolean;
   loadSettings: () => Promise<void>;
   updateSettings: (patch: Partial<AppSettings>) => Promise<void>;
   refreshCacheStats: () => Promise<void>;
+  refreshOutputDevices: () => Promise<void>;
+  refreshSignalPath: () => Promise<void>;
   clearCache: (target: "all" | "covers" | "audio") => Promise<void>;
 }
 
@@ -56,10 +74,14 @@ const notify = (msg: string) => {
 };
 
 let settingsSaveSeq = 0;
+let signalPathSeq = 0;
 
 export const useSettingsStore = create<SettingsState>((set, get) => ({
   settings: defaultSettings,
   cacheStats: null,
+  outputDevices: [],
+  outputDevicesLoading: false,
+  signalPath: null,
   loading: false,
 
   loadSettings: async () => {
@@ -89,6 +111,14 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
       uiScale: normalizeUiScale(patch.uiScale ?? get().settings.uiScale),
     };
     syncAudioSettings(merged);
+    if (
+      "skipTrialTracks" in patch ||
+      "preferredQuality" in patch ||
+      "gaplessEnabled" in patch ||
+      "outputDeviceId" in patch
+    ) {
+      invalidatePlayerPreload();
+    }
     set({ settings: merged });
     try {
       const rawSaved = await tauriApi.settingsSave(merged);
@@ -103,6 +133,9 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
       syncAudioSettings(saved);
       set({ settings: saved });
       await get().refreshCacheStats();
+      if ("outputDeviceId" in patch) {
+        void get().refreshSignalPath();
+      }
     } catch (err) {
       if (settingsSaveSeq !== mySeq) return;
       notify(`保存设置失败：${getErrorMessage(err)}`);
@@ -117,6 +150,29 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
       set({ cacheStats });
     } catch (err) {
       console.warn("Failed reading cache stats:", err);
+    }
+  },
+
+  refreshOutputDevices: async () => {
+    set({ outputDevicesLoading: true });
+    try {
+      const outputDevices = await tauriApi.audioListOutputDevices();
+      set({ outputDevices });
+    } catch (err) {
+      console.warn("Failed listing audio output devices:", err);
+    } finally {
+      set({ outputDevicesLoading: false });
+    }
+  },
+
+  refreshSignalPath: async () => {
+    const mySeq = ++signalPathSeq;
+    try {
+      const res = await tauriApi.audioGetSnapshot();
+      if (signalPathSeq !== mySeq) return;
+      set({ signalPath: res.snapshot?.signalPath ?? null });
+    } catch (err) {
+      console.warn("Failed reading audio signal path:", err);
     }
   },
 

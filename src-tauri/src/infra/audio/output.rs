@@ -1,9 +1,12 @@
 use super::{
     dsp::{self, DspChain, GainRamp, Sample},
-    waveform, AudioErrorCode, AudioSnapshot, EqPreset,
+    waveform, AudioErrorCode, AudioSnapshot, EqPreset, OutputDeviceInfo, SignalPath,
 };
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use ringbuf::{traits::Consumer, HeapCons};
+use ringbuf::{
+    traits::{Consumer, Observer, Producer, Split},
+    HeapCons, HeapProd, HeapRb,
+};
 use std::sync::{
     atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering::*},
     Arc,
@@ -27,26 +30,88 @@ impl PcmBlock {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum FadePurpose {
+    Stop,
+    Retire,
+}
+
+use super::backend::Ticket;
+
+// Only move ownership in the callback. The worker reclaims both cancelled
+// consumers and the exhausted A ring after a successful swap.
+pub(super) struct Slot {
+    pub ticket: Arc<Ticket>,
+    pub pcm: HeapCons<PcmBlock>,
+}
+pub(super) struct Exchange {
+    pub incoming: HeapProd<Slot>,
+    pub retired: HeapCons<Slot>,
+}
+struct Slots {
+    incoming: HeapCons<Slot>,
+    retired: HeapProd<Slot>,
+}
+impl Slots {
+    fn switch(&mut self, active: &mut HeapCons<PcmBlock>, allowed: bool, boundary: u64) -> bool {
+        // One retirement credit per publication, reserved by the worker.
+        while !self.retired.is_full() {
+            let Some(slot) = self.incoming.first() else {
+                break;
+            };
+            if slot.ticket.pending() && !allowed {
+                break;
+            }
+            let mut slot = self.incoming.try_pop().unwrap();
+            slot.ticket.boundary.store(boundary, Relaxed);
+            let won = allowed && !slot.pcm.is_empty() && slot.ticket.commit();
+            if won {
+                std::mem::swap(active, &mut slot.pcm);
+            }
+            let result = self.retired.try_push(slot);
+            debug_assert!(result.is_ok());
+            if won {
+                return true;
+            }
+        }
+        false
+    }
+}
 pub(super) struct Controls {
+    pub next: std::sync::Mutex<Option<Arc<Ticket>>>,
     pub playing: AtomicBool,
     pub volume: AtomicU32,
     eq: AtomicU8,
     normalize: AtomicBool,
     pub fade_ms: AtomicU64,
+    pub sleep_ms: AtomicU64,
     pub retired: AtomicBool,
-    pub switch_fade: AtomicBool,
+    retiring: AtomicBool,
 }
 pub(super) const NO_FADE: u64 = u64::MAX;
 impl Controls {
     pub fn new(settings: &AudioSnapshot) -> Self {
         Self {
+            next: Default::default(),
             playing: AtomicBool::new(settings.desired_playing),
             volume: AtomicU32::new(volume(settings)),
             eq: AtomicU8::new(settings.eq_preset as u8),
             normalize: AtomicBool::new(settings.loudness_normalization),
             fade_ms: AtomicU64::new(NO_FADE),
+            sleep_ms: AtomicU64::new(NO_FADE),
             retired: AtomicBool::new(false),
-            switch_fade: AtomicBool::new(false),
+            retiring: AtomicBool::new(false),
+        }
+    }
+    pub fn fade(&self, purpose: FadePurpose, ms: u64) {
+        self.retiring.store(purpose == FadePurpose::Retire, Release);
+        self.fade_ms.store(ms.min(NO_FADE - 1), Release);
+    }
+    pub fn fade_purpose(&self) -> FadePurpose {
+        if self.retiring.load(Acquire) {
+            FadePurpose::Retire
+        } else {
+            FadePurpose::Stop
         }
     }
     fn preset(&self) -> EqPreset {
@@ -72,6 +137,8 @@ fn volume(s: &AudioSnapshot) -> u32 {
 // Each new device owns fresh counters. A late error can only touch its own instance.
 #[derive(Default)]
 pub(super) struct Stats {
+    #[cfg(test)]
+    pub next_ready: AtomicBool,
     pub eof_reported: AtomicBool,
     pub consumed: AtomicU64,
     pub faded: AtomicBool,
@@ -80,6 +147,7 @@ pub(super) struct Stats {
 }
 
 pub(super) struct Renderer {
+    slots: Option<Slots>,
     gate: waveform::Gate,
     probe: waveform::Probe,
     queue: HeapCons<PcmBlock>,
@@ -88,12 +156,23 @@ pub(super) struct Renderer {
     epoch: u64,
     rate: u32,
     ramp: GainRamp,
+    sleep_gain: GainRamp,
     dsp: DspChain,
     last: [f32; 2],
     controls: Arc<Controls>,
     stats: Arc<Stats>,
 }
 impl Renderer {
+    pub fn connect(&mut self) -> Exchange {
+        let (tx, incoming) = HeapRb::new(2).split();
+        let (retired, rx) = HeapRb::new(2).split();
+        self.slots = Some(Slots { incoming, retired });
+        Exchange {
+            incoming: tx,
+            retired: rx,
+        }
+    }
+
     pub fn new(
         queue: HeapCons<PcmBlock>,
         epoch: u64,
@@ -105,6 +184,7 @@ impl Renderer {
         let (probe, reader) = waveform::channel(rate);
         (
             Self {
+                slots: None,
                 gate,
                 probe,
                 queue,
@@ -116,6 +196,11 @@ impl Renderer {
                 block: PcmBlock::new(epoch),
                 offset: 0,
                 ramp: GainRamp::default(),
+                sleep_gain: {
+                    let mut gain = GainRamp::default();
+                    gain.set(1., 0);
+                    gain
+                },
                 last: [0.; 2],
             },
             reader,
@@ -130,6 +215,8 @@ impl Renderer {
         }
         let fade = c.fade_ms.load(Acquire);
         let stopping = fade != NO_FADE;
+        // Pause publishes playing=false before clearing the sleep envelope.
+        let sleep = c.sleep_ms.load(Acquire);
         let playing = c.playing.load(Acquire);
         let session = self.gate.session();
         let volume = f32::from_bits(c.volume.load(Relaxed));
@@ -139,11 +226,33 @@ impl Renderer {
             if playing && !stopping { 1. } else { 0. },
             ms.saturating_mul(self.rate as u64) / 1000,
         );
+        // Sleep never sets stats.faded (terminal stop/retirement only).
+        // A replacement device inherits the remaining part of the envelope.
+        if sleep != NO_FADE {
+            if self.stats.consumed.load(Relaxed) == 0 {
+                self.sleep_gain.set(sleep as f32 / super::FADE_MS as f32, 0);
+            }
+            self.sleep_gain.set(0., sleep * self.rate as u64 / 1000);
+        } else if playing {
+            self.sleep_gain.set(1., self.rate as u64 / 200);
+        }
+
+        if let Some(slots) = &mut self.slots {
+            slots.switch(&mut self.queue, false, 0);
+            #[cfg(test)]
+            self.stats.next_ready.store(
+                slots
+                    .incoming
+                    .first()
+                    .is_some_and(|slot| !slot.pcm.is_empty()),
+                Release,
+            );
+        }
         let mut consumed = 0;
         let mut stale_budget = 4;
         let mut starving = false;
         'frames: for out in data.chunks_exact_mut(channels) {
-            if self.ramp.silent() {
+            if self.ramp.silent() || self.sleep_gain.silent() {
                 break;
             }
             // Pause decays the held sample without advancing the media clock.
@@ -163,8 +272,14 @@ impl Renderer {
                     self.block = next;
                     self.offset = 0;
                 }
-                // Even a one-block clip must not drain before EOF is enqueued.
-                if self.block.last && self.offset == 0 && !self.stats.eof_reported.load(Acquire) {
+                // A connected session trusts the decoder's last-block marker.
+                // Its worker still orders Eof before Drained, even for short clips.
+                // Standalone consumers require an explicit EOF acknowledgement.
+                if self.slots.is_none()
+                    && self.block.last
+                    && self.offset == 0
+                    && !self.stats.eof_reported.load(Acquire)
+                {
                     break;
                 }
                 self.last = self.dsp.process(self.block.frames[self.offset]);
@@ -173,43 +288,101 @@ impl Renderer {
                 }
                 self.offset += 1;
                 consumed += 1;
+                if self.block.last
+                    && self.offset == self.block.len
+                    && !stopping
+                    && sleep == NO_FADE
+                    && self.slots.as_mut().is_some_and(|slots| {
+                        slots.switch(
+                            &mut self.queue,
+                            true,
+                            self.stats.consumed.load(Relaxed) + consumed,
+                        )
+                    })
+                {
+                    self.epoch = 0;
+                }
             }
-            dsp::write(out, self.last, self.ramp.next() * volume);
+            dsp::write(
+                out,
+                self.last,
+                self.ramp.next() * self.sleep_gain.next() * volume,
+            );
         }
         self.stats.consumed.fetch_add(consumed, Release);
         self.stats.starving.store(starving, Release);
-        if stopping && (self.ramp.silent() || starving) {
+        if stopping && (self.ramp.silent() || self.sleep_gain.silent() || starving) {
             self.stats.faded.store(true, Release);
         }
     }
 }
 
+pub(crate) fn list_output_devices() -> Result<Vec<OutputDeviceInfo>, cpal::Error> {
+    let host = cpal::default_host();
+    let default = host.default_output_device().and_then(|d| d.id().ok());
+    let mut devices: Vec<_> = host
+        .output_devices()?
+        .filter_map(|dev| {
+            let id = dev.id().ok()?;
+            Some(OutputDeviceInfo {
+                is_default: default.as_ref() == Some(&id),
+                id: id.to_string(),
+                name: dev.description().ok()?.name().to_owned(),
+                sample_rate: Some(dev.default_output_config().ok()?.sample_rate()),
+            })
+        })
+        .collect();
+    devices.sort_by(|a, b| {
+        b.is_default
+            .cmp(&a.is_default)
+            .then(a.name.cmp(&b.name))
+            .then(a.id.cmp(&b.id))
+    });
+    Ok(devices)
+}
+
 pub(super) struct Device(cpal::Device, cpal::SupportedStreamConfig);
 impl Device {
-    pub fn open() -> Result<Self, AudioErrorCode> {
+    pub fn open(preferred: Option<&str>) -> Result<Self, AudioErrorCode> {
         let err = AudioErrorCode::DeviceUnavailable;
-        let dev = cpal::default_host().default_output_device().ok_or(err)?;
+        let host = cpal::default_host();
+        let dev = match preferred {
+            Some(id) => host.device_by_id(&id.parse::<cpal::DeviceId>().map_err(|_| err)?),
+            // WASAPI attaches the default endpoint listener only on this path.
+            None => host.default_output_device(),
+        }
+        .ok_or(err)?;
         let config = dev.default_output_config().map_err(|_| err)?;
         if config.channels() == 0 || config.sample_rate() == 0 {
             return Err(err);
         }
         Ok(Self(dev, config))
     }
-    pub fn rate(&self) -> u32 {
-        self.1.sample_rate()
+    pub fn signal_path(&self) -> SignalPath {
+        SignalPath {
+            output_sample_rate: Some(self.1.sample_rate()),
+            output_channels: Some(self.1.channels()),
+            actual_device_id: self.0.id().ok().map(|id| id.to_string()),
+            actual_device_name: self.0.description().ok().map(|d| d.name().to_owned()),
+            ..Default::default()
+        }
     }
-    pub fn start(self, renderer: Renderer, id: u64) -> Result<cpal::Stream, AudioErrorCode> {
+    pub fn start(
+        self,
+        renderer: Renderer,
+        output_session_id: u64,
+    ) -> Result<cpal::Stream, AudioErrorCode> {
         match self.1.sample_format() {
-            cpal::SampleFormat::F32 => self.build::<f32>(renderer, id),
-            cpal::SampleFormat::I16 => self.build::<i16>(renderer, id),
-            cpal::SampleFormat::U16 => self.build::<u16>(renderer, id),
+            cpal::SampleFormat::F32 => self.build::<f32>(renderer, output_session_id),
+            cpal::SampleFormat::I16 => self.build::<i16>(renderer, output_session_id),
+            cpal::SampleFormat::U16 => self.build::<u16>(renderer, output_session_id),
             _ => Err(AudioErrorCode::DeviceUnavailable),
         }
     }
     fn build<T: Sample>(
         self,
         mut renderer: Renderer,
-        id: u64,
+        output_session_id: u64,
     ) -> Result<cpal::Stream, AudioErrorCode> {
         let stats = renderer.stats.clone();
         let channels = self.1.channels() as usize;
@@ -219,11 +392,9 @@ impl Device {
                 self.1.config(),
                 move |data: &mut [T], _| renderer.render(data, channels),
                 move |err| {
-                    if !matches!(
-                        err.kind(),
-                        cpal::ErrorKind::Xrun | cpal::ErrorKind::DeviceChanged
-                    ) {
-                        stats.lost_id.store(id, Release);
+                    // DeviceChanged requires rebuilding the default stream too.
+                    if err.kind() != cpal::ErrorKind::Xrun {
+                        stats.lost_id.store(output_session_id, Release);
                     }
                 },
                 None,

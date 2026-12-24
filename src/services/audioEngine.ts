@@ -7,8 +7,10 @@ import type {
   AudioSnapshot,
   AudioSourceRef,
   AudioStateEvent,
+  AudioTransitionEvent,
   AudioWaveformEvent,
   EqPreset,
+  Track,
   TrackMediaMeta,
 } from "@/types/music";
 
@@ -21,6 +23,7 @@ export interface AudioEngineCallbacks {
     desiredPlaying?: boolean
   ) => void;
   onStateChange: (playing: boolean) => void;
+  onTransitioned?: (event: AudioTransitionEvent) => void;
 }
 
 export interface WaveformSample {
@@ -48,9 +51,19 @@ export interface IAudioEngine {
   setMuted(muted: boolean): void;
   setEqPreset(preset: EqPreset): void;
   setTrackFadeEnabled(enabled: boolean): void;
+  setGaplessEnabled?(enabled: boolean): void;
   setLoudnessNormalization(enabled: boolean): void;
   preload(source: AudioSourceRef): void;
   clearPreload(): void;
+  prepareNext?(params: {
+    source: AudioSourceRef;
+    targetIndex?: number | null;
+    trackMeta?: TrackMediaMeta | null;
+    track?: Track | null;
+  }): void;
+  clearNext?(): void;
+  adoptTransitionSeq?(seq: number): void;
+  getPlaybackContext?(): { generation: number; epoch: number };
   getCurrentTime(): number;
   getDuration(): number;
   syncSnapshot?(): Promise<AudioSnapshot | null>;
@@ -66,8 +79,16 @@ const DEFAULT_TRACK_FADE_OUT_MS = 180;
 export class RustAudioEngine implements IAudioEngine {
   private callbacks: AudioEngineCallbacks | null = null;
   private currentGeneration = 0;
+  private confirmedGeneration = 0;
+  private currentEpoch = 0;
   private activeRequestId = 0;
   private lastEventSeq = 0;
+  private lastTransitionSeq = 0;
+  private prepareIdSeq = 0;
+  private pendingFutureEvents = new Map<
+    number,
+    { progress?: AudioProgressEvent; state?: AudioStateEvent }
+  >();
   private currentTimeSec = 0;
   private durationSec = 0;
   private playing = false;
@@ -76,6 +97,7 @@ export class RustAudioEngine implements IAudioEngine {
   private disposed = false;
   private unlistenProgress: (() => void) | null = null;
   private unlistenState: (() => void) | null = null;
+  private unlistenTransition: (() => void) | null = null;
   private unlistenWaveform: (() => void) | null = null;
   private coreListenersReady: Promise<boolean> | null = null;
   private waveformListenerReady: Promise<void> | null = null;
@@ -109,14 +131,20 @@ export class RustAudioEngine implements IAudioEngine {
       listen<AudioStateEvent>("aria://audio-state", (event) => {
         this.handleStateEvent(event.payload);
       }),
+      listen<AudioTransitionEvent>("aria://audio-transitioned", (event) => {
+        this.handleTransitionEvent(event.payload);
+      }),
     ]).then((results) => {
-      const [progressRes, stateRes] = results;
+      const [progressRes, stateRes, transitionRes] = results;
       const allOk =
-        progressRes.status === "fulfilled" && stateRes.status === "fulfilled";
+        progressRes.status === "fulfilled" &&
+        stateRes.status === "fulfilled" &&
+        transitionRes.status === "fulfilled";
 
       if (this.disposed || !allOk) {
         if (progressRes.status === "fulfilled") progressRes.value();
         if (stateRes.status === "fulfilled") stateRes.value();
+        if (transitionRes.status === "fulfilled") transitionRes.value();
         if (!allOk) {
           this.coreListenersReady = null;
         }
@@ -125,6 +153,7 @@ export class RustAudioEngine implements IAudioEngine {
 
       this.unlistenProgress = progressRes.value;
       this.unlistenState = stateRes.value;
+      this.unlistenTransition = transitionRes.value;
       return true;
     });
 
@@ -174,7 +203,8 @@ export class RustAudioEngine implements IAudioEngine {
   private acceptEvent(
     requestId: number,
     generation: number,
-    eventSeq: number
+    eventSeq: number,
+    epoch?: number
   ): boolean {
     if (this.disposed) return false;
     if (requestId < this.activeRequestId) return false;
@@ -183,7 +213,10 @@ export class RustAudioEngine implements IAudioEngine {
     }
     if (generation > this.currentGeneration) {
       this.currentGeneration = generation;
+      this.currentEpoch = epoch ?? 0;
       this.lastEventSeq = 0;
+    } else if (epoch !== undefined && epoch > this.currentEpoch) {
+      this.currentEpoch = epoch;
     }
     if (eventSeq <= this.lastEventSeq) return false;
     this.lastEventSeq = eventSeq;
@@ -226,10 +259,31 @@ export class RustAudioEngine implements IAudioEngine {
 
   /** Exposed for unit testing native event handling deterministically */
   handleProgressEvent(payload: AudioProgressEvent): void {
+    if (this.disposed) return;
+    if (payload.requestId < this.activeRequestId) return;
     if (
-      !this.acceptEvent(payload.requestId, payload.generation, payload.eventSeq)
+      this.confirmedGeneration > 0 &&
+      payload.generation > this.confirmedGeneration
+    ) {
+      const slot = this.pendingFutureEvents.get(payload.generation) ?? {};
+      if (!slot.progress || payload.eventSeq > slot.progress.eventSeq) {
+        slot.progress = payload;
+        this.pendingFutureEvents.set(payload.generation, slot);
+      }
+      return;
+    }
+    if (
+      !this.acceptEvent(
+        payload.requestId,
+        payload.generation,
+        payload.eventSeq,
+        payload.epoch
+      )
     ) {
       return;
+    }
+    if (this.confirmedGeneration === 0 && payload.generation > 0) {
+      this.confirmedGeneration = payload.generation;
     }
     this.currentTimeSec = Number.isFinite(payload.currentSec)
       ? Math.max(0, payload.currentSec)
@@ -246,10 +300,31 @@ export class RustAudioEngine implements IAudioEngine {
 
   /** Exposed for unit testing native event handling deterministically */
   handleStateEvent(payload: AudioStateEvent): void {
+    if (this.disposed) return;
+    if (payload.requestId < this.activeRequestId) return;
     if (
-      !this.acceptEvent(payload.requestId, payload.generation, payload.eventSeq)
+      this.confirmedGeneration > 0 &&
+      payload.generation > this.confirmedGeneration
+    ) {
+      const slot = this.pendingFutureEvents.get(payload.generation) ?? {};
+      if (!slot.state || payload.eventSeq > slot.state.eventSeq) {
+        slot.state = payload;
+        this.pendingFutureEvents.set(payload.generation, slot);
+      }
+      return;
+    }
+    if (
+      !this.acceptEvent(
+        payload.requestId,
+        payload.generation,
+        payload.eventSeq,
+        payload.epoch
+      )
     ) {
       return;
+    }
+    if (this.confirmedGeneration === 0 && payload.generation > 0) {
+      this.confirmedGeneration = payload.generation;
     }
 
     switch (payload.state) {
@@ -321,6 +396,68 @@ export class RustAudioEngine implements IAudioEngine {
     }
   }
 
+  private pruneFutureEvents(upToGeneration: number): void {
+    for (const gen of this.pendingFutureEvents.keys()) {
+      if (gen <= upToGeneration) {
+        this.pendingFutureEvents.delete(gen);
+      }
+    }
+  }
+
+  private replayPendingEvents(generation: number): void {
+    const buffered = this.pendingFutureEvents.get(generation);
+    this.pruneFutureEvents(generation);
+    if (!buffered) return;
+    const events: (AudioProgressEvent | AudioStateEvent)[] = [];
+    if (buffered.progress) events.push(buffered.progress);
+    if (buffered.state) events.push(buffered.state);
+    events.sort((a, b) => a.eventSeq - b.eventSeq);
+    for (const event of events) {
+      if ("state" in event) {
+        this.handleStateEvent(event);
+      } else {
+        this.handleProgressEvent(event);
+      }
+    }
+  }
+
+  /** Exposed for unit testing native Gapless transition event handling deterministically */
+  handleTransitionEvent(payload: AudioTransitionEvent): void {
+    if (this.disposed) return;
+    if (payload.transitionSeq <= this.lastTransitionSeq) return;
+    if (
+      payload.toGeneration < this.confirmedGeneration ||
+      payload.toGeneration < this.currentGeneration ||
+      payload.snapshot.requestId < this.activeRequestId
+    ) {
+      return;
+    }
+    const buffered = this.pendingFutureEvents.get(payload.toGeneration);
+    this.lastTransitionSeq = payload.transitionSeq;
+    this.confirmedGeneration = payload.toGeneration;
+    this.adoptSnapshot(payload.snapshot);
+    this.callbacks?.onTransitioned?.(payload);
+
+    // Restore buffered slot if adoptSnapshot pruned it, then replay strictly by eventSeq
+    if (buffered) {
+      this.pendingFutureEvents.set(payload.toGeneration, buffered);
+    }
+    this.replayPendingEvents(payload.toGeneration);
+  }
+
+  adoptTransitionSeq(seq: number): void {
+    if (Number.isFinite(seq) && seq > this.lastTransitionSeq) {
+      this.lastTransitionSeq = seq;
+    }
+  }
+
+  getPlaybackContext(): { generation: number; epoch: number } {
+    return {
+      generation: this.currentGeneration,
+      epoch: this.currentEpoch,
+    };
+  }
+
   /**
    * Applies command reply snapshot without advancing `lastEventSeq`, so authoritative
    * state events emitted for the same transition are never swallowed.
@@ -336,9 +473,18 @@ export class RustAudioEngine implements IAudioEngine {
       return;
     }
     this.activeRequestId = Math.max(this.activeRequestId, snapshot.requestId);
+    let confirmedNewGen: number | null = null;
     if (snapshot.generation > this.currentGeneration) {
       this.currentGeneration = snapshot.generation;
+      this.confirmedGeneration = Math.max(
+        this.confirmedGeneration,
+        snapshot.generation
+      );
+      this.currentEpoch = snapshot.epoch;
       this.lastEventSeq = 0;
+      confirmedNewGen = snapshot.generation;
+    } else if (snapshot.epoch > this.currentEpoch) {
+      this.currentEpoch = snapshot.epoch;
     }
     if (Number.isFinite(snapshot.currentSec) && snapshot.currentSec >= 0) {
       this.currentTimeSec = snapshot.currentSec;
@@ -351,6 +497,9 @@ export class RustAudioEngine implements IAudioEngine {
       this.durationSec = snapshot.durationSec;
     }
     this.trackFadeEnabled = snapshot.trackFadeEnabled;
+    if (confirmedNewGen !== null) {
+      this.replayPendingEvents(confirmedNewGen);
+    }
   }
 
   private assertCommandOk(
@@ -384,7 +533,13 @@ export class RustAudioEngine implements IAudioEngine {
     }
     this.activeRequestId = Math.max(this.activeRequestId, snap.requestId);
     this.currentGeneration = snap.generation;
+    this.confirmedGeneration = Math.max(
+      this.confirmedGeneration,
+      snap.generation
+    );
+    this.currentEpoch = snap.epoch;
     this.lastEventSeq = snap.eventSeq;
+    this.pruneFutureEvents(snap.generation);
     if (Number.isFinite(snap.currentSec) && snap.currentSec >= 0) {
       this.currentTimeSec = snap.currentSec;
     }
@@ -461,7 +616,7 @@ export class RustAudioEngine implements IAudioEngine {
         ? trackMeta
         : (trackMeta?.title ?? null);
 
-    const res = await tauriApi.audioLoad(
+    let res = await tauriApi.audioLoad(
       myRequestId,
       source,
       autoPlay,
@@ -471,6 +626,31 @@ export class RustAudioEngine implements IAudioEngine {
     );
     if (myRequestId !== this.activeRequestId) {
       return;
+    }
+    // If an in-flight Gapless transition claimed the same requestId on Rust before our manual load,
+    // rebase above the authoritative snapshot and retry once so user intent always wins.
+    if (res.errorCode === "Superseded") {
+      const latest = await tauriApi.audioGetSnapshot().catch(() => null);
+      if (myRequestId !== this.activeRequestId) {
+        return;
+      }
+      const floor = Math.max(
+        this.activeRequestId,
+        latest?.snapshot?.requestId ?? 0
+      );
+      const retryRequestId = floor + 1;
+      this.activeRequestId = retryRequestId;
+      res = await tauriApi.audioLoad(
+        retryRequestId,
+        source,
+        autoPlay,
+        startMs,
+        resolvedName,
+        resolvedMeta
+      );
+      if (retryRequestId !== this.activeRequestId) {
+        return;
+      }
     }
     this.assertCommandOk(res);
   }
@@ -613,6 +793,10 @@ export class RustAudioEngine implements IAudioEngine {
     void tauriApi.audioSetTrackFade(enabled).catch(() => {});
   }
 
+  setGaplessEnabled(enabled: boolean): void {
+    void tauriApi.audioSetGaplessEnabled(enabled).catch(() => {});
+  }
+
   setLoudnessNormalization(enabled: boolean): void {
     void tauriApi.audioSetLoudnessNormalization(enabled).catch(() => {});
   }
@@ -662,6 +846,31 @@ export class RustAudioEngine implements IAudioEngine {
     void tauriApi.audioClearPreload().catch(() => {});
   }
 
+  prepareNext(params: {
+    source: AudioSourceRef;
+    targetIndex?: number | null;
+    trackMeta?: TrackMediaMeta | null;
+    track?: Track | null;
+  }): void {
+    if (this.disposed || this.currentGeneration <= 0) return;
+    const prepareId = ++this.prepareIdSeq;
+    void tauriApi
+      .audioPrepareNext({
+        expectedGeneration: this.currentGeneration,
+        expectedEpoch: this.currentEpoch,
+        prepareId,
+        source: params.source,
+        targetIndex: params.targetIndex ?? null,
+        trackMeta: params.trackMeta ?? null,
+        track: params.track ?? null,
+      })
+      .catch(() => {});
+  }
+
+  clearNext(): void {
+    void tauriApi.audioClearNext().catch(() => {});
+  }
+
   getCurrentTime(): number {
     return this.currentTimeSec;
   }
@@ -708,6 +917,8 @@ export class RustAudioEngine implements IAudioEngine {
     this.unlistenProgress = null;
     this.unlistenState?.();
     this.unlistenState = null;
+    this.unlistenTransition?.();
+    this.unlistenTransition = null;
     this.unlistenWaveform?.();
     this.unlistenWaveform = null;
   }
