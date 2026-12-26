@@ -3,6 +3,7 @@ import type {
   AlbumDetail,
   AlbumSummary,
   AppSettings,
+  AppUpdateInfo,
   ArtistDetail,
   AudioCommandResult,
   AudioSnapshot,
@@ -272,4 +273,8 @@ export const tauriApi = {
   // Local Listening History
   localHistoryGet: () => invokeTyped<Track[]>("local_history_get"),
   localHistoryRecord: (track: Track) => invokeTyped<Track[]>("local_history_record", { track }),
+
+  // Manual GitHub Releases Update Check
+  checkAppUpdate: () => invokeTyped<AppUpdateInfo>("check_app_update"),
+  openReleaseUrl: (url: string) => invokeTyped<void>("open_release_url", { url }),
 };

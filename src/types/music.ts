@@ -290,6 +290,14 @@ export interface CacheStats {
 
 export type UiScale = 1 | 1.1 | 1.2;
 
+export interface AppUpdateInfo {
+  currentVersion: string;
+  latestVersion: string;
+  hasUpdate: boolean;
+  releaseUrl: string;
+  publishedAt: string | null;
+}
+
 export interface AppSettings {
   preferredQuality: QualityLevel;
   skipTrialTracks: boolean;

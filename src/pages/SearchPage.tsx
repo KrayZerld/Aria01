@@ -167,8 +167,9 @@ export function SearchPage({ query }: SearchPageProps) {
     <div className="space-y-7">
       {/* Header + Minimal Underline Tabs */}
       <div className="border-b border-hairline">
-        <div className="font-mono-num text-micro tracking-[0.14em] uppercase text-ink-muted">
-          SEARCH INDEX
+        <div className="flex items-center gap-2 font-mono-num text-micro tracking-[0.14em] uppercase text-ink-muted">
+          <span className="w-1.5 h-1.5 rounded-full bg-signal" />
+          <span>SEARCH INDEX</span>
         </div>
         <h1 className="mt-1.5 mb-5 text-[34px] font-semibold tracking-[-0.03em] text-ink-primary leading-tight">
           搜索 “{query}”

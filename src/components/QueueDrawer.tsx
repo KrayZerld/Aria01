@@ -1,11 +1,10 @@
 import { useCallback, useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { GripVertical, Trash2, X } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
-import { useAnimatedPresence } from "@/hooks/useAnimatedPresence";
+import { computeVirtualWindow, useAnimatedPresence } from "@/shell";
 import { useOverlayStore } from "@/stores/useOverlayStore";
 import { usePlayerStore } from "@/stores/usePlayerStore";
 import { formatDurationMs } from "@/utils/format";
-import { computeVirtualWindow } from "@/utils/virtualWindow";
 
 const QUEUE_ROW_HEIGHT = 56;
 const QUEUE_VIRTUALIZE_THRESHOLD = 80;

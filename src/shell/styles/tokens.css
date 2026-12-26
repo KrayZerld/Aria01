@@ -419,10 +419,72 @@
   animation: swissModalEnter 180ms var(--ease-swiss);
 }
 
+@keyframes swissPageEnter {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.page-enter {
+  animation: swissPageEnter 180ms var(--ease-swiss);
+}
+
+@keyframes swissSkeletonPulse {
+  0%,
+  100% {
+    opacity: 0.45;
+  }
+  50% {
+    opacity: 0.85;
+  }
+}
+
+.skeleton-block {
+  background-color: var(--swiss-surface-alt);
+  animation: swissSkeletonPulse 1.6s ease-in-out infinite;
+}
+
+@keyframes swissSignalPulse {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.45;
+    transform: scale(0.85);
+  }
+}
+
+.signal-pulse {
+  animation: swissSignalPulse 1.8s ease-in-out infinite;
+}
+
+:root[data-surface="darkroom"] ::-webkit-scrollbar {
+  width: 5px;
+  height: 5px;
+}
+
+:root[data-surface="darkroom"] ::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.1);
+}
+
+:root[data-surface="darkroom"] ::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.26);
+}
+
 @media (prefers-reduced-motion: reduce) {
   .toast-enter,
   .tooltip-enter,
-  .modal-enter {
+  .modal-enter,
+  .page-enter,
+  .skeleton-block,
+  .signal-pulse {
     animation: none !important;
   }
 }

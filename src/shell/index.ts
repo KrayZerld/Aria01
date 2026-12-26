@@ -22,6 +22,11 @@ export {
 } from "./components/CommandPalette";
 export { ModalShell, type ModalShellProps } from "./components/ModalShell";
 export { PageHeader, type PageHeaderProps } from "./components/PageHeader";
+export {
+  SwissSelect,
+  type SwissSelectOption,
+  type SwissSelectProps,
+} from "./components/SwissSelect";
 export { SwissSwitch, type SwissSwitchProps } from "./components/SwissSwitch";
 export {
   ThemeToggleButton,
@@ -87,10 +92,21 @@ export {
   type ToastKind,
 } from "./lib/useToastStore";
 export {
+  UI_SCALE_OPTIONS,
+  sanitizeUiScale,
+  type UiScale,
+} from "./lib/uiScale";
+export { useAnimatedPresence } from "./lib/useAnimatedPresence";
+export {
   useGlobalShortcuts,
   type GlobalShortcutHandlers,
 } from "./lib/useGlobalShortcuts";
 export { useNativeTrafficLights } from "./lib/useNativeTrafficLights";
+export {
+  computeVirtualWindow,
+  type VirtualWindowInput,
+  type VirtualWindowResult,
+} from "./lib/virtualWindow";
 export {
   DEFAULT_NO_DRAG_SELECTOR,
   useWindowDrag,

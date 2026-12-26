@@ -285,7 +285,7 @@ export default function App() {
         : current.page;
 
   return (
-    <div className="h-screen w-screen flex flex-col bg-canvas text-ink-primary overflow-hidden ring-1 ring-inset ring-white/[0.08]">
+    <div className="h-screen w-screen flex flex-col bg-canvas text-ink-primary overflow-hidden border border-[var(--swiss-rule)]">
       {/* Layer 1: 48px Editorial Masthead (Zero Left Sidebar) */}
       <Masthead />
 

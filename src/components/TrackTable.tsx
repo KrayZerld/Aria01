@@ -7,7 +7,7 @@ import { useNavStore } from "@/stores/useNavStore";
 import { usePlayerStore } from "@/stores/usePlayerStore";
 import type { QualityLevel, Track } from "@/types/music";
 import { formatDurationMs } from "@/utils/format";
-import { computeVirtualWindow } from "@/utils/virtualWindow";
+import { computeVirtualWindow } from "@/shell";
 
 const ROW_HEIGHT = 56;
 const VIRTUALIZE_THRESHOLD = 80;

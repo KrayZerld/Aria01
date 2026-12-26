@@ -150,8 +150,8 @@ export function PersonalFmPage() {
   if (!profile) {
     return (
       <div className="min-h-[var(--page-min-h)] flex items-center justify-center">
-        <div className="w-full max-w-[440px] p-8 rounded-cover bg-surface border border-hairline space-y-4">
-          <div className="flex items-center gap-2 font-mono-num text-micro tracking-[0.14em] uppercase text-ink-muted">
+        <div className="w-full max-w-[460px] py-8 border-t border-b border-hairline space-y-4">
+          <div className="flex items-center gap-2 font-mono-num text-[10.5px] tracking-[0.18em] uppercase text-ink-muted">
             <span className="w-1.5 h-1.5 rounded-full bg-signal" />
             <span>PERSONAL FM · CHANNEL 02</span>
           </div>
@@ -165,7 +165,7 @@ export function PersonalFmPage() {
             <button
               type="button"
               onClick={openLoginModal}
-              className="h-9 px-5 rounded-control bg-ink-primary hover:opacity-90 text-ink-inverse text-body font-semibold inline-flex items-center gap-2 transition-opacity"
+              className="h-9 px-5 rounded-control bg-ink-primary hover:opacity-90 text-ink-inverse text-body font-semibold inline-flex items-center gap-2 transition-opacity cursor-pointer"
             >
               <LogIn className="w-3.5 h-3.5" />
               <span>立即登录</span>

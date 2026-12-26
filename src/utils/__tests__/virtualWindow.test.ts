@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { computeVirtualWindow } from "@/utils/virtualWindow";
+import { computeVirtualWindow } from "@/shell";
 
 describe("computeVirtualWindow", () => {
   it("disables virtualization for lists at or below threshold", () => {

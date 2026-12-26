@@ -528,6 +528,8 @@ pub fn run() {
             commands::session_save_hibernate,
             commands::session_consume_wakeup,
             commands::app_main_ready,
+            commands::check_app_update,
+            commands::open_release_url,
         ])
         .build(tauri::generate_context!());
     let app = match app {

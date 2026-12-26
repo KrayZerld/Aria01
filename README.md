@@ -4,7 +4,7 @@
 >
 > 基于 **Tauri V2 + Rust + React 19 + TypeScript + Tailwind CSS v4** 构建，零侧边栏干扰，专注聆听体验、排版质感与本地原生性能。
 
-[![Version](https://img.shields.io/badge/version-v0.5.0-ff3b1f?style=flat-square)](https://github.com/KrayZerld/Aria01/tree/v0.5.0)
+[![Version](https://img.shields.io/badge/version-v0.5.1-ff3b1f?style=flat-square)](https://github.com/KrayZerld/Aria01/tree/v0.5.1)
 [![Tauri](https://img.shields.io/badge/Tauri-v2-24C8D8?style=flat-square)](https://v2.tauri.app/)
 [![License](https://img.shields.io/badge/license-Apache--2.0-3f3f46?style=flat-square)](./LICENSE)
 
@@ -16,7 +16,7 @@
 
 * **零侧边栏画廊布局**：顶部 48px 刊头导航（`01 DAILY` / `02 FM` / `03 LIBRARY` / `04 RECENT`）+ 100% 全宽阅读画布 + 底部 68px 精密控制栏，支持 WebView 原生无损缩放（`100%` / `110%` / `120%`）适配 4K 与高分屏。
 * **暗房沉浸播放页与双轨示波器**：封面主色微光氛围（≤10% 低透明度）、光学景深滚动歌词与纯封面双视图切换；内置 4K DPR 自适应 **Swiss Dual-Trace Oscilloscope** 实时波形带（支持自动增益控制、瞬态红光峰值辉光，暂停/静音/隐藏窗口自动停帧 0% 空闲 CPU）。
-* **定制暗房交互体系**：自研 `CustomSelect` 下拉控件替代 Windows WebView2 原生 `<select>`，配合零包裹全局 `TooltipLayer`、瑞士极简页面骨架屏（含私人 FM / 歌单 / 账号卡片骨架）与高频时间轴/浮层状态解耦。
+* **定制暗房交互体系**：采用统一壳层 `SwissSelect`（Portal + 视口自动避障 + `overlayStack` 焦点栈）替代 Windows WebView2 原生 `<select>`，配合零包裹全局 `TooltipLayer`、瑞士极简页面骨架屏（含私人 FM / 歌单 / 账号卡片骨架）与高频时间轴/浮层状态解耦。
 
 ### 2. 纯 Rust 原生音频引擎与本地 LRU 缓存
 
@@ -195,6 +195,11 @@ pnpm tauri build --no-bundle
 ---
 
 ## 版本演进
+
+* **v0.5.1**
+  * **Nordic Matte Ink 暗房设计语言对齐**：整体暗房调色板升级为暖雾哑光炭黑（`#0c0c0b` 画布 / `#121210` 工具面 / `#f0efea` 暖米白墨水）+ 朱红柔色文本选区；顶栏 `Masthead` 与主画布无框同底色融合并启用信号色激活指示线；同步升级 `SettingsPage` 为无框 12 列双栏印刷网格、统一 `PageHeader` 与无框未登录引导。
+  * **壳层组件与工具收口**：引入 Portal 化 `SwissSelect` 替换旧 `CustomSelect`，并将 `uiScale`、`useAnimatedPresence`、`virtualWindow` 与暗房动效/滚动条统一收口至 `src/shell/`。
+  * **手动版本更新校验**：新增 Rust 端 `check_app_update` / `open_release_url` 命令（严格 SemVer 比较、256 KB 响应上限与官方 GitHub Releases 白名单校验），在设置页提供一键手动检查更新与跳转下载入口。
 
 * **v0.5.0**
   * **真·Gapless 无缝播放（持久输出会话 + 双 PCM 环）**：重构原生音频引擎为持久输出会话与双 PCM 环（Ring A/B）架构，支持在同一次输出回调内零锁、零分配 0 sample 间隙跨曲接力（兼容 44.1 / 48 / 96 kHz 跨采样率衔接与单曲循环），并由 Rust 统一提交跨曲快照、SMTC/托盘与听歌历史，保障前台、休眠后台与唤醒接管一致；设置页新增「无缝衔接播放（Gapless）」默认开启开关。

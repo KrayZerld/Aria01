@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ExternalLink, Globe, KeyRound, Loader2, X } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
-import { useAnimatedPresence } from "@/hooks/useAnimatedPresence";
+import { useAnimatedPresence } from "@/shell";
 import { getErrorMessage, tauriApi } from "@/services/tauriApi";
 import { useAuthStore } from "@/stores/useAuthStore";
 

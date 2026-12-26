@@ -715,6 +715,47 @@ pub fn app_main_ready(app: AppHandle, state: State<'_, AppState>) -> Result<(), 
     Ok(())
 }
 
+#[tauri::command]
+pub async fn check_app_update(
+    app: AppHandle,
+) -> Result<crate::domain::updater::AppUpdateInfo, AppError> {
+    let current_ver = app.package_info().version.to_string();
+    crate::domain::updater::check_app_update(&current_ver).await
+}
+
+#[tauri::command]
+pub fn open_release_url(url: String) -> Result<(), AppError> {
+    let normalized = crate::domain::updater::normalize_allowed_release_url(&url)
+        .ok_or_else(|| AppError::invalid_input("仅允许打开官方 GitHub Release 页面"))?;
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        std::process::Command::new("rundll32.exe")
+            .args(["url.dll,FileProtocolHandler", &normalized])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|err| AppError::internal("打开浏览器", err))?;
+        Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(&normalized)
+            .spawn()
+            .map_err(|err| AppError::internal("打开浏览器", err))?;
+        Ok(())
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(&normalized)
+            .spawn()
+            .map_err(|err| AppError::internal("打开浏览器", err))?;
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod auth_tests {
     use super::*;

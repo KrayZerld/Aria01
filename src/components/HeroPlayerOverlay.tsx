@@ -3,7 +3,7 @@ import { ChevronDown } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 import { CoverImage } from "@/components/CoverImage";
 import { SwissOscilloscope } from "@/components/SwissOscilloscope";
-import { useAnimatedPresence } from "@/hooks/useAnimatedPresence";
+import { useAnimatedPresence } from "@/shell";
 import { useCoverColor } from "@/hooks/useCoverColor";
 import { useNavStore } from "@/stores/useNavStore";
 import { useOverlayStore } from "@/stores/useOverlayStore";

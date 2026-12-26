@@ -161,10 +161,11 @@ export function Masthead() {
         onForward: handleNavForward,
       }}
       closeTooltip={minimizeToTray ? "关闭窗口（转入系统托盘常驻）" : "关闭"}
+      accentIndicator
       className={`transition-colors duration-300 ${
         heroOpen
-          ? "!bg-darkroom !border-white/[0.06]"
-          : "!bg-surface !border-hairline"
+          ? "!bg-darkroom !border-faint"
+          : "!bg-canvas !border-hairline"
       }`}
       rightSlot={
         <>

@@ -7,6 +7,7 @@ import {
   CardGridSkeleton,
 } from "@/components/PageSkeletons";
 import { getErrorMessage, tauriApi } from "@/services/tauriApi";
+import { PageHeader } from "@/shell";
 import { useAuthStore } from "@/stores/useAuthStore";
 import { useNavStore } from "@/stores/useNavStore";
 import { usePlayerStore } from "@/stores/usePlayerStore";
@@ -94,8 +95,8 @@ export function ArchiveLibraryPage() {
   if (!profile) {
     return (
       <div className="min-h-[var(--page-min-h)] flex items-center justify-center">
-        <div className="w-full max-w-[440px] p-8 rounded-cover bg-surface border border-hairline space-y-4">
-          <div className="flex items-center gap-2 font-mono-num text-micro tracking-[0.14em] uppercase text-ink-muted">
+        <div className="w-full max-w-[460px] py-8 border-t border-b border-hairline space-y-4">
+          <div className="flex items-center gap-2 font-mono-num text-[10.5px] tracking-[0.18em] uppercase text-ink-muted">
             <span className="w-1.5 h-1.5 rounded-full bg-signal" />
             <span>ARCHIVE · LIBRARY</span>
           </div>
@@ -109,7 +110,7 @@ export function ArchiveLibraryPage() {
             <button
               type="button"
               onClick={openLoginModal}
-              className="h-9 px-5 rounded-control bg-ink-primary hover:opacity-90 text-ink-inverse text-body font-semibold inline-flex items-center gap-2 transition-opacity"
+              className="h-9 px-5 rounded-control bg-ink-primary hover:opacity-90 text-ink-inverse text-body font-semibold inline-flex items-center gap-2 transition-opacity cursor-pointer"
             >
               <LogIn className="w-3.5 h-3.5" />
               <span>立即登录</span>
@@ -194,48 +195,43 @@ export function ArchiveLibraryPage() {
   return (
     <div className="space-y-9">
       {/* Header + Clean 2-Tab Switcher (歌单 / 专辑) */}
-      <div className="flex flex-wrap items-end justify-between gap-4 pb-6 border-b border-hairline">
-        <div>
-          <div className="font-mono-num text-micro tracking-[0.14em] uppercase text-ink-muted">
-            ARCHIVE · LIBRARY
+      <PageHeader
+        eyebrow="ARCHIVE · LIBRARY"
+        title="曲库"
+        right={
+          <div className="flex items-center gap-7 text-body-md">
+            <button
+              type="button"
+              onClick={() => setTab("playlists")}
+              className={`pb-1.5 border-b-2 inline-flex items-baseline gap-1.5 transition-colors cursor-pointer ${
+                tab === "playlists"
+                  ? "border-signal text-ink-primary font-medium"
+                  : "border-transparent text-ink-secondary hover:text-ink-primary"
+              }`}
+            >
+              <span>歌单</span>
+              <span className="font-mono-num text-caption text-ink-muted">
+                {shelfPlaylists.length}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setTab("albums")}
+              className={`pb-1.5 border-b-2 inline-flex items-baseline gap-1.5 transition-colors cursor-pointer ${
+                tab === "albums"
+                  ? "border-signal text-ink-primary font-medium"
+                  : "border-transparent text-ink-secondary hover:text-ink-primary"
+              }`}
+            >
+              <span>专辑</span>
+              <span className="font-mono-num text-caption text-ink-muted">
+                {subscribedAlbums.length}
+              </span>
+            </button>
           </div>
-          <h1 className="mt-1.5 text-[42px] font-semibold tracking-[-0.035em] leading-none text-ink-primary">
-            曲库
-          </h1>
-        </div>
-
-        <div className="flex items-center gap-7 text-body-md">
-          <button
-            type="button"
-            onClick={() => setTab("playlists")}
-            className={`pb-1.5 border-b-2 inline-flex items-baseline gap-1.5 transition-colors ${
-              tab === "playlists"
-                ? "border-ink-primary text-ink-primary font-medium"
-                : "border-transparent text-ink-secondary hover:text-ink-primary"
-            }`}
-          >
-            <span>歌单</span>
-            <span className="font-mono-num text-caption text-ink-muted">
-              {shelfPlaylists.length}
-            </span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setTab("albums")}
-            className={`pb-1.5 border-b-2 inline-flex items-baseline gap-1.5 transition-colors ${
-              tab === "albums"
-                ? "border-ink-primary text-ink-primary font-medium"
-                : "border-transparent text-ink-secondary hover:text-ink-primary"
-            }`}
-          >
-            <span>专辑</span>
-            <span className="font-mono-num text-caption text-ink-muted">
-              {subscribedAlbums.length}
-            </span>
-          </button>
-        </div>
-      </div>
+        }
+      />
 
       {/* Featured Liked Archive Banner */}
       <section className="grid grid-cols-1 sm:grid-cols-12 border border-hairline bg-surface rounded-cover overflow-hidden">

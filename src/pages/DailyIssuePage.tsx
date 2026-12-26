@@ -85,8 +85,8 @@ export function DailyIssuePage() {
   if (!profile) {
     return (
       <div className="min-h-[var(--page-min-h)] flex items-center justify-center">
-        <div className="w-full max-w-[440px] p-8 rounded-cover bg-surface border border-hairline space-y-4">
-          <div className="flex items-center gap-2 font-mono-num text-micro tracking-[0.14em] uppercase text-ink-muted">
+        <div className="w-full max-w-[460px] py-8 border-t border-b border-hairline space-y-4">
+          <div className="flex items-center gap-2 font-mono-num text-[10.5px] tracking-[0.18em] uppercase text-ink-muted">
             <span className="w-1.5 h-1.5 rounded-full bg-signal" />
             <span>DAILY · {formatTodayIssueDate()}</span>
           </div>
@@ -100,7 +100,7 @@ export function DailyIssuePage() {
             <button
               type="button"
               onClick={openLoginModal}
-              className="h-9 px-5 rounded-control bg-ink-primary hover:opacity-90 text-ink-inverse text-body font-semibold inline-flex items-center gap-2 transition-opacity"
+              className="h-9 px-5 rounded-control bg-ink-primary hover:opacity-90 text-ink-inverse text-body font-semibold inline-flex items-center gap-2 transition-opacity cursor-pointer"
             >
               <LogIn className="w-3.5 h-3.5" />
               <span>立即登录</span>
@@ -108,7 +108,7 @@ export function DailyIssuePage() {
             <button
               type="button"
               onClick={() => navigate({ page: "search", query: "坂本龙一" })}
-              className="h-9 px-4 rounded-control border border-hairline hover:border-strong text-body text-ink-secondary hover:text-ink-primary transition-colors"
+              className="h-9 px-4 rounded-control border border-hairline hover:border-strong text-body text-ink-secondary hover:text-ink-primary transition-colors cursor-pointer"
             >
               先去搜歌
             </button>

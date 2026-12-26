@@ -2,28 +2,28 @@
 
 /* ============================================================
    Aria01 Darkroom × Tailwind v4 Semantic Bridge
-   Maps Aria01 domain utility classes onto the unified --swiss-* chassis.
+   Nordic Matte Ink palette aligned with Tide07 + Swiss Vermilion signal.
    ============================================================ */
 @theme {
-  /* Darkroom Color Tokens */
-  --color-canvas: #09090b;
-  --color-darkroom: #070709;
-  --color-surface: #111113;
-  --color-elevated: #17171a;
-  --color-subtle: #1f1f23;
+  /* Nordic Matte Ink Darkroom Color Tokens */
+  --color-canvas: #0c0c0b;
+  --color-darkroom: #090908;
+  --color-surface: #121210;
+  --color-elevated: #181816;
+  --color-subtle: #1d1d1a;
 
-  --color-ink-primary: #f5f5f7;
-  --color-ink-secondary: #b2b2bc;
-  --color-ink-muted: #82828e;
-  --color-ink-inverse: #09090b;
+  --color-ink-primary: #f0efea;
+  --color-ink-secondary: #a8a69e;
+  --color-ink-muted: #807e76;
+  --color-ink-inverse: #0c0c0b;
 
   --color-signal: #ff3b1f;
   --color-signal-soft: rgba(255, 59, 31, 0.14);
   --color-danger: #ef4444;
 
-  --color-hairline: rgba(255, 255, 255, 0.095);
-  --color-strong: rgba(255, 255, 255, 0.2);
-  --color-faint: rgba(255, 255, 255, 0.055);
+  --color-hairline: rgba(240, 239, 234, 0.095);
+  --color-strong: rgba(240, 239, 234, 0.24);
+  --color-faint: rgba(240, 239, 234, 0.055);
 
   /* Precision Micro-Radii */
   --radius-control: 3px;
@@ -50,30 +50,45 @@
 }
 
 :root[data-theme="dark"][data-surface="darkroom"] {
+  /* Swedish Editorial Darkroom Palette (Nordic Matte Ink) */
+  --swiss-bg: #0c0c0b;
+  --swiss-darkroom: #090908;
+  --swiss-surface: #121210;
+  --swiss-surface-alt: #181816;
+  --swiss-hover: #1d1d1a;
+  --swiss-active: #252521;
+  --swiss-ink: #f0efea;
+  --swiss-ink-secondary: #a8a69e;
+  --swiss-ink-muted: #807e76;
+  --swiss-rule: rgba(240, 239, 234, 0.095);
+  --swiss-rule-strong: rgba(240, 239, 234, 0.24);
+  --swiss-float-bg: rgba(14, 14, 13, 0.94);
+  --swiss-float-border: rgba(240, 239, 234, 0.14);
+
   /* Legacy Aria01 CSS variable aliases for inline styles & SVG/Canvas consumers */
   --bg-canvas: var(--swiss-bg);
-  --bg-canvas-rgb: 9 9 11;
-  --bg-darkroom: #070709;
-  --bg-darkroom-rgb: 7 7 9;
+  --bg-canvas-rgb: 12 12 11;
+  --bg-darkroom: var(--swiss-darkroom);
+  --bg-darkroom-rgb: 9 9 8;
   --bg-surface: var(--swiss-surface);
-  --bg-surface-rgb: 17 17 19;
+  --bg-surface-rgb: 18 18 16;
   --bg-elevated: var(--swiss-surface-alt);
-  --bg-elevated-rgb: 23 23 26;
+  --bg-elevated-rgb: 24 24 22;
   --bg-subtle: var(--swiss-hover);
-  --bg-subtle-rgb: 31 31 35;
+  --bg-subtle-rgb: 29 29 26;
 
   --border-hairline: var(--swiss-rule);
-  --border-strong: rgba(255, 255, 255, 0.2);
-  --border-faint: rgba(255, 255, 255, 0.055);
+  --border-strong: var(--swiss-rule-strong);
+  --border-faint: rgba(240, 239, 234, 0.055);
 
   --ink-primary: var(--swiss-ink);
-  --ink-primary-rgb: 245 245 247;
+  --ink-primary-rgb: 240 239 234;
   --ink-secondary: var(--swiss-ink-secondary);
-  --ink-secondary-rgb: 178 178 188;
+  --ink-secondary-rgb: 168 166 158;
   --ink-muted: var(--swiss-ink-muted);
-  --ink-muted-rgb: 130 130 142;
-  --ink-inverse: #09090b;
-  --ink-inverse-rgb: 9 9 11;
+  --ink-muted-rgb: 128 126 118;
+  --ink-inverse: #0c0c0b;
+  --ink-inverse-rgb: 12 12 11;
 
   --signal: var(--brand-signal);
   --signal-rgb: 255 59 31;
@@ -88,6 +103,11 @@
   --page-min-h: calc(100vh - var(--masthead-h) - var(--console-h) - 80px);
 }
 
+::selection {
+  background-color: rgba(255, 59, 31, 0.22);
+  color: var(--swiss-ink);
+}
+
 .font-mono-num {
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
@@ -96,7 +116,7 @@
 /* Gallery sleeve hairline inner frame */
 .cover-frame {
   box-shadow:
-    inset 0 0 0 1px rgba(255, 255, 255, 0.14),
+    inset 0 0 0 1px rgba(240, 239, 234, 0.14),
     0 0 0 1px rgba(0, 0, 0, 0.35);
 }
 
@@ -126,19 +146,13 @@
   );
 }
 
-/* Architectural hairline scrollbars (darkroom override over tokens.css default) */
-::-webkit-scrollbar {
-  width: 5px;
-  height: 5px;
-}
-
-::-webkit-scrollbar-thumb {
-  background: rgba(255, 255, 255, 0.11);
+:root[data-surface="darkroom"] ::-webkit-scrollbar-thumb {
+  background: rgba(240, 239, 234, 0.12);
   border-radius: 0;
 }
 
-::-webkit-scrollbar-thumb:hover {
-  background: rgba(255, 255, 255, 0.26);
+:root[data-surface="darkroom"] ::-webkit-scrollbar-thumb:hover {
+  background: rgba(240, 239, 234, 0.28);
 }
 
 /* Custom precision range input for volume slider (with live fill track) */
@@ -154,7 +168,7 @@ input[type="range"].aria-slider::-webkit-slider-runnable-track {
   background: linear-gradient(
     to right,
     var(--slider-fill, var(--swiss-ink)) var(--slider-pct, 0%),
-    rgba(255, 255, 255, 0.16) var(--slider-pct, 0%)
+    rgba(240, 239, 234, 0.16) var(--slider-pct, 0%)
   );
 }
 
@@ -174,22 +188,6 @@ input[type="range"].aria-slider:hover::-webkit-slider-thumb {
   background: var(--brand-signal);
 }
 
-@keyframes signalPulse {
-  0%,
-  100% {
-    opacity: 1;
-    transform: scale(1);
-  }
-  50% {
-    opacity: 0.42;
-    transform: scale(0.84);
-  }
-}
-
-.signal-pulse {
-  animation: signalPulse 1.8s ease-in-out infinite;
-}
-
 @keyframes ariaCoverSwap {
   from {
     opacity: 0;
@@ -203,36 +201,6 @@ input[type="range"].aria-slider:hover::-webkit-slider-thumb {
 
 .hero-cover-enter {
   animation: ariaCoverSwap 260ms var(--ease-swiss);
-}
-
-@keyframes ariaPageEnter {
-  from {
-    opacity: 0;
-    transform: translateY(6px);
-  }
-  to {
-    opacity: 1;
-    transform: translateY(0);
-  }
-}
-
-.page-enter {
-  animation: ariaPageEnter 190ms var(--ease-swiss);
-}
-
-@keyframes ariaSkeletonPulse {
-  0%,
-  100% {
-    opacity: 0.45;
-  }
-  50% {
-    opacity: 0.85;
-  }
-}
-
-.skeleton-block {
-  background-color: var(--swiss-surface-alt);
-  animation: ariaSkeletonPulse 1.6s ease-in-out infinite;
 }
 
 @keyframes ariaPopoverUpEnter {
@@ -252,9 +220,6 @@ input[type="range"].aria-slider:hover::-webkit-slider-thumb {
 
 @media (prefers-reduced-motion: reduce) {
   .hero-cover-enter,
-  .page-enter,
-  .skeleton-block,
-  .signal-pulse,
   .popover-up-enter {
     animation: none !important;
   }

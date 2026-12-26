@@ -5,6 +5,7 @@ import { invalidatePlayerPreload } from "@/stores/usePlayerStore";
 import { useToastStore } from "@/stores/useToastStore";
 import type {
   AppSettings,
+  AppUpdateInfo,
   CacheStats,
   EqPreset,
   OutputDeviceInfo,
@@ -61,12 +62,17 @@ interface SettingsState {
   outputDevicesLoading: boolean;
   signalPath: SignalPath | null;
   loading: boolean;
+  updateInfo: AppUpdateInfo | null;
+  checkingUpdate: boolean;
+  updateCheckError: string | null;
   loadSettings: () => Promise<void>;
   updateSettings: (patch: Partial<AppSettings>) => Promise<void>;
   refreshCacheStats: () => Promise<void>;
   refreshOutputDevices: () => Promise<void>;
   refreshSignalPath: () => Promise<void>;
   clearCache: (target: "all" | "covers" | "audio") => Promise<void>;
+  checkAppUpdate: () => Promise<void>;
+  openReleaseUrl: (url: string) => Promise<void>;
 }
 
 const notify = (msg: string) => {
@@ -83,6 +89,9 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
   outputDevicesLoading: false,
   signalPath: null,
   loading: false,
+  updateInfo: null,
+  checkingUpdate: false,
+  updateCheckError: null,
 
   loadSettings: async () => {
     const seqAtStart = settingsSaveSeq;
@@ -184,6 +193,32 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
     } catch (err) {
       set({ loading: false });
       notify(`清理缓存失败：${getErrorMessage(err)}`);
+    }
+  },
+
+  checkAppUpdate: async () => {
+    if (get().checkingUpdate) return;
+    set({ checkingUpdate: true, updateCheckError: null });
+    try {
+      const info = await tauriApi.checkAppUpdate();
+      set({ updateInfo: info, checkingUpdate: false });
+      if (info.hasUpdate) {
+        notify(`发现新版本 v${info.latestVersion}`);
+      } else {
+        notify(`当前 v${info.currentVersion} 已是最新版本`);
+      }
+    } catch (err) {
+      const msg = getErrorMessage(err);
+      set({ checkingUpdate: false, updateCheckError: msg });
+      notify(msg);
+    }
+  },
+
+  openReleaseUrl: async (url) => {
+    try {
+      await tauriApi.openReleaseUrl(url);
+    } catch (err) {
+      notify(`打开下载页面失败：${getErrorMessage(err)}`);
     }
   },
 }));
