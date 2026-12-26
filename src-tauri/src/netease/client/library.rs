@@ -108,7 +108,12 @@ impl NeteaseClient {
         Ok(all_playlists)
     }
 
-    pub async fn get_playlist_detail(&self, id: u64) -> Result<PlaylistDetail, NeteaseError> {
+    pub async fn get_playlist_detail(
+        &self,
+        id: u64,
+        current_uid: Option<u64>,
+        liked_playlist_id: Option<u64>,
+    ) -> Result<PlaylistDetail, NeteaseError> {
         let data = self
             .post_weapi(
                 "/weapi/v6/playlist/detail",
@@ -122,6 +127,25 @@ impl NeteaseClient {
             .get("playlist")
             .ok_or_else(|| NeteaseError::Parse("missing playlist object".into()))?;
 
+        let resolved_id = playlist.get("id").and_then(|v| v.as_u64()).unwrap_or(id);
+        let creator_id = [playlist.pointer("/creator/userId"), playlist.get("userId")]
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
+            .find(|id| *id != 0)
+            .unwrap_or(0);
+        let special_type = playlist
+            .get("specialType")
+            .and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok()))
+            .unwrap_or(0);
+        let reverse = should_reverse_playlist_tracks(
+            resolved_id,
+            special_type,
+            creator_id,
+            current_uid,
+            liked_playlist_id,
+        );
+
         let mut priv_map: HashMap<u64, &Value> = HashMap::new();
         if let Some(privs) = data.get("privileges").and_then(|v| v.as_array()) {
             for p in privs {
@@ -131,7 +155,7 @@ impl NeteaseClient {
             }
         }
 
-        let initial_tracks: Vec<Track> = playlist
+        let mut initial_tracks: Vec<Track> = playlist
             .get("tracks")
             .and_then(|v| v.as_array())
             .map(|arr| {
@@ -157,37 +181,37 @@ impl NeteaseClient {
         // Fetch full track details if Netease truncated `tracks` (up to 2000 tracks with bounded concurrency)
         let mut partial = false;
         let tracks = if track_ids.len() > initial_tracks.len() && !track_ids.is_empty() {
-            let truncated_by_cap = track_ids.len() > 2000;
-            let capped: Vec<u64> = track_ids.into_iter().take(2000).collect();
+            let (capped, truncated_by_cap) = select_playlist_track_ids(&track_ids, reverse, 2000);
             match self.get_song_details(&capped).await {
                 Ok(full) if !full.is_empty() => {
-                    if truncated_by_cap {
-                        partial = true;
-                    }
+                    partial = truncated_by_cap || full.len() != capped.len();
                     full
                 }
                 Ok(_) => {
                     partial = true;
+                    if reverse {
+                        initial_tracks.reverse();
+                    }
                     initial_tracks
                 }
                 Err(err) => {
                     tracing::warn!("Failed fetching full playlist track details for {id}: {err}");
                     partial = true;
+                    if reverse {
+                        initial_tracks.reverse();
+                    }
                     initial_tracks
                 }
             }
         } else {
+            if reverse {
+                initial_tracks.reverse();
+            }
             initial_tracks
         };
 
-        let creator_id = [playlist.pointer("/creator/userId"), playlist.get("userId")]
-            .into_iter()
-            .flatten()
-            .filter_map(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
-            .find(|id| *id != 0)
-            .unwrap_or(0);
         Ok(PlaylistDetail {
-            id: playlist.get("id").and_then(|v| v.as_u64()).unwrap_or(id),
+            id: resolved_id,
             name: playlist
                 .get("name")
                 .and_then(|v| v.as_str())
@@ -321,5 +345,105 @@ impl NeteaseClient {
         }
 
         Ok(all_albums)
+    }
+}
+
+/// Only reverse track order for playlists created by the signed-in user,
+/// excluding the default "Liked Music" playlist (`specialType == 5` or cached liked playlist ID).
+fn should_reverse_playlist_tracks(
+    playlist_id: u64,
+    special_type: i64,
+    creator_id: u64,
+    current_uid: Option<u64>,
+    liked_playlist_id: Option<u64>,
+) -> bool {
+    let Some(uid) = current_uid.filter(|&uid| uid > 0) else {
+        return false;
+    };
+    if liked_playlist_id.is_some_and(|pid| pid == playlist_id) {
+        return false;
+    }
+    special_type != 5 && creator_id == uid
+}
+
+fn select_playlist_track_ids(track_ids: &[u64], reverse: bool, cap: usize) -> (Vec<u64>, bool) {
+    let truncated_by_cap = track_ids.len() > cap;
+    let selected = if reverse {
+        track_ids.iter().rev().take(cap).copied().collect()
+    } else {
+        track_ids.iter().take(cap).copied().collect()
+    };
+    (selected, truncated_by_cap)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{select_playlist_track_ids, should_reverse_playlist_tracks};
+
+    #[test]
+    fn reverses_user_created_non_liked_playlists_only() {
+        // User's own custom playlist -> reverse
+        assert!(should_reverse_playlist_tracks(
+            9001,
+            0,
+            1001,
+            Some(1001),
+            Some(8888)
+        ));
+        // User's "Liked Music" playlist via specialType == 5 -> keep original order
+        assert!(!should_reverse_playlist_tracks(
+            8888,
+            5,
+            1001,
+            Some(1001),
+            None
+        ));
+        // User's "Liked Music" playlist via cached liked_playlist_id fallback -> keep original order
+        assert!(!should_reverse_playlist_tracks(
+            8888,
+            0,
+            1001,
+            Some(1001),
+            Some(8888)
+        ));
+        // Subscribed playlist created by someone else -> keep original order
+        assert!(!should_reverse_playlist_tracks(
+            9002,
+            0,
+            2002,
+            Some(1001),
+            Some(8888)
+        ));
+        // Unauthenticated or invalid uid -> keep original order
+        assert!(!should_reverse_playlist_tracks(9001, 0, 1001, None, None));
+        assert!(!should_reverse_playlist_tracks(9001, 0, 0, Some(0), None));
+    }
+
+    #[test]
+    fn selects_reversed_track_ids_before_cap_truncation() {
+        let ids_2000: Vec<u64> = (1..=2000).collect();
+        let (sel_2000, trunc_2000) = select_playlist_track_ids(&ids_2000, true, 2000);
+        assert!(!trunc_2000);
+        assert_eq!(sel_2000.len(), 2000);
+        assert_eq!(sel_2000.first(), Some(&2000));
+        assert_eq!(sel_2000.last(), Some(&1));
+
+        let ids_2001: Vec<u64> = (1..=2001).collect();
+        let (sel_2001, trunc_2001) = select_playlist_track_ids(&ids_2001, true, 2000);
+        assert!(trunc_2001);
+        assert_eq!(sel_2001.len(), 2000);
+        assert_eq!(sel_2001.first(), Some(&2001));
+        assert_eq!(sel_2001.last(), Some(&2));
+
+        let ids_2500: Vec<u64> = (1..=2500).collect();
+        let (sel_2500_rev, trunc_2500_rev) = select_playlist_track_ids(&ids_2500, true, 2000);
+        assert!(trunc_2500_rev);
+        assert_eq!(sel_2500_rev.first(), Some(&2500));
+        assert_eq!(sel_2500_rev.last(), Some(&501));
+
+        let (sel_2500_fwd, trunc_2500_fwd) = select_playlist_track_ids(&ids_2500, false, 2000);
+        assert!(trunc_2500_fwd);
+        assert_eq!(sel_2500_fwd.first(), Some(&1));
+        assert_eq!(sel_2500_fwd.last(), Some(&2000));
     }
 }

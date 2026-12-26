@@ -108,6 +108,7 @@ pub struct CacheManager {
     in_flight_audio: Arc<Mutex<HashMap<String, Arc<InFlightAudio>>>>,
     in_flight_audio_seq: Arc<AtomicU64>,
     in_flight_covers: Arc<Mutex<HashMap<String, Arc<Notify>>>>,
+    cover_generation: Arc<AtomicU64>,
     cover_write_semaphore: Arc<Semaphore>,
 }
 
@@ -137,8 +138,13 @@ impl CacheManager {
             in_flight_audio: Arc::new(Mutex::new(HashMap::new())),
             in_flight_audio_seq: Arc::new(AtomicU64::new(1)),
             in_flight_covers: Arc::new(Mutex::new(HashMap::new())),
+            cover_generation: Arc::new(AtomicU64::new(1)),
             cover_write_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_COVER_WRITES)),
         }
+    }
+
+    pub fn cover_generation(&self) -> u64 {
+        self.cover_generation.load(Ordering::SeqCst)
     }
 
     fn mark_dirty_hint(&self) {
@@ -286,13 +292,36 @@ impl CacheManager {
         }
     }
 
-    /// Stage concurrently, then serialize publication, indexing and eviction.
+    /// Stage concurrently, then serialize publication, indexing and eviction (test helper).
+    #[cfg(test)]
     pub fn put_cover(
         &self,
         url: &str,
         bytes: &[u8],
         content_type: &str,
     ) -> Result<PathBuf, String> {
+        self.put_cover_inner(url, bytes, content_type, None)?
+            .ok_or_else(|| "unexpected skipped cover write".to_string())
+    }
+
+    /// Stage concurrently, then publish only if `cover_generation` has not advanced due to `clear()`.
+    pub fn put_cover_if_generation(
+        &self,
+        url: &str,
+        bytes: &[u8],
+        content_type: &str,
+        expected_gen: u64,
+    ) -> Result<Option<PathBuf>, String> {
+        self.put_cover_inner(url, bytes, content_type, Some(expected_gen))
+    }
+
+    fn put_cover_inner(
+        &self,
+        url: &str,
+        bytes: &[u8],
+        content_type: &str,
+        expected_gen: Option<u64>,
+    ) -> Result<Option<PathBuf>, String> {
         let filename = format!("{}.bin", sha256_hex(url));
         let seq_id = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp_path = self.covers_dir.join(format!(
@@ -308,6 +337,12 @@ impl CacheManager {
             return Err(err.to_string());
         }
         let _files = self.cover_files.lock().unwrap_or_else(|e| e.into_inner());
+        if expected_gen
+            .is_some_and(|expected| self.cover_generation.load(Ordering::SeqCst) != expected)
+        {
+            let _ = fs::remove_file(&tmp_path);
+            return Ok(None);
+        }
         if let Err(err) = fs::rename(&tmp_path, &final_path) {
             let _ = fs::remove_file(&tmp_path);
             return Err(err.to_string());
@@ -329,7 +364,7 @@ impl CacheManager {
             }
             self.mark_dirty_hint();
         }
-        Ok(final_path)
+        Ok(Some(final_path))
     }
 
     pub fn get_audio(&self, key: &str) -> Option<(PathBuf, String)> {
@@ -619,6 +654,7 @@ impl CacheManager {
         let empty = HashSet::new();
         if matches!(target, CacheClearTarget::Covers | CacheClearTarget::All) {
             let _files = self.cover_files.lock().unwrap_or_else(|e| e.into_inner());
+            self.cover_generation.fetch_add(1, Ordering::SeqCst);
             self.clear_namespace(&self.covers, &self.covers_dir, &empty);
         }
         if matches!(target, CacheClearTarget::Audio | CacheClearTarget::All) {
@@ -1017,6 +1053,30 @@ mod tests {
 
         manager.flush_dirty_indexes();
         assert!(!manager.has_dirty_indexes());
+
+        let _ = fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn stale_cover_generation_skips_publish_after_clear() {
+        let temp_root = unique_test_dir("cover_gen");
+        let manager = CacheManager::new(temp_root.clone(), 64, 128);
+        let stale_gen = manager.cover_generation();
+        manager.clear(CacheClearTarget::Covers);
+
+        let published = manager
+            .put_cover_if_generation("k-stale", b"cover-bytes", "image/jpeg", stale_gen)
+            .unwrap();
+        assert!(published.is_none());
+        assert!(manager.get_cover("k-stale").is_none());
+        assert_eq!(manager.stats().cover_count, 0);
+
+        let fresh_gen = manager.cover_generation();
+        let published_fresh = manager
+            .put_cover_if_generation("k-fresh", b"cover-bytes", "image/jpeg", fresh_gen)
+            .unwrap();
+        assert!(published_fresh.is_some());
+        assert_eq!(manager.stats().cover_count, 1);
 
         let _ = fs::remove_dir_all(&temp_root);
     }

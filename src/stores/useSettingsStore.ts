@@ -81,6 +81,7 @@ const notify = (msg: string) => {
 
 let settingsSaveSeq = 0;
 let signalPathSeq = 0;
+let outputDevicesSeq = 0;
 
 export const useSettingsStore = create<SettingsState>((set, get) => ({
   settings: defaultSettings,
@@ -163,14 +164,21 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
   },
 
   refreshOutputDevices: async () => {
+    const mySeq = ++outputDevicesSeq;
     set({ outputDevicesLoading: true });
     try {
       const outputDevices = await tauriApi.audioListOutputDevices();
-      set({ outputDevices });
+      if (outputDevicesSeq === mySeq) {
+        set({ outputDevices });
+      }
     } catch (err) {
-      console.warn("Failed listing audio output devices:", err);
+      if (outputDevicesSeq === mySeq) {
+        console.warn("Failed listing audio output devices:", err);
+      }
     } finally {
-      set({ outputDevicesLoading: false });
+      if (outputDevicesSeq === mySeq) {
+        set({ outputDevicesLoading: false });
+      }
     }
   },
 

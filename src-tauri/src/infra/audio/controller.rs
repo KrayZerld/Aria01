@@ -205,7 +205,11 @@ impl<B: AudioBackend, S: FnMut(AudioEvent)> AudioController<B, S> {
         }
         if !ticket.pending() {
             if ticket.committed() {
-                self.report(ticket.event());
+                if let Some(ev) = ticket.event() {
+                    self.report(ev);
+                } else {
+                    self.prepared = None;
+                }
             } else {
                 self.prepared = None;
             }
@@ -618,7 +622,9 @@ impl<B: AudioBackend, S: FnMut(AudioEvent)> AudioController<B, S> {
                 let Some(active) = &mut self.active else {
                     return;
                 };
-                let (ticket, plan) = self.prepared.take().unwrap();
+                let Some((ticket, plan)) = self.prepared.take() else {
+                    return;
+                };
                 active.source = ticket.source.clone();
                 active.eof_received = false;
                 active.sleep_paused = false;

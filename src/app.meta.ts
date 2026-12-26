@@ -26,10 +26,10 @@ export const APP_META: AppMeta = {
   brandWord: "ARIA",
   code: "01",
   subtitle: "Minimalist Desktop Music Player",
-  license: "APACHE-2.0",
+  license: "GPL-3.0",
   authors: "KrayZerld & Geminyan & Whispyrm",
   homepage: "https://krayzerld.github.io/",
   email: "Kray7erld@gmail.com",
   surfacePreset: "darkroom",
-  version: typeof __APP_VERSION__ !== "undefined" ? __APP_VERSION__ : "0.5.1",
+  version: typeof __APP_VERSION__ !== "undefined" ? __APP_VERSION__ : "0.5.2",
 };

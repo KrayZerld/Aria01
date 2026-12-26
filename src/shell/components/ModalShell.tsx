@@ -16,6 +16,7 @@ const FOCUSABLE_SELECTOR =
 function getFocusableElements(container: HTMLElement): HTMLElement[] {
   const candidates = container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR);
   return Array.from(candidates).filter((el) => {
+    if (el.tabIndex < 0) return false;
     if (el.hasAttribute("hidden") || el.closest("[hidden]")) return false;
     if (typeof window !== "undefined" && typeof window.getComputedStyle === "function") {
       const style = window.getComputedStyle(el);

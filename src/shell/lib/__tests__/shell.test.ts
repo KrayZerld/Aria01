@@ -5,6 +5,11 @@ import {
   type CommandPaletteItem,
 } from "../../components/CommandPalette";
 import {
+  findNextEnabledRadioIndex,
+  resolveRadioTabbableIndex,
+} from "../../components/SwissRadioGroup";
+import { toUpdateState } from "../updateCheck";
+import {
   canGoChannelBack,
   canGoChannelForward,
   createChannelHistory,
@@ -15,6 +20,8 @@ import {
 } from "../channelHistory";
 import { copyToClipboard } from "../clipboard";
 import { calcUsagePct, formatBytes } from "../format";
+import { sanitizeUiScale } from "../uiScale";
+import { computeVirtualWindow } from "../virtualWindow";
 import {
   BASE_OVERLAY_Z_INDEX,
   ensureOverlayFocusTracker,
@@ -535,5 +542,160 @@ describe("shell/channelHistory", () => {
     h = pushChannel(h, "d", Object.is, 3);
     expect(h.entries).toEqual(["b", "c", "d"]);
     expect(currentChannel(h)).toBe("d");
+  });
+});
+
+describe("shell/virtualWindow", () => {
+  it("disables virtualization below threshold or when empty", () => {
+    expect(
+      computeVirtualWindow({
+        itemCount: 0,
+        rowHeight: 40,
+        overscan: 4,
+        visibleTop: 0,
+        viewportHeight: 400,
+        threshold: 50,
+      })
+    ).toEqual({
+      virtualized: false,
+      startIndex: 0,
+      endIndex: 0,
+      topPadPx: 0,
+      bottomPadPx: 0,
+    });
+
+    expect(
+      computeVirtualWindow({
+        itemCount: 30,
+        rowHeight: 40,
+        overscan: 4,
+        visibleTop: 200,
+        viewportHeight: 400,
+        threshold: 50,
+      })
+    ).toEqual({
+      virtualized: false,
+      startIndex: 0,
+      endIndex: 30,
+      topPadPx: 0,
+      bottomPadPx: 0,
+    });
+  });
+
+  it("computes clamped window indices and padding above threshold", () => {
+    const res = computeVirtualWindow({
+      itemCount: 200,
+      rowHeight: 40,
+      overscan: 3,
+      visibleTop: 800,
+      viewportHeight: 400,
+      threshold: 50,
+    });
+    expect(res).toEqual({
+      virtualized: true,
+      startIndex: 17,
+      endIndex: 33,
+      topPadPx: 680,
+      bottomPadPx: 6680,
+    });
+  });
+
+  it("clamps stale scrollTop after list shrinks and sanitizes NaN / negative overscan", () => {
+    const shrunk = computeVirtualWindow({
+      itemCount: 100,
+      rowHeight: 40,
+      overscan: -5,
+      visibleTop: 10000,
+      viewportHeight: 400,
+      threshold: 50,
+    });
+    expect(shrunk.virtualized).toBe(true);
+    expect(shrunk.startIndex).toBe(90);
+    expect(shrunk.endIndex).toBe(100);
+    expect(shrunk.bottomPadPx).toBe(0);
+
+    const nanInput = computeVirtualWindow({
+      itemCount: 100,
+      rowHeight: 40,
+      overscan: Number.NaN,
+      visibleTop: Number.NaN,
+      viewportHeight: Number.NaN,
+      threshold: 50,
+    });
+    expect(nanInput.virtualized).toBe(true);
+    expect(nanInput.startIndex).toBe(0);
+    expect(nanInput.endIndex).toBe(15);
+  });
+});
+
+describe("shell/uiScale", () => {
+  it("snaps arbitrary numbers to supported presets", () => {
+    expect(sanitizeUiScale(undefined)).toBe(1);
+    expect(sanitizeUiScale(Number.NaN)).toBe(1);
+    expect(sanitizeUiScale(0.5)).toBe(1);
+    expect(sanitizeUiScale(1)).toBe(1);
+    expect(sanitizeUiScale(1.08)).toBe(1.1);
+    expect(sanitizeUiScale(1.18)).toBe(1.2);
+    expect(sanitizeUiScale(2.5)).toBe(1.2);
+  });
+});
+
+describe("shell/SwissRadioGroup helpers", () => {
+  const opts = [
+    { value: "a", label: "A", disabled: true },
+    { value: "b", label: "B" },
+    { value: "c", label: "C", disabled: true },
+    { value: "d", label: "D" },
+  ] as const;
+
+  it("skips disabled options when stepping forward or backward", () => {
+    expect(findNextEnabledRadioIndex(opts, 0, 1)).toBe(1);
+    expect(findNextEnabledRadioIndex(opts, 2, 1)).toBe(3);
+    expect(findNextEnabledRadioIndex(opts, 2, -1)).toBe(1);
+    expect(findNextEnabledRadioIndex(opts, 0, -1)).toBe(3);
+    expect(
+      findNextEnabledRadioIndex(
+        [
+          { value: "x", label: "X", disabled: true },
+          { value: "y", label: "Y", disabled: true },
+        ],
+        0,
+        1
+      )
+    ).toBe(-1);
+  });
+
+  it("falls back to first enabled option when selected value is missing or disabled", () => {
+    expect(resolveRadioTabbableIndex(opts, "d")).toBe(3);
+    expect(resolveRadioTabbableIndex(opts, "a")).toBe(1);
+    expect(resolveRadioTabbableIndex(opts, "missing")).toBe(1);
+    expect(resolveRadioTabbableIndex(opts, "d", true)).toBe(-1);
+  });
+});
+
+describe("shell/updateCheck toUpdateState", () => {
+  const sampleInfo = {
+    currentVersion: "0.1.0",
+    latestVersion: "0.2.0",
+    hasUpdate: true,
+    releaseUrl: "https://github.com/KrayZerld/Demo00/releases/tag/v0.2.0",
+    publishedAt: null,
+  };
+
+  it("prioritizes checking > error > success > idle", () => {
+    expect(toUpdateState({ checking: true, info: sampleInfo, error: "err" })).toEqual({
+      status: "checking",
+    });
+    expect(toUpdateState({ checking: false, info: sampleInfo, error: "网络超时" })).toEqual({
+      status: "error",
+      message: "网络超时",
+    });
+    expect(toUpdateState({ checking: false, info: sampleInfo, error: null })).toEqual({
+      status: "success",
+      info: sampleInfo,
+    });
+    expect(toUpdateState({ checking: false, info: null, error: null })).toEqual({
+      status: "idle",
+    });
   });
 });

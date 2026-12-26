@@ -10,7 +10,7 @@ export interface MediaControlHandlers {
 }
 
 export interface MediaControlBinding {
-  ready: Promise<void>;
+  ready: Promise<boolean>;
   dispose: () => void;
 }
 
@@ -28,6 +28,7 @@ export function bindTauriMediaControlListener(
   const ready = listen<{ action: string }>(
     "aria://media-control",
     (event) => {
+      if (disposed) return;
       const { action } = event.payload;
       const handlers = getHandlers();
       switch (action) {
@@ -55,12 +56,14 @@ export function bindTauriMediaControlListener(
     .then((fn) => {
       if (disposed) {
         fn();
-      } else {
-        unlisten = fn;
+        return false;
       }
+      unlisten = fn;
+      return true;
     })
     .catch(() => {
       // Expected outside Tauri runtime (e.g. unit tests / browser preview)
+      return false;
     });
 
   return {

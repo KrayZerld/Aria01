@@ -4,9 +4,9 @@
 >
 > 基于 **Tauri V2 + Rust + React 19 + TypeScript + Tailwind CSS v4** 构建，零侧边栏干扰，专注聆听体验、排版质感与本地原生性能。
 
-[![Version](https://img.shields.io/badge/version-v0.5.1-ff3b1f?style=flat-square)](https://github.com/KrayZerld/Aria01/tree/v0.5.1)
+[![Version](https://img.shields.io/badge/version-v0.5.2-ff3b1f?style=flat-square)](https://github.com/KrayZerld/Aria01/tree/v0.5.2)
 [![Tauri](https://img.shields.io/badge/Tauri-v2-24C8D8?style=flat-square)](https://v2.tauri.app/)
-[![License](https://img.shields.io/badge/license-Apache--2.0-3f3f46?style=flat-square)](./LICENSE)
+[![License](https://img.shields.io/badge/license-GPL--3.0-3f3f46?style=flat-square)](./LICENSE)
 
 ---
 
@@ -111,14 +111,14 @@ Aria01/
 
 ## 快速使用（Windows 绿色便携版）
 
-1. 在 [Releases](https://github.com/KrayZerld/Aria01/releases) 查找 `Aria01-v0.5.0-windows-x64-portable.zip`。如该版本仅提供[源码标签](https://github.com/KrayZerld/Aria01/tree/v0.5.0)，可按下方「本地开发与构建」步骤生成可执行文件。
+1. 在 [Releases](https://github.com/KrayZerld/Aria01/releases) 查找 `Aria01-v0.5.2-windows-x64-portable.zip`。如该版本仅提供[源码标签](https://github.com/KrayZerld/Aria01/tree/v0.5.2)，可按下方「本地开发与构建」步骤生成可执行文件。
 2. 解压后双击 `Aria01.exe` 即可运行。程序无需安装，播放设置和缓存仍会写入当前用户的数据目录。
 3. 运行环境为 Windows 10 / 11（x64），需安装 Microsoft Edge WebView2 Runtime。
 
 > 可通过同批次发布的 `SHA256SUMS.txt` 校验压缩包完整性：
 >
 > ```powershell
-> Get-FileHash .\Aria01-v0.5.0-windows-x64-portable.zip -Algorithm SHA256
+> Get-FileHash .\Aria01-v0.5.2-windows-x64-portable.zip -Algorithm SHA256
 > ```
 
 ---
@@ -195,6 +195,11 @@ pnpm tauri build --no-bundle
 ---
 
 ## 版本演进
+
+* **v0.5.2**
+  * **自建歌单曲目顺序反转**：拉取当前登录用户自建歌单（排除「我喜欢的音乐」及他人歌单）时自动反转曲目顺序，曲库快捷播放与详情页保持一致；同时修正超长歌单（>2000 首）先截断再反转的边界语义、红心歌单识别兜底与部分加载提示。
+  * **全量代码审阅稳定性与安全加固**：补充 `core:app:allow-version` 主窗口权限修复运行时版本读取；修复 Gapless 切歌快照覆盖队列重排、红心刷新竞态、封面缓存清理与写入竞态及媒体控制监听重试；新增缓存索引文件名哈希白名单校验并消除原生音频生产路径残留 `.unwrap()` / `.expect()`。
+  * **开源协议迭代**：项目开源协议由 Apache-2.0 迭代为 GNU GPL-3.0。
 
 * **v0.5.1**
   * **Nordic Matte Ink 暗房设计语言对齐**：整体暗房调色板升级为暖雾哑光炭黑（`#0c0c0b` 画布 / `#121210` 工具面 / `#f0efea` 暖米白墨水）+ 朱红柔色文本选区；顶栏 `Masthead` 与主画布无框同底色融合并启用信号色激活指示线；同步升级 `SettingsPage` 为无框 12 列双栏印刷网格、统一 `PageHeader` 与无框未登录引导。

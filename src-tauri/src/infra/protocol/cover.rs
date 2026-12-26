@@ -163,6 +163,7 @@ pub(crate) async fn handle_cover_request(
         return build_safe_response(StatusCode::OK, cors_origin, &hdrs, Vec::new());
     }
 
+    let cover_gen = cache.cover_generation();
     let resp = match http
         .get(validated_url)
         .header(REFERER, "https://music.163.com/")
@@ -237,7 +238,12 @@ pub(crate) async fn handle_cover_request(
         drop(tokio::task::spawn_blocking(move || {
             let _permit = permit;
             let _guard = cover_guard;
-            if let Err(err) = cache_clone.put_cover(&url_clone, &bytes_for_disk, &ct_clone) {
+            if let Err(err) = cache_clone.put_cover_if_generation(
+                &url_clone,
+                &bytes_for_disk,
+                &ct_clone,
+                cover_gen,
+            ) {
                 warn!("Failed to cache cover image: {err}");
             }
         }));

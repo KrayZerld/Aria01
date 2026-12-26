@@ -484,10 +484,12 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
 
         if (event.playbackSnapshot) {
           const ps = event.playbackSnapshot;
-          // Only adopt backend queue wholesale when local queue length has not diverged
-          // (protects newly appended/FM-refilled tracks from being overwritten by a late event).
+          // Only adopt backend queue wholesale when local queue identity has not diverged
+          // (protects newly appended, reordered, or FM-refilled tracks from late events).
           if (
             ps.queue.length === st.queue.length &&
+            ps.queueKeys?.length === st.queueKeys.length &&
+            ps.queueKeys.every((key, i) => key === st.queueKeys[i]) &&
             ps.queue.length > 0 &&
             ps.currentIndex >= 0 &&
             ps.currentIndex < ps.queue.length &&

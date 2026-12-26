@@ -62,7 +62,9 @@ impl Slots {
             if slot.ticket.pending() && !allowed {
                 break;
             }
-            let mut slot = self.incoming.try_pop().unwrap();
+            let Some(mut slot) = self.incoming.try_pop() else {
+                break;
+            };
             slot.ticket.boundary.store(boundary, Relaxed);
             let won = allowed && !slot.pcm.is_empty() && slot.ticket.commit();
             if won {

@@ -88,13 +88,13 @@ impl Ticket {
             self.cancel.cancel();
         }
     }
-    pub fn event(&self) -> BackendEvent {
-        let (info, path) = self.meta.get().expect("PCM follows probe");
-        BackendEvent::TrackTransitioned {
+    pub fn event(&self) -> Option<BackendEvent> {
+        let (info, path) = self.meta.get()?;
+        Some(BackendEvent::TrackTransitioned {
             prepare_id: self.id,
             info: *info,
             signal_path: info.path(path),
-        }
+        })
     }
 }
 
@@ -126,7 +126,7 @@ impl NativeAudioBackend {
 impl AudioBackend for NativeAudioBackend {
     fn prepare(&mut self, ticket: Arc<Ticket>) {
         if let Some(c) = &self.current {
-            *c.next.lock().unwrap() = Some(ticket);
+            *c.next.lock().unwrap_or_else(|e| e.into_inner()) = Some(ticket);
         }
     }
 
@@ -451,21 +451,24 @@ impl Job {
             }
             let total = stats.consumed.load(Acquire);
             if prepared.as_ref().is_some_and(|p| p.ticket.committed()) {
-                let p = prepared.take().unwrap();
-                self.report(p.ticket.event());
-                self.pipeline.generation += 1;
-                self.pipeline.epoch = 0;
-                cancel.cancel();
-                cancel = p.ticket.cancel.clone();
-                self.source = p.ticket.source.clone();
-                rx = p.rx;
-                info = p.ticket.meta.get().map(|(i, _)| *i);
-                eof = None;
-                buffering = false;
-                start = 0;
-                last = 0;
-                stats.eof_reported.store(false, Release);
-                base = p.ticket.boundary.load(Acquire);
+                if let Some(p) = prepared.take() {
+                    if let Some(ev) = p.ticket.event() {
+                        self.report(ev);
+                    }
+                    self.pipeline.generation += 1;
+                    self.pipeline.epoch = 0;
+                    cancel.cancel();
+                    cancel = p.ticket.cancel.clone();
+                    self.source = p.ticket.source.clone();
+                    rx = p.rx;
+                    info = p.ticket.meta.get().map(|(i, _)| *i);
+                    eof = None;
+                    buffering = false;
+                    start = 0;
+                    last = 0;
+                    stats.eof_reported.store(false, Release);
+                    base = p.ticket.boundary.load(Acquire);
+                }
             }
             if prepared
                 .as_ref()
@@ -474,7 +477,7 @@ impl Job {
                 prepared = None;
             }
             if prepared.is_none() && credits > 0 {
-                let next = c.next.lock().unwrap().take();
+                let next = c.next.lock().unwrap_or_else(|e| e.into_inner()).take();
                 if let Some(ticket) = next.filter(|t| t.pending()) {
                     if let Some(next) = self.spawn_next(ticket, rate, &path, &mut exchange) {
                         credits -= 1;

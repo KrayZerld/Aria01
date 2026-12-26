@@ -36,8 +36,21 @@ impl NamespaceCache {
         let _ = fs::create_dir_all(&dir);
         let index_path = dir.join("index.json");
         let entries: HashMap<String, CacheEntryMeta> = match fs::read_to_string(&index_path) {
-            Ok(raw) => match serde_json::from_str(&raw) {
-                Ok(parsed) => parsed,
+            Ok(raw) => match serde_json::from_str::<HashMap<String, CacheEntryMeta>>(&raw) {
+                Ok(mut parsed) => {
+                    let before = parsed.len();
+                    parsed.retain(|key, meta: &mut CacheEntryMeta| {
+                        key == &meta.key && is_valid_cache_filename(key, &meta.filename)
+                    });
+                    if parsed.len() != before {
+                        warn!(
+                            "Filtered {} invalid cache index entries from {:?}",
+                            before - parsed.len(),
+                            index_path
+                        );
+                    }
+                    parsed
+                }
                 Err(err) => {
                     warn!(
                         "Cache index {:?} is corrupted ({err}); backing up and resetting",
@@ -237,6 +250,13 @@ pub fn remove_files_unlocked(
 ) -> Vec<(String, CacheEntryMeta)> {
     let mut busy = Vec::new();
     for (key, meta, path) in candidates {
+        if !is_valid_cache_filename(&key, &meta.filename) {
+            warn!(
+                "Refusing to remove cache entry with invalid filename: {:?}",
+                meta.filename
+            );
+            continue;
+        }
         match fs::remove_file(&path) {
             Ok(()) => {}
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
@@ -319,4 +339,44 @@ pub fn sha256_hex(input: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(input.as_bytes());
     hex::encode(hasher.finalize())
+}
+
+pub fn is_valid_cache_filename(key: &str, filename: &str) -> bool {
+    let digest = sha256_hex(key);
+    if filename == format!("{digest}.bin") {
+        return true;
+    }
+    filename
+        .strip_prefix(&format!("{digest}."))
+        .and_then(|s| s.strip_suffix(".bin"))
+        .is_some_and(|nonce| nonce.len() == 32 && nonce.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_valid_cache_filename, sha256_hex};
+
+    #[test]
+    fn validates_hashed_cache_filenames_and_rejects_traversal() {
+        let key = "https://p1.music.126.net/cover.jpg";
+        let digest = sha256_hex(key);
+        assert!(is_valid_cache_filename(key, &format!("{digest}.bin")));
+        assert!(is_valid_cache_filename(
+            key,
+            &format!("{digest}.0123456789abcdef0123456789abcdef.bin")
+        ));
+        assert!(!is_valid_cache_filename(key, "../escape.bin"));
+        assert!(!is_valid_cache_filename(
+            key,
+            &format!("{digest}.short.bin")
+        ));
+        assert!(!is_valid_cache_filename(
+            key,
+            &format!("{digest}/../escape.bin")
+        ));
+        assert!(!is_valid_cache_filename(
+            "other-key",
+            &format!("{digest}.bin")
+        ));
+    }
 }

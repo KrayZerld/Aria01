@@ -1,24 +1,31 @@
-export interface SwissSwitchProps {
+type SwissSwitchBaseProps = {
   checked: boolean;
   onToggle: () => void;
   disabled?: boolean;
-  ariaLabel?: string;
   /**
    * Checked track tone:
    * - "accent" (default): uses `--brand-signal` track
    * - "ink": uses `--swiss-ink` monochrome track
    */
   tone?: "accent" | "ink";
-}
+};
+
+export type SwissSwitchProps = SwissSwitchBaseProps &
+  (
+    | { ariaLabel: string; ariaLabelledBy?: string }
+    | { ariaLabel?: string; ariaLabelledBy: string }
+  );
 
 /**
  * Accessible Swiss toggle switch (`role="switch"`) shared across Settings pages.
+ * Requires either `ariaLabel` or `ariaLabelledBy` so assistive technologies always have a label.
  */
 export function SwissSwitch({
   checked,
   onToggle,
   disabled = false,
   ariaLabel,
+  ariaLabelledBy,
   tone = "accent",
 }: SwissSwitchProps) {
   const checkedTrack =
@@ -32,6 +39,7 @@ export function SwissSwitch({
       role="switch"
       aria-checked={checked}
       aria-label={ariaLabel}
+      aria-labelledby={ariaLabelledBy}
       disabled={disabled}
       onClick={onToggle}
       className={`w-10 h-5 rounded-full p-0.5 transition-[background-color,filter] shrink-0 cursor-pointer hover:brightness-110 disabled:opacity-40 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--swiss-focus-ring)] ${

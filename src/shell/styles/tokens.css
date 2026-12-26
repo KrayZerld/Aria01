@@ -17,6 +17,7 @@
   /* Product Brand Identity — Aria01 International Swiss Vermilion */
   --brand-signal: #ff3b1f;
   --swiss-accent: #ff3b1f;
+  --swiss-accent-fill: var(--swiss-accent);
   --swiss-accent-ink: #f5f5f7;
   --swiss-accent-soft: rgba(255, 59, 31, 0.14);
   --swiss-accent-border: rgba(255, 59, 31, 0.42);
@@ -64,6 +65,7 @@
   color-scheme: dark;
 
   --swiss-accent: #ff3b1f;
+  --swiss-accent-fill: var(--swiss-accent);
   --swiss-accent-ink: #f5f5f7;
   --swiss-accent-soft: rgba(255, 59, 31, 0.14);
   --swiss-accent-border: rgba(255, 59, 31, 0.42);
@@ -231,9 +233,9 @@
   }
 
   .swiss-btn-primary {
-    background-color: var(--swiss-accent);
+    background-color: var(--swiss-accent-fill, var(--swiss-accent));
     color: var(--swiss-accent-ink);
-    border: 1px solid color-mix(in srgb, var(--swiss-accent) 84%, #000000);
+    border: 1px solid color-mix(in srgb, var(--swiss-accent-fill, var(--swiss-accent)) 84%, #000000);
     border-radius: var(--radius-control);
     transition: filter 130ms ease, transform 100ms ease, opacity 130ms ease;
   }

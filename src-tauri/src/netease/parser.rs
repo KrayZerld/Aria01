@@ -314,7 +314,10 @@ pub fn parse_playlist_summary(
         .pointer("/creator/userId")
         .and_then(|x| x.as_u64())
         .unwrap_or(0);
-    let special_type = v.get("specialType").and_then(|x| x.as_i64()).unwrap_or(0);
+    let special_type = v
+        .get("specialType")
+        .and_then(|x| x.as_i64().or_else(|| x.as_str()?.parse().ok()))
+        .unwrap_or(0);
     let is_liked_playlist =
         special_type == 5 || (is_first && current_uid > 0 && creator_id == current_uid);
 

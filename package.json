@@ -1,8 +1,8 @@
 {
   "name": "aria01",
   "private": true,
-  "version": "0.5.1",
-  "license": "Apache-2.0",
+  "version": "0.5.2",
+  "license": "GPL-3.0-or-later",
   "type": "module",
   "scripts": {
     "preinstall": "node -e \"const ua=process.env.npm_config_user_agent||'';const ep=process.env.npm_execpath||'';if(!/^pnpm\\//.test(ua)&&!/pnpm/i.test(ep)){console.error('请使用 pnpm 管理依赖（例如: pnpm install）');process.exit(1)}\"",

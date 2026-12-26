@@ -54,11 +54,13 @@ function createEmptyAccountLibraryState() {
 
 let bootstrapPromise: Promise<void> | null = null;
 let authSessionSeq = 0;
+let likedMutationSeq = 0;
 const inFlightLikeIds = new Set<number>();
 
 export function resetAuthInternalsForTest(): void {
   bootstrapPromise = null;
   authSessionSeq = 0;
+  likedMutationSeq = 0;
   inFlightLikeIds.clear();
 }
 
@@ -133,6 +135,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     const targetUid = uid ?? get().profile?.userId;
     if (!targetUid) return;
     const mySeq = authSessionSeq;
+    const likedSeqAtStart = likedMutationSeq;
     set({ playlistsLoading: true, playlistsError: null });
 
     const [playlistsRes, likedRes] = await Promise.allSettled([
@@ -165,7 +168,9 @@ export const useAuthStore = create<AuthState>((set, get) => ({
 
       let likedIds = state.likedIds;
       if (likedRes.status === "fulfilled") {
-        likedIds = new Set(likedRes.value);
+        if (likedSeqAtStart === likedMutationSeq && inFlightLikeIds.size === 0) {
+          likedIds = new Set(likedRes.value);
+        }
       } else {
         const msg = getErrorMessage(likedRes.reason);
         errors.push(`红心列表加载失败：${msg}`);
@@ -272,6 +277,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     const mySeq = authSessionSeq;
     const currentlyLiked = likedIds.has(trackId);
     const nextLiked = !currentlyLiked;
+    likedMutationSeq += 1;
     inFlightLikeIds.add(trackId);
     set((state) => {
       const optimistic = new Set(state.likedIds);
@@ -292,7 +298,10 @@ export const useAuthStore = create<AuthState>((set, get) => ({
       });
       notify(`${nextLiked ? "红心收藏" : "取消红心"}失败：${getErrorMessage(err)}`);
     } finally {
-      inFlightLikeIds.delete(trackId);
+      if (authSessionSeq === mySeq) {
+        likedMutationSeq += 1;
+        inFlightLikeIds.delete(trackId);
+      }
     }
   },
 }));

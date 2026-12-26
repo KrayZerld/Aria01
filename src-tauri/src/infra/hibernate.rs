@@ -98,6 +98,7 @@ pub struct HibernateController {
     snapshot: Arc<Mutex<Option<HibernateSnapshot>>>,
     main_ready_state: Arc<Mutex<MainReadyState>>,
     cached_profile: Arc<Mutex<Option<UserProfile>>>,
+    liked_playlist_id: Arc<Mutex<Option<(u64, u64)>>>,
     reveal_on_ready: Arc<AtomicBool>,
     pending_maximize: Arc<AtomicBool>,
     is_hibernated: Arc<AtomicBool>,
@@ -123,6 +124,7 @@ impl HibernateController {
                 pending_media_actions: VecDeque::new(),
             })),
             cached_profile: Arc::new(Mutex::new(None)),
+            liked_playlist_id: Arc::new(Mutex::new(None)),
             reveal_on_ready: Arc::new(AtomicBool::new(false)),
             pending_maximize: Arc::new(AtomicBool::new(false)),
             is_hibernated: Arc::new(AtomicBool::new(false)),
@@ -269,13 +271,32 @@ impl HibernateController {
     }
 
     pub fn set_cached_profile(&self, profile: Option<UserProfile>) {
+        let next_uid = profile.as_ref().map(|p| p.user_id);
         if let Ok(mut guard) = self.cached_profile.lock() {
             *guard = profile;
+        }
+        if let Ok(mut liked) = self.liked_playlist_id.lock() {
+            if liked.is_some_and(|(uid, _)| Some(uid) != next_uid) {
+                *liked = None;
+            }
         }
     }
 
     pub fn cached_profile(&self) -> Option<UserProfile> {
         self.cached_profile.lock().ok().and_then(|g| g.clone())
+    }
+
+    pub fn set_liked_playlist_id(&self, uid: u64, playlist_id: Option<u64>) {
+        if let Ok(mut guard) = self.liked_playlist_id.lock() {
+            *guard = playlist_id.map(|pid| (uid, pid));
+        }
+    }
+
+    pub fn liked_playlist_id_for(&self, uid: u64) -> Option<u64> {
+        self.liked_playlist_id
+            .lock()
+            .ok()
+            .and_then(|g| (*g).and_then(|(owner, pid)| (owner == uid).then_some(pid)))
     }
 
     pub fn consume_wakeup(&self) -> WakeupPayload {

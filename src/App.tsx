@@ -8,6 +8,7 @@ import {
   ToastViewport,
   TooltipLayer,
   getOverlayCount,
+  isTauriRuntime,
   useGlobalShortcuts,
 } from "@/shell";
 import { AboutPage } from "@/pages/AboutPage";
@@ -51,17 +52,33 @@ export default function App() {
   // tray media actions are never emitted before listeners are attached.
   useEffect(() => {
     let cancelled = false;
-    const binding = bindMediaControlListener();
+    let binding = bindMediaControlListener();
     const sleepTimerBinding = bindSleepTimerListener();
 
     void (async () => {
-      await Promise.all([
+      const [initialReady] = await Promise.all([
         binding.ready,
         loadSettings(),
         loadLocalHistory(),
         loadSleepTimer(),
       ]);
       if (cancelled) return;
+
+      let mediaReady = initialReady;
+      if (!mediaReady && isTauriRuntime()) {
+        for (let attempt = 0; attempt < 2 && !mediaReady && !cancelled; attempt += 1) {
+          await new Promise<void>((resolve) => window.setTimeout(resolve, 150));
+          if (cancelled) return;
+          binding.dispose();
+          binding = bindMediaControlListener();
+          mediaReady = await binding.ready;
+        }
+        if (!mediaReady && !cancelled) {
+          console.warn("Failed binding media-control listener after retries");
+        }
+      }
+      if (cancelled) return;
+
       await initPlayer();
       if (cancelled) return;
       void tauriApi.appMainReady().catch((err) => {

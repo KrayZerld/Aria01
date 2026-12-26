@@ -18,11 +18,18 @@ export interface GlobalShortcutHandlers {
 
 function isEditableElement(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
-  return (
+  if (
     target.tagName === "INPUT" ||
     target.tagName === "TEXTAREA" ||
     target.tagName === "SELECT" ||
     target.isContentEditable
+  ) {
+    return true;
+  }
+  return (
+    target.closest(
+      '[role="combobox"], [role="listbox"], [role="switch"], [role="radio"], [role="radiogroup"], [aria-haspopup="listbox"]'
+    ) !== null
   );
 }
 

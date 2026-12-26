@@ -1,16 +1,19 @@
 import { useEffect, useMemo } from "react";
 import { listen } from "@tauri-apps/api/event";
-import { ArrowUpRight, LogIn, LogOut, RefreshCw, Trash2 } from "lucide-react";
+import { LogIn, LogOut, RefreshCw, Trash2 } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 import { APP_META } from "@/app.meta";
 import { CoverImage } from "@/components/CoverImage";
 import { AccountCardSkeleton } from "@/components/PageSkeletons";
 import {
   PageHeader,
+  ReleaseUpdateRow,
   SwissSelect,
   SwissSwitch,
   UI_SCALE_OPTIONS,
   calcUsagePct,
+  toUpdateState,
+  useAppVersion,
   type SwissSelectOption,
 } from "@/shell";
 import { useAuthStore } from "@/stores/useAuthStore";
@@ -170,6 +173,8 @@ export function SettingsPage() {
     [signalPath]
   );
 
+  const appVersion = useAppVersion(APP_META.version);
+
   const audioPct = cacheStats
     ? calcUsagePct(cacheStats.audioBytes, cacheStats.audioLimitMb * 1024 * 1024)
     : 0;
@@ -272,6 +277,7 @@ export function SettingsPage() {
               </div>
               <SwissSwitch
                 tone="ink"
+                ariaLabel="无缝衔接播放（Gapless）"
                 checked={settings.gaplessEnabled}
                 onToggle={() =>
                   void updateSettings({
@@ -292,6 +298,7 @@ export function SettingsPage() {
               </div>
               <SwissSwitch
                 tone="ink"
+                ariaLabel="切歌平滑淡入淡出"
                 checked={settings.trackFadeEnabled}
                 onToggle={() =>
                   void updateSettings({
@@ -312,6 +319,7 @@ export function SettingsPage() {
               </div>
               <SwissSwitch
                 tone="ink"
+                ariaLabel="响度归一化"
                 checked={settings.loudnessNormalization}
                 onToggle={() =>
                   void updateSettings({
@@ -421,6 +429,7 @@ export function SettingsPage() {
               </div>
               <SwissSwitch
                 tone="ink"
+                ariaLabel="关闭窗口时最小化到托盘"
                 checked={settings.minimizeToTray}
                 onToggle={() =>
                   void updateSettings({
@@ -441,6 +450,7 @@ export function SettingsPage() {
               </div>
               <SwissSwitch
                 tone="ink"
+                ariaLabel="自动跳过 VIP 试听片段"
                 checked={settings.skipTrialTracks}
                 onToggle={() =>
                   void updateSettings({
@@ -461,6 +471,7 @@ export function SettingsPage() {
               </div>
               <SwissSwitch
                 tone="ink"
+                ariaLabel="跟随系统代理"
                 checked={settings.followSystemProxy}
                 onToggle={() =>
                   void updateSettings({
@@ -471,51 +482,17 @@ export function SettingsPage() {
             </div>
 
             {/* Manual GitHub Releases Update Check */}
-            <div className="py-5 flex items-start justify-between gap-4">
-              <div className="min-w-0 space-y-1">
-                <div className="flex items-baseline gap-2.5 flex-wrap font-mono-num">
-                  <span className="text-[14px] font-medium text-ink-primary">
-                    v{updateInfo?.currentVersion ?? APP_META.version}
-                  </span>
-                  {updateInfo?.hasUpdate && (
-                    <span className="text-[11px] text-signal">
-                      / 发现 v{updateInfo.latestVersion}
-                    </span>
-                  )}
-                </div>
-                <div className="font-mono-num text-[11px] text-ink-muted truncate">
-                  {updateCheckError
-                    ? updateCheckError
-                    : updateInfo
-                      ? updateInfo.hasUpdate
-                        ? "GitHub Releases 已有新版本可下载"
-                        : "当前已是最新版本（仅手动检查）"
-                      : "手动检查 KrayZerld/Aria01 最新版本"}
-                </div>
-              </div>
-
-              <div className="shrink-0 flex items-center gap-4 pt-0.5">
-                {updateInfo?.hasUpdate && (
-                  <button
-                    type="button"
-                    onClick={() => void openReleaseUrl(updateInfo.releaseUrl)}
-                    className="inline-flex items-center gap-1 font-mono-num text-[10.5px] tracking-[0.14em] uppercase text-signal underline underline-offset-4 cursor-pointer"
-                  >
-                    <span>DOWNLOAD</span>
-                    <ArrowUpRight className="w-3 h-3" />
-                  </button>
-                )}
-                <button
-                  type="button"
-                  disabled={checkingUpdate}
-                  onClick={() => void checkAppUpdate()}
-                  className="inline-flex items-center gap-1.5 font-mono-num text-[10.5px] tracking-[0.14em] uppercase text-ink-secondary hover:text-ink-primary underline underline-offset-4 decoration-strong transition-colors cursor-pointer disabled:opacity-40"
-                >
-                  <RefreshCw className={`w-3 h-3 ${checkingUpdate ? "animate-spin" : ""}`} />
-                  <span>{checkingUpdate ? "CHECKING" : "CHECK"}</span>
-                </button>
-              </div>
-            </div>
+            <ReleaseUpdateRow
+              currentVersion={appVersion}
+              repoLabel="KrayZerld/Aria01"
+              state={toUpdateState({
+                checking: checkingUpdate,
+                info: updateInfo,
+                error: updateCheckError,
+              })}
+              onCheck={() => void checkAppUpdate()}
+              onOpenRelease={(url) => void openReleaseUrl(url)}
+            />
           </div>
         </div>
       </section>

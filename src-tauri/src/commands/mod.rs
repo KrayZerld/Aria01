@@ -387,11 +387,20 @@ pub async fn netease_user_playlists(
     state: State<'_, AppState>,
     uid: u64,
 ) -> Result<Vec<PlaylistSummary>, AppError> {
-    state
+    let playlists = state
         .netease
         .get_user_playlists(uid)
         .await
-        .map_err(AppError::from)
+        .map_err(AppError::from)?;
+    if state
+        .hibernate
+        .cached_profile()
+        .is_some_and(|p| p.user_id == uid)
+    {
+        let liked_id = playlists.iter().find(|p| p.is_liked_playlist).map(|p| p.id);
+        state.hibernate.set_liked_playlist_id(uid, liked_id);
+    }
+    Ok(playlists)
 }
 
 #[tauri::command]
@@ -399,9 +408,11 @@ pub async fn netease_playlist_detail(
     state: State<'_, AppState>,
     id: u64,
 ) -> Result<PlaylistDetail, AppError> {
+    let current_uid = state.hibernate.cached_profile().map(|p| p.user_id);
+    let liked_playlist_id = current_uid.and_then(|uid| state.hibernate.liked_playlist_id_for(uid));
     state
         .netease
-        .get_playlist_detail(id)
+        .get_playlist_detail(id, current_uid, liked_playlist_id)
         .await
         .map_err(AppError::from)
 }
