@@ -288,7 +288,11 @@ export interface CacheStats {
   audioLimitMb: number;
 }
 
-export type UiScale = 1 | 1.1 | 1.2;
+export interface AppPathsInfo {
+  stateConfigPath: string;
+  audioCacheDir: string;
+  coverCacheDir: string;
+}
 
 export interface AppUpdateInfo {
   currentVersion: string;
@@ -310,7 +314,6 @@ export interface AppSettings {
   outputDeviceId: string | null;
   audioCacheLimitMb: number;
   coverCacheLimitMb: number;
-  uiScale: UiScale;
 }
 
 export interface ShuffleSnapshot {

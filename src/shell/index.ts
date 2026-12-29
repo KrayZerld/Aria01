@@ -103,11 +103,6 @@ export {
   type ToastItem,
   type ToastKind,
 } from "./lib/useToastStore";
-export {
-  UI_SCALE_OPTIONS,
-  sanitizeUiScale,
-  type UiScale,
-} from "./lib/uiScale";
 export { useAnimatedPresence } from "./lib/useAnimatedPresence";
 export { useAppVersion } from "./lib/useAppVersion";
 export {

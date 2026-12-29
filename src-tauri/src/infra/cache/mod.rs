@@ -147,6 +147,14 @@ impl CacheManager {
         self.cover_generation.load(Ordering::SeqCst)
     }
 
+    pub fn audio_dir(&self) -> &Path {
+        &self.audio_dir
+    }
+
+    pub fn covers_dir(&self) -> &Path {
+        &self.covers_dir
+    }
+
     fn mark_dirty_hint(&self) {
         self.dirty_hint.store(true, Ordering::SeqCst);
     }

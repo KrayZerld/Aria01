@@ -38,8 +38,6 @@ pub struct AppSettings {
     pub audio_cache_limit_mb: u64,
     #[serde(default = "default_cover_cache_mb")]
     pub cover_cache_limit_mb: u64,
-    #[serde(default = "default_ui_scale")]
-    pub ui_scale: f64,
 }
 
 fn default_minimize_to_tray() -> bool {
@@ -65,23 +63,6 @@ fn default_cover_cache_mb() -> u64 {
     200
 }
 
-fn default_ui_scale() -> f64 {
-    1.0
-}
-
-pub fn sanitize_ui_scale(scale: f64) -> f64 {
-    if !scale.is_finite() {
-        return 1.0;
-    }
-    if scale >= 1.15 {
-        1.2
-    } else if scale >= 1.05 {
-        1.1
-    } else {
-        1.0
-    }
-}
-
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
@@ -96,7 +77,6 @@ impl Default for AppSettings {
             loudness_normalization: false,
             audio_cache_limit_mb: default_audio_cache_mb(),
             cover_cache_limit_mb: default_cover_cache_mb(),
-            ui_scale: default_ui_scale(),
         }
     }
 }
@@ -195,6 +175,10 @@ impl StateStore {
             state: Arc::new(Mutex::new(parsed)),
             io_lock: Arc::new(Mutex::new(())),
         }
+    }
+
+    pub fn path(&self) -> &std::path::Path {
+        &self.path
     }
 
     pub fn get_settings(&self) -> AppSettings {
@@ -540,7 +524,9 @@ mod tests {
         }"#;
         let parsed: PersistedState = serde_json::from_str(legacy).unwrap();
         assert_eq!(parsed.settings.preferred_quality, QualityLevel::Hires);
-        assert!((parsed.settings.ui_scale - 1.1).abs() < f64::EPSILON);
+        let saved = serde_json::to_value(&parsed).unwrap();
+        let settings = saved["settings"].as_object().unwrap();
+        assert!(!settings.contains_key("uiScale"));
         assert_eq!(parsed.playback.play_mode, "shuffle");
         assert!((parsed.playback.volume - 0.65).abs() < f32::EPSILON);
     }
@@ -608,16 +594,5 @@ mod tests {
         assert_eq!(clamped.play_mode, "shuffle");
 
         let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn sanitize_ui_scale_snaps_to_allowed_presets() {
-        assert_eq!(sanitize_ui_scale(f64::NAN), 1.0);
-        assert_eq!(sanitize_ui_scale(0.5), 1.0);
-        assert_eq!(sanitize_ui_scale(1.0), 1.0);
-        assert_eq!(sanitize_ui_scale(1.08), 1.1);
-        assert_eq!(sanitize_ui_scale(1.1), 1.1);
-        assert_eq!(sanitize_ui_scale(1.18), 1.2);
-        assert_eq!(sanitize_ui_scale(2.5), 1.2);
     }
 }

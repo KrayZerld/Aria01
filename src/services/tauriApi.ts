@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import type {
   AlbumDetail,
   AlbumSummary,
+  AppPathsInfo,
   AppSettings,
   AppUpdateInfo,
   ArtistDetail,
@@ -261,6 +262,7 @@ export const tauriApi = {
   settingsGet: () => invokeTyped<AppSettings>("settings_get"),
   settingsSave: (settings: AppSettings) =>
     invokeTyped<AppSettings>("settings_save", { settings }),
+  appGetPaths: () => invokeTyped<AppPathsInfo>("app_get_paths"),
   sessionLoad: () => invokeTyped<PlaybackSnapshot>("session_load"),
   sessionSave: (snapshot: PlaybackSnapshot) =>
     invokeTyped<void>("session_save", { snapshot }),

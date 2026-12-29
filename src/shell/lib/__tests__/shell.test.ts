@@ -20,7 +20,6 @@ import {
 } from "../channelHistory";
 import { copyToClipboard } from "../clipboard";
 import { calcUsagePct, formatBytes } from "../format";
-import { sanitizeUiScale } from "../uiScale";
 import { computeVirtualWindow } from "../virtualWindow";
 import {
   BASE_OVERLAY_Z_INDEX,
@@ -655,18 +654,6 @@ describe("shell/virtualWindow", () => {
     expect(nanInput.virtualized).toBe(true);
     expect(nanInput.startIndex).toBe(0);
     expect(nanInput.endIndex).toBe(15);
-  });
-});
-
-describe("shell/uiScale", () => {
-  it("snaps arbitrary numbers to supported presets", () => {
-    expect(sanitizeUiScale(undefined)).toBe(1);
-    expect(sanitizeUiScale(Number.NaN)).toBe(1);
-    expect(sanitizeUiScale(0.5)).toBe(1);
-    expect(sanitizeUiScale(1)).toBe(1);
-    expect(sanitizeUiScale(1.08)).toBe(1.1);
-    expect(sanitizeUiScale(1.18)).toBe(1.2);
-    expect(sanitizeUiScale(2.5)).toBe(1.2);
   });
 });
 

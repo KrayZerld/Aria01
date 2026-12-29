@@ -618,7 +618,6 @@ fn sanitize_settings(mut settings: AppSettings) -> AppSettings {
         "vocal" | "bass" | "lateNight" => settings.eq_preset,
         _ => "flat".to_string(),
     };
-    settings.ui_scale = crate::infra::state_store::sanitize_ui_scale(settings.ui_scale);
     settings
 }
 
@@ -668,20 +667,25 @@ pub async fn settings_save(
     .await
     .map_err(|e| AppError::internal("应用缓存容量上限", e))?;
 
-    if (sanitized.ui_scale - prev_settings.ui_scale).abs() > f64::EPSILON {
-        let app_for_zoom = app.clone();
-        let target_scale = sanitized.ui_scale;
-        if let Err(err) = app.run_on_main_thread(move || {
-            if let Some(window) = app_for_zoom.get_webview_window(MAIN_WINDOW_LABEL) {
-                crate::apply_main_window_zoom(&window, target_scale);
-            }
-        }) {
-            warn!("Failed dispatching UI zoom update to main thread: {err}");
-        }
-    }
-
     evaluate_idle_hibernate(&app);
     Ok(sanitized)
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppPathsInfo {
+    pub state_config_path: String,
+    pub audio_cache_dir: String,
+    pub cover_cache_dir: String,
+}
+
+#[tauri::command]
+pub async fn app_get_paths(state: State<'_, AppState>) -> Result<AppPathsInfo, AppError> {
+    Ok(AppPathsInfo {
+        state_config_path: state.state_store.path().to_string_lossy().into_owned(),
+        audio_cache_dir: state.cache.audio_dir().to_string_lossy().into_owned(),
+        cover_cache_dir: state.cache.covers_dir().to_string_lossy().into_owned(),
+    })
 }
 
 #[tauri::command]

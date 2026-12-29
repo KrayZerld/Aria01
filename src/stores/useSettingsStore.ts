@@ -10,7 +10,6 @@ import type {
   EqPreset,
   OutputDeviceInfo,
   SignalPath,
-  UiScale,
 } from "@/types/music";
 
 const defaultSettings: AppSettings = {
@@ -25,7 +24,6 @@ const defaultSettings: AppSettings = {
   outputDeviceId: null,
   audioCacheLimitMb: 1024,
   coverCacheLimitMb: 200,
-  uiScale: 1,
 };
 
 function syncAudioSettings(settings: AppSettings) {
@@ -48,13 +46,6 @@ function normalizeEqPreset(val: string | undefined): EqPreset {
   return "flat";
 }
 
-function normalizeUiScale(val: number | undefined): UiScale {
-  if (typeof val !== "number" || !Number.isFinite(val)) return 1;
-  if (val >= 1.15) return 1.2;
-  if (val >= 1.05) return 1.1;
-  return 1;
-}
-
 interface SettingsState {
   settings: AppSettings;
   cacheStats: CacheStats | null;
@@ -64,7 +55,6 @@ interface SettingsState {
   loading: boolean;
   updateInfo: AppUpdateInfo | null;
   checkingUpdate: boolean;
-  updateCheckError: string | null;
   loadSettings: () => Promise<void>;
   updateSettings: (patch: Partial<AppSettings>) => Promise<void>;
   refreshCacheStats: () => Promise<void>;
@@ -92,7 +82,6 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
   loading: false,
   updateInfo: null,
   checkingUpdate: false,
-  updateCheckError: null,
 
   loadSettings: async () => {
     const seqAtStart = settingsSaveSeq;
@@ -103,7 +92,6 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
         ...defaultSettings,
         ...raw,
         eqPreset: normalizeEqPreset(raw.eqPreset),
-        uiScale: normalizeUiScale(raw.uiScale),
       };
       syncAudioSettings(settings);
       set({ settings });
@@ -118,7 +106,6 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
       ...get().settings,
       ...patch,
       eqPreset: normalizeEqPreset(patch.eqPreset ?? get().settings.eqPreset),
-      uiScale: normalizeUiScale(patch.uiScale ?? get().settings.uiScale),
     };
     syncAudioSettings(merged);
     if (
@@ -138,7 +125,6 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
         ...defaultSettings,
         ...rawSaved,
         eqPreset: normalizeEqPreset(rawSaved.eqPreset),
-        uiScale: normalizeUiScale(rawSaved.uiScale),
       };
       syncAudioSettings(saved);
       set({ settings: saved });
@@ -206,7 +192,7 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
 
   checkAppUpdate: async () => {
     if (get().checkingUpdate) return;
-    set({ checkingUpdate: true, updateCheckError: null });
+    set({ checkingUpdate: true });
     try {
       const info = await tauriApi.checkAppUpdate();
       set({ updateInfo: info, checkingUpdate: false });
@@ -216,9 +202,8 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
         notify(`当前 v${info.currentVersion} 已是最新版本`);
       }
     } catch (err) {
-      const msg = getErrorMessage(err);
-      set({ checkingUpdate: false, updateCheckError: msg });
-      notify(msg);
+      set({ checkingUpdate: false });
+      notify(getErrorMessage(err));
     }
   },
 

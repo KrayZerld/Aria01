@@ -10,6 +10,7 @@ const hoisted = vi.hoisted(() => ({
     neteaseLikeTrack: vi.fn(),
     settingsSave: vi.fn(),
     settingsGet: vi.fn(),
+    checkAppUpdate: vi.fn(),
     cacheGetStats: vi.fn(),
     audioListOutputDevices: vi.fn(),
     audioGetSnapshot: vi.fn(),
@@ -73,6 +74,23 @@ describe("useAuthStore & useSettingsStore error handling", () => {
       likedIds: new Set<number>(),
       likedPlaylistId: 999888,
       loginModalOpen: false,
+    });
+  });
+
+  it("coalesces update clicks while the first request is pending", async () => {
+    const info = {
+      currentVersion: "1.0.0", latestVersion: "1.0.0", hasUpdate: false,
+      releaseUrl: "", publishedAt: null,
+    };
+    hoisted.mockTauriApi.checkAppUpdate.mockResolvedValueOnce(info);
+    const { checkAppUpdate } = useSettingsStore.getState();
+    const first = checkAppUpdate();
+    expect(useSettingsStore.getState().checkingUpdate).toBe(true);
+    await Promise.all([first, checkAppUpdate()]);
+    expect(hoisted.mockTauriApi.checkAppUpdate).toHaveBeenCalledTimes(1);
+    expect(useSettingsStore.getState()).toMatchObject({
+      checkingUpdate: false,
+      updateInfo: info,
     });
   });
 
@@ -155,7 +173,6 @@ describe("useAuthStore & useSettingsStore error handling", () => {
       outputDeviceId: null,
       audioCacheLimitMb: 1024,
       coverCacheLimitMb: 200,
-      uiScale: 1 as const,
     };
     useSettingsStore.setState({ settings: baseSettings });
 

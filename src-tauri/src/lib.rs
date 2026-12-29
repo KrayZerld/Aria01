@@ -109,13 +109,6 @@ pub(crate) fn restore_main_window_geometry(
     restore_window_geometry(window, &target, MIN_LOGICAL_WIDTH, MIN_LOGICAL_HEIGHT);
 }
 
-pub(crate) fn apply_main_window_zoom(window: &WebviewWindow, ui_scale: f64) {
-    let factor = crate::infra::state_store::sanitize_ui_scale(ui_scale);
-    if let Err(err) = window.set_zoom(factor) {
-        warn!("Failed applying main window UI zoom {factor}: {err}");
-    }
-}
-
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let _ = tracing_subscriber::fmt()
@@ -311,8 +304,6 @@ pub fn run() {
             let is_quitting = Arc::new(AtomicBool::new(false));
             let is_quitting_for_flusher = Arc::clone(&is_quitting);
 
-            let initial_ui_scale = settings.ui_scale;
-
             // Manage AppState BEFORE touching window geometry or spawning background tasks,
             // so window events (Resized/Moved/CloseRequested) and aria:// requests never race.
             app.manage(AppState {
@@ -341,7 +332,6 @@ pub fn run() {
             if let Some(window) = app.get_webview_window("main") {
                 #[cfg(desktop)]
                 restore_main_window_geometry(&window, initial_geom.as_ref(), true);
-                apply_main_window_zoom(&window, initial_ui_scale);
             }
 
             // Defer disk orphan/missing-entry cache sweep off the GUI startup thread
@@ -523,6 +513,7 @@ pub fn run() {
             commands::cache_clear,
             commands::settings_get,
             commands::settings_save,
+            commands::app_get_paths,
             commands::session_load,
             commands::session_save,
             commands::session_save_hibernate,

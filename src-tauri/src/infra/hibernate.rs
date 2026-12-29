@@ -541,7 +541,6 @@ fn ensure_main_window_on_main_thread(app: &AppHandle, reveal: bool) {
                 state.hibernate.set_pending_maximize(should_maximize);
                 crate::restore_main_window_geometry(&window, geom.as_ref(), false);
             }
-            crate::apply_main_window_zoom(&window, state.state_store.get_settings().ui_scale);
             info!("Rebuilt main WebView on demand (reveal={reveal})");
 
             if state.hibernate.is_main_ready() {

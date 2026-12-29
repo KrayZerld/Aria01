@@ -1,27 +1,67 @@
-import { useEffect, useMemo } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
-import { LogIn, LogOut, RefreshCw, Trash2 } from "lucide-react";
+import {
+  ArrowUpRight,
+  Check,
+  Copy,
+  LogIn,
+  LogOut,
+  RefreshCw,
+  Trash2,
+} from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
-import { APP_META } from "@/app.meta";
 import { CoverImage } from "@/components/CoverImage";
 import { AccountCardSkeleton } from "@/components/PageSkeletons";
+import { tauriApi } from "@/services/tauriApi";
 import {
   PageHeader,
-  ReleaseUpdateRow,
   SwissSelect,
   SwissSwitch,
-  UI_SCALE_OPTIONS,
   calcUsagePct,
-  toUpdateState,
-  useAppVersion,
+  copyToClipboard,
+  isTauriRuntime,
   type SwissSelectOption,
 } from "@/shell";
 import { useAuthStore } from "@/stores/useAuthStore";
 import { useSettingsStore } from "@/stores/useSettingsStore";
-import type { QualityLevel, SignalPath } from "@/types/music";
+import { useToastStore } from "@/stores/useToastStore";
+import type { AppPathsInfo, QualityLevel, SignalPath } from "@/types/music";
 import { formatBytes, qualityDisplayName } from "@/utils/format";
 
 const SYSTEM_DEFAULT_DEVICE_VALUE = "__system_default__";
+
+const PATH_ROWS = [
+  { id: "stateConfigPath", label: "STATE CONFIG", example: "state.json" },
+  { id: "audioCacheDir", label: "AUDIO CACHE", example: "cache/audio" },
+  { id: "coverCacheDir", label: "COVER CACHE", example: "cache/covers" },
+] as const;
+
+type PathRow = (typeof PATH_ROWS)[number];
+type PathState =
+  | { status: "loading" | "error" | "preview"; paths: null }
+  | { status: "ready"; paths: AppPathsInfo };
+
+export function initialPathState(): PathState {
+  return { status: isTauriRuntime() ? "loading" : "preview", paths: null };
+}
+
+export async function loadPaths(): Promise<PathState> {
+  try {
+    const paths = await tauriApi.appGetPaths();
+    if (PATH_ROWS.every(({ id }) => paths[id]?.trim())) {
+      return { status: "ready", paths };
+    }
+  } catch {
+    return { status: "error", paths: null };
+  }
+  return { status: "error", paths: null };
+}
+
+export async function copyPath(paths: AppPathsInfo | null, id: keyof AppPathsInfo) {
+  if (!paths) return;
+  const ok = await copyToClipboard(paths[id]);
+  return { copiedId: ok ? id : null, failedCopyId: ok ? null : id };
+}
 
 function formatSampleRateKhz(rate: number | null): string | null {
   if (!rate || !Number.isFinite(rate) || rate <= 0) return null;
@@ -85,7 +125,6 @@ export function SettingsPage() {
     loading,
     updateInfo,
     checkingUpdate,
-    updateCheckError,
     updateSettings,
     refreshCacheStats,
     refreshOutputDevices,
@@ -103,7 +142,6 @@ export function SettingsPage() {
       loading: s.loading,
       updateInfo: s.updateInfo,
       checkingUpdate: s.checkingUpdate,
-      updateCheckError: s.updateCheckError,
       updateSettings: s.updateSettings,
       refreshCacheStats: s.refreshCacheStats,
       refreshOutputDevices: s.refreshOutputDevices,
@@ -113,11 +151,36 @@ export function SettingsPage() {
       openReleaseUrl: s.openReleaseUrl,
     }))
   );
+  const showToast = useToastStore((s) => s.showToast);
+
+  const [{ status, paths }, setPathState] = useState(initialPathState);
+  const [copiedId, setCopiedId] = useState<keyof AppPathsInfo | null>(null);
+  const [failedCopyId, setFailedCopyId] = useState<keyof AppPathsInfo | null>(null);
+  const copyRequest = useRef(0);
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (status !== "loading") return;
+    let active = true;
+    void loadPaths().then((result) => {
+      if (active) setPathState(result);
+    });
+    return () => {
+      active = false;
+    };
+  }, [status]);
 
   useEffect(() => {
     void refreshCacheStats();
     void refreshOutputDevices();
     void refreshSignalPath();
+    return () => {
+      copyRequest.current++;
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
+    };
   }, [refreshCacheStats, refreshOutputDevices, refreshSignalPath]);
 
   useEffect(() => {
@@ -173,7 +236,35 @@ export function SettingsPage() {
     [signalPath]
   );
 
-  const appVersion = useAppVersion(APP_META.version);
+  const deviceValue = settings.outputDeviceId ?? SYSTEM_DEFAULT_DEVICE_VALUE;
+  const deviceLabel = outputDeviceOptions.find((opt) => opt.value === deviceValue)?.label;
+  const pathHint = {
+    loading: "正在加载路径",
+    error: "路径加载失败，请点击 RETRY 重试",
+    preview: "预览模式，示例路径不可复制",
+    ready: "点击复制完整路径",
+  }[status];
+
+  const handleCopyPath = async (row: PathRow) => {
+    if (!paths) return;
+    const request = ++copyRequest.current;
+    const result = await copyPath(paths, row.id);
+    if (!result || request !== copyRequest.current) return;
+    setCopiedId(result.copiedId);
+    setFailedCopyId(result.failedCopyId);
+    if (result.failedCopyId) {
+      showToast("复制失败，请在下方输入框按 Ctrl+C 手动复制");
+      return;
+    }
+    showToast(`已复制 ${row.label}`);
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current);
+    }
+    copyTimerRef.current = window.setTimeout(() => {
+      setCopiedId(null);
+      copyTimerRef.current = null;
+    }, 1800);
+  };
 
   const audioPct = cacheStats
     ? calcUsagePct(cacheStats.audioBytes, cacheStats.audioLimitMb * 1024 * 1024)
@@ -182,6 +273,9 @@ export function SettingsPage() {
     ? calcUsagePct(cacheStats.coverBytes, cacheStats.coverLimitMb * 1024 * 1024)
     : 0;
 
+  const rowCls = "h-[52px] flex items-center justify-between gap-6";
+  const labelCls = "text-[14.5px] font-medium text-ink-primary shrink-0";
+
   return (
     <div className="w-full max-w-[1440px] mx-auto">
       <PageHeader eyebrow="PREFERENCES · SYSTEM" title="设置" />
@@ -189,22 +283,15 @@ export function SettingsPage() {
       {/* Upper Editorial Spread: Audio & Playback | Account & System */}
       <section className="grid grid-cols-1 lg:grid-cols-12 border-b border-hairline">
         {/* Left Column: Audio & Playback */}
-        <div className="lg:col-span-6 lg:pr-10 py-7 lg:border-r lg:border-hairline space-y-6 min-w-0">
+        <div className="lg:col-span-6 lg:pr-10 py-5 lg:border-r lg:border-hairline space-y-3.5 min-w-0">
           <div className="flex items-center justify-between gap-3 font-mono-num text-[10px] tracking-[0.22em] uppercase text-ink-muted">
             <span>01 · AUDIO &amp; PLAYBACK</span>
             <span className="tracking-[0.14em]">RUST PIPELINE</span>
           </div>
 
           <div className="divide-y divide-hairline border-t border-hairline">
-            <div className="py-5 flex items-center justify-between gap-6">
-              <div className="min-w-0">
-                <div className="text-[14.5px] font-medium text-ink-primary">
-                  默认播放音质
-                </div>
-                <div className="text-label text-ink-secondary mt-1 leading-relaxed">
-                  无对应权限时将自动向下兼容至可用音质
-                </div>
-              </div>
+            <div className={rowCls}>
+              <span className={labelCls}>默认播放音质</span>
               <SwissSelect
                 value={settings.preferredQuality}
                 options={QUALITY_OPTIONS}
@@ -215,28 +302,26 @@ export function SettingsPage() {
               />
             </div>
 
-            <div className="py-5 flex items-start justify-between gap-6">
-              <div className="min-w-0">
-                <div className="text-[14.5px] font-medium text-ink-primary">
-                  音频输出设备
-                </div>
-                <div className="text-label text-ink-secondary mt-1 leading-relaxed">
-                  选择原生音频引擎输出目标，播放中支持无损热切换；指定设备断开时自动回退系统默认
-                </div>
+            <div className="min-h-[52px] flex items-center justify-between gap-3">
+              <div className="min-w-0 flex flex-wrap items-center gap-x-2.5 gap-y-0.5">
+                <span className={labelCls}>音频输出设备</span>
                 {signalPathSummary && (
-                  <div className="mt-2 flex items-center flex-wrap gap-2">
-                    <span className="font-mono-num text-micro tracking-[0.06em] text-ink-muted">
-                      SIGNAL · {signalPathSummary}
-                    </span>
-                    {signalPath?.usingFallback && (
-                      <span className="font-mono-num text-2xs text-signal">
-                        / 已回退至系统默认
-                      </span>
-                    )}
-                  </div>
+                  <span
+                    tabIndex={0}
+                    aria-label={`音频信号路径：${signalPathSummary}`}
+                    data-tooltip={signalPathSummary}
+                    className="min-w-0 flex-1 basis-24 truncate font-mono-num text-[10.5px] tracking-[0.04em] text-ink-muted"
+                  >
+                    SIGNAL · {signalPathSummary}
+                  </span>
+                )}
+                {signalPath?.usingFallback && (
+                  <span className="shrink-0 font-mono-num text-[10px] text-signal">
+                    / 已回退
+                  </span>
                 )}
               </div>
-              <div className="flex items-center gap-2 shrink-0 pt-0.5">
+              <div className="flex items-center gap-2 shrink-0">
                 <button
                   type="button"
                   disabled={outputDevicesLoading}
@@ -252,29 +337,25 @@ export function SettingsPage() {
                     className={`w-3.5 h-3.5 ${outputDevicesLoading ? "animate-spin" : ""}`}
                   />
                 </button>
-                <SwissSelect
-                  value={settings.outputDeviceId ?? SYSTEM_DEFAULT_DEVICE_VALUE}
-                  options={outputDeviceOptions}
-                  ariaLabel="音频输出设备"
-                  onChange={(val) =>
-                    void updateSettings({
-                      outputDeviceId:
-                        val === SYSTEM_DEFAULT_DEVICE_VALUE ? null : val,
-                    })
-                  }
-                />
+                <div data-tooltip={deviceLabel}>
+                  <SwissSelect
+                    value={deviceValue}
+                    className="w-[168px] xl:w-[196px] 2xl:w-[220px]"
+                    options={outputDeviceOptions}
+                    ariaLabel="音频输出设备"
+                    onChange={(val) =>
+                      void updateSettings({
+                        outputDeviceId:
+                          val === SYSTEM_DEFAULT_DEVICE_VALUE ? null : val,
+                      })
+                    }
+                  />
+                </div>
               </div>
             </div>
 
-            <div className="py-5 flex items-center justify-between gap-6">
-              <div className="min-w-0">
-                <div className="text-[14.5px] font-medium text-ink-primary">
-                  无缝衔接播放（Gapless）
-                </div>
-                <div className="text-label text-ink-secondary mt-1 leading-relaxed">
-                  自然连播时在纯 Rust 音频管线内预解码并 0ms 无缝接力下一曲，适合现场专辑与概念专辑
-                </div>
-              </div>
+            <div className={rowCls}>
+              <span className={labelCls}>无缝衔接播放（Gapless）</span>
               <SwissSwitch
                 tone="ink"
                 ariaLabel="无缝衔接播放（Gapless）"
@@ -287,15 +368,8 @@ export function SettingsPage() {
               />
             </div>
 
-            <div className="py-5 flex items-center justify-between gap-6">
-              <div className="min-w-0">
-                <div className="text-[14.5px] font-medium text-ink-primary">
-                  切歌平滑淡入淡出
-                </div>
-                <div className="text-label text-ink-secondary mt-1 leading-relaxed">
-                  手动切歌或暂停时自动执行微淡出与柔和淡入，消除生硬截断感（自然连播由 Gapless 接管）
-                </div>
-              </div>
+            <div className={rowCls}>
+              <span className={labelCls}>切歌平滑淡入淡出</span>
               <SwissSwitch
                 tone="ink"
                 ariaLabel="切歌平滑淡入淡出"
@@ -308,15 +382,8 @@ export function SettingsPage() {
               />
             </div>
 
-            <div className="py-5 flex items-center justify-between gap-6">
-              <div className="min-w-0">
-                <div className="text-[14.5px] font-medium text-ink-primary">
-                  响度归一化
-                </div>
-                <div className="text-label text-ink-secondary mt-1 leading-relaxed">
-                  通过实时动态响度均衡平滑不同年代专辑的音量落差，默认关闭以保留原声动态
-                </div>
-              </div>
+            <div className={rowCls}>
+              <span className={labelCls}>响度归一化</span>
               <SwissSwitch
                 tone="ink"
                 ariaLabel="响度归一化"
@@ -332,7 +399,7 @@ export function SettingsPage() {
         </div>
 
         {/* Right Column: Account & System */}
-        <div className="lg:col-span-6 lg:pl-10 py-7 space-y-6 min-w-0">
+        <div className="lg:col-span-6 lg:pl-10 py-5 space-y-3.5 min-w-0">
           <div className="flex items-center justify-between gap-3 font-mono-num text-[10px] tracking-[0.22em] uppercase text-ink-muted">
             <span>02 · ACCOUNT &amp; SYSTEM</span>
             <span className="tracking-[0.14em]">DESKTOP SHELL</span>
@@ -340,34 +407,34 @@ export function SettingsPage() {
 
           <div className="divide-y divide-hairline border-t border-hairline">
             {/* Account Row */}
-            <div className="py-5">
+            <div className={rowCls}>
               {!initialized ? (
-                <AccountCardSkeleton />
+                <div className="w-full">
+                  <AccountCardSkeleton />
+                </div>
               ) : profile ? (
-                <div className="flex items-center justify-between gap-4">
-                  <div className="flex items-center gap-3.5 min-w-0">
-                    <div className="w-11 h-11 rounded-cover overflow-hidden cover-frame shrink-0">
+                <>
+                  <div className="flex items-center gap-3 min-w-0">
+                    <div className="w-8 h-8 rounded-cover overflow-hidden cover-frame shrink-0">
                       <CoverImage
                         src={profile.avatarUrl}
                         alt={profile.nickname}
-                        size={128}
+                        size={96}
                         className="w-full h-full"
                       />
                     </div>
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-2">
-                        <span className="text-[14.5px] font-medium text-ink-primary truncate">
-                          {profile.nickname}
+                    <div className="min-w-0 flex items-baseline gap-2">
+                      <span className="text-[14.5px] font-medium text-ink-primary truncate">
+                        {profile.nickname}
+                      </span>
+                      {profile.vipType > 0 && (
+                        <span className="font-mono-num text-[10.5px] tracking-[0.12em] text-signal shrink-0">
+                          / VIP
                         </span>
-                        {profile.vipType > 0 && (
-                          <span className="font-mono-num text-[10.5px] tracking-[0.12em] text-signal">
-                            / VIP
-                          </span>
-                        )}
-                      </div>
-                      <div className="font-mono-num text-caption text-ink-muted mt-0.5">
+                      )}
+                      <span className="font-mono-num text-caption text-ink-muted shrink-0">
                         UID {profile.userId}
-                      </div>
+                      </span>
                     </div>
                   </div>
                   <button
@@ -378,17 +445,10 @@ export function SettingsPage() {
                     <LogOut className="w-3 h-3" />
                     <span>退出登录</span>
                   </button>
-                </div>
+                </>
               ) : (
-                <div className="flex items-center justify-between gap-4">
-                  <div className="min-w-0">
-                    <div className="text-[14.5px] font-medium text-ink-primary">
-                      当前为游客模式
-                    </div>
-                    <div className="text-label text-ink-secondary mt-1 leading-relaxed">
-                      登录后可同步歌单、红心喜欢与无损音质权限
-                    </div>
-                  </div>
+                <>
+                  <span className={labelCls}>当前为游客模式</span>
                   <button
                     type="button"
                     onClick={openLoginModal}
@@ -397,36 +457,12 @@ export function SettingsPage() {
                     <LogIn className="w-3.5 h-3.5" />
                     <span>登录账号</span>
                   </button>
-                </div>
+                </>
               )}
             </div>
 
-            <div className="py-5 flex items-center justify-between gap-6">
-              <div className="min-w-0">
-                <div className="text-[14.5px] font-medium text-ink-primary">
-                  界面视觉缩放
-                </div>
-                <div className="text-label text-ink-secondary mt-1 leading-relaxed">
-                  采用 WebView 原生无损缩放，适配 4K 及高分屏阅读舒适度，不影响拖拽与列表定位
-                </div>
-              </div>
-              <SwissSelect
-                value={settings.uiScale}
-                options={UI_SCALE_OPTIONS}
-                ariaLabel="界面视觉缩放"
-                onChange={(uiScale) => void updateSettings({ uiScale })}
-              />
-            </div>
-
-            <div className="py-5 flex items-center justify-between gap-6">
-              <div className="min-w-0">
-                <div className="text-[14.5px] font-medium text-ink-primary">
-                  关闭窗口时最小化到托盘
-                </div>
-                <div className="text-label text-ink-secondary mt-1 leading-relaxed">
-                  开启后点击关闭按钮将隐藏至系统托盘继续后台播放，可在托盘右键彻底退出
-                </div>
-              </div>
+            <div className={rowCls}>
+              <span className={labelCls}>关闭窗口时最小化到托盘</span>
               <SwissSwitch
                 tone="ink"
                 ariaLabel="关闭窗口时最小化到托盘"
@@ -439,15 +475,8 @@ export function SettingsPage() {
               />
             </div>
 
-            <div className="py-5 flex items-center justify-between gap-6">
-              <div className="min-w-0">
-                <div className="text-[14.5px] font-medium text-ink-primary">
-                  自动跳过 VIP 试听片段
-                </div>
-                <div className="text-label text-ink-secondary mt-1 leading-relaxed">
-                  开启后，连播遇到仅返回 30 秒试听的 VIP 曲目时自动切往下一首
-                </div>
-              </div>
+            <div className={rowCls}>
+              <span className={labelCls}>自动跳过 VIP 试听片段</span>
               <SwissSwitch
                 tone="ink"
                 ariaLabel="自动跳过 VIP 试听片段"
@@ -460,15 +489,8 @@ export function SettingsPage() {
               />
             </div>
 
-            <div className="py-5 flex items-center justify-between gap-6">
-              <div className="min-w-0">
-                <div className="text-[14.5px] font-medium text-ink-primary">
-                  跟随系统代理
-                </div>
-                <div className="text-label text-ink-secondary mt-1 leading-relaxed">
-                  默认强制直连网易云接口以规避海外代理导致的版权灰歌；仅在特殊网络环境下开启
-                </div>
-              </div>
+            <div className={rowCls}>
+              <span className={labelCls}>跟随系统代理</span>
               <SwissSwitch
                 tone="ink"
                 ariaLabel="跟随系统代理"
@@ -482,23 +504,38 @@ export function SettingsPage() {
             </div>
 
             {/* Manual GitHub Releases Update Check */}
-            <ReleaseUpdateRow
-              currentVersion={appVersion}
-              repoLabel="KrayZerld/Aria01"
-              state={toUpdateState({
-                checking: checkingUpdate,
-                info: updateInfo,
-                error: updateCheckError,
-              })}
-              onCheck={() => void checkAppUpdate()}
-              onOpenRelease={(url) => void openReleaseUrl(url)}
-            />
+            <div className={rowCls}>
+              <span className={labelCls}>检查更新</span>
+              {updateInfo?.hasUpdate ? (
+                <button
+                  type="button"
+                  onClick={() => void openReleaseUrl(updateInfo.releaseUrl)}
+                  className="shrink-0 inline-flex items-center gap-1 font-mono-num text-[10.5px] tracking-[0.14em] uppercase text-signal hover:text-ink-primary underline underline-offset-4 decoration-signal transition-colors cursor-pointer"
+                >
+                  <span>DOWNLOAD</span>
+                  <ArrowUpRight className="w-3 h-3" />
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  disabled={checkingUpdate}
+                  aria-busy={checkingUpdate || undefined}
+                  onClick={() => void checkAppUpdate()}
+                  className="shrink-0 inline-flex items-center gap-1.5 font-mono-num text-[10.5px] tracking-[0.14em] uppercase text-ink-secondary hover:text-ink-primary underline underline-offset-4 decoration-strong transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                >
+                  <RefreshCw
+                    className={`w-3 h-3 ${checkingUpdate ? "animate-spin" : ""}`}
+                  />
+                  <span>{checkingUpdate ? "CHECKING" : "CHECK"}</span>
+                </button>
+              )}
+            </div>
           </div>
         </div>
       </section>
 
-      {/* Lower Full-Width Spread: Local LRU Cache */}
-      <section className="py-7 space-y-5">
+      {/* Middle Full-Width Spread: Local LRU Cache */}
+      <section className="py-5 border-b border-hairline space-y-3.5">
         <div className="flex items-center justify-between gap-4">
           <div className="flex items-center gap-3 font-mono-num text-[10px] tracking-[0.22em] uppercase text-ink-muted">
             <span>03 · LOCAL LRU CACHE</span>
@@ -517,9 +554,9 @@ export function SettingsPage() {
           </button>
         </div>
 
-        <div className="grid grid-cols-1 lg:grid-cols-12 border-t border-b border-hairline">
+        <div className="grid grid-cols-1 lg:grid-cols-12 border-t border-hairline">
           {/* Audio Stream Cache */}
-          <div className="lg:col-span-6 lg:pr-10 py-6 lg:border-r lg:border-hairline flex flex-col justify-between gap-5">
+          <div className="lg:col-span-6 lg:pr-10 py-5 lg:border-r lg:border-hairline flex flex-col justify-between gap-5">
             <div className="space-y-3.5">
               <div className="flex items-start justify-between gap-4">
                 <div>
@@ -572,7 +609,7 @@ export function SettingsPage() {
           </div>
 
           {/* High-Res Cover Cache */}
-          <div className="lg:col-span-6 lg:pl-10 py-6 border-t lg:border-t-0 border-hairline flex flex-col justify-between gap-5">
+          <div className="lg:col-span-6 lg:pl-10 py-5 border-t lg:border-t-0 border-hairline flex flex-col justify-between gap-5">
             <div className="space-y-3.5">
               <div className="flex items-start justify-between gap-4">
                 <div>
@@ -623,6 +660,71 @@ export function SettingsPage() {
               />
             </div>
           </div>
+        </div>
+      </section>
+
+      {/* Bottom Full-Width Spread: Storage & Paths */}
+      <section className="py-5 space-y-3">
+        <div className="flex items-center justify-between gap-4 font-mono-num text-[10px] tracking-[0.22em] uppercase text-ink-muted">
+          <span>04 · STORAGE &amp; PATHS</span>
+          {status === "error" ? (
+            <button
+              type="button"
+              onClick={() => setPathState({ status: "loading", paths: null })}
+              className="tracking-[0.14em] text-ink-secondary hover:text-ink-primary underline underline-offset-4 decoration-strong cursor-pointer"
+            >
+              RETRY
+            </button>
+          ) : (
+            <span className="tracking-[0.12em]">
+              {status === "ready" ? "CLICK ROW TO COPY" : pathHint}
+            </span>
+          )}
+        </div>
+
+        <div className="divide-y divide-hairline border-t border-b border-hairline">
+          {PATH_ROWS.map((row) => {
+            const copied = copiedId === row.id;
+            return (
+              <div key={row.id}>
+                <button
+                  disabled={!paths}
+                  type="button"
+                  onClick={() => void handleCopyPath(row)}
+                  data-tooltip={copied ? "已复制到剪贴板" : pathHint}
+                  className="group w-[calc(100%+1rem)] -mx-2 px-2 py-2.5 rounded-[3px] flex items-baseline justify-between gap-6 text-left enabled:hover:bg-[var(--swiss-surface)]/55 transition-colors enabled:cursor-pointer disabled:cursor-not-allowed disabled:opacity-60"
+                >
+                  <span className="font-mono-num text-[10px] tracking-[0.16em] uppercase text-ink-muted w-36 shrink-0">
+                    {row.label}
+                  </span>
+                  <span className="flex-1 min-w-0 font-mono-num text-[12px] font-normal text-ink-primary break-all">
+                    {paths ? paths[row.id] : status === "preview" ? row.example : pathHint}
+                  </span>
+                  <span className="shrink-0 text-ink-muted group-hover:text-ink-primary transition-colors">
+                    {copied ? (
+                      <Check className="w-3.5 h-3.5 text-[var(--swiss-success)]" />
+                    ) : (
+                      <Copy className="w-3.5 h-3.5" />
+                    )}
+                  </span>
+                </button>
+                {failedCopyId === row.id && paths && (
+                  <input
+                    readOnly
+                    autoFocus
+                    aria-label={`手动复制 ${row.label} 路径`}
+                    value={paths[row.id]}
+                    onFocus={(e) => e.currentTarget.select()}
+                    onBlur={() => setFailedCopyId(null)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Escape") e.currentTarget.blur();
+                    }}
+                    className="mb-2.5 w-full select-text rounded-control border border-strong bg-[var(--swiss-surface)] px-2 py-1.5 font-mono-num text-[12px] text-ink-primary"
+                  />
+                )}
+              </div>
+            );
+          })}
         </div>
       </section>
     </div>
